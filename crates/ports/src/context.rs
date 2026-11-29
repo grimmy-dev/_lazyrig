@@ -1,0 +1,21 @@
+//! The messages of one scope, built per turn.
+
+use lazyrig_core::prompt::{Msg, Step};
+
+use crate::ContextError;
+
+/// The model's view of one scope. One worker owns it, so it is `Send` and not `Sync`.
+pub trait Context: Send {
+    /// Load the scope's history at turn start.
+    ///
+    /// # Errors
+    ///
+    /// `Source` when the history cannot be read. The turn then fails without a model call.
+    fn build(&mut self) -> Result<(), ContextError>;
+
+    /// Add a finished model step as an assistant message.
+    fn step(&mut self, step: Step);
+
+    /// The messages to send next.
+    fn messages(&self) -> &[Msg];
+}

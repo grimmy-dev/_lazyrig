@@ -1,0 +1,17 @@
+//! The ledger of one entity. The agent writes to it and never reads it.
+
+use lazyrig_core::{id::ConvId, ledger::NewMessage};
+
+use crate::LedgerError;
+
+/// Where the lines of one session, tab or subagent are kept. Bound to that entity, so no id
+/// is passed in.
+pub trait Ledger: Send + Sync {
+    /// Append a line. `Turn::New` starts a conv, `Turn::Same` joins the last one. Returns the
+    /// conv the line joined.
+    ///
+    /// # Errors
+    ///
+    /// See [`LedgerError`] for which errors end the turn.
+    fn append(&self, msg: NewMessage) -> Result<ConvId, LedgerError>;
+}

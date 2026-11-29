@@ -1,0 +1,33 @@
+//! One model step, as a stream of frames.
+
+use std::pin::Pin;
+
+use futures_core::Stream;
+use lazyrig_core::{
+    prompt::{Frame, Msg},
+    provider::{Generation, Provider},
+};
+
+use crate::ModelError;
+
+/// The frames of one step. Boxed so `Models` stays object safe: one box per step, against
+/// thousands of frames.
+pub type FrameStream<'a> = Pin<Box<dyn Stream<Item = Result<Frame, ModelError>> + Send + 'a>>;
+
+/// Everything one step needs, borrowed from the turn.
+pub struct ModelCall<'a> {
+    /// Provider to call.
+    pub provider: Provider,
+    /// Bare model id.
+    pub model: &'a str,
+    /// The conversation so far.
+    pub messages: &'a [Msg],
+    /// Knobs for the call.
+    pub generation: Generation,
+}
+
+/// The model endpoint. The providers crate implements it.
+pub trait Models: Send + Sync {
+    /// Run one step. Frames arrive in model order and end with `Usage`, then `Done`.
+    fn send(&self, call: ModelCall<'_>) -> FrameStream<'_>;
+}

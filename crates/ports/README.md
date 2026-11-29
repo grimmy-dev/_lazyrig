@@ -1,17 +1,28 @@
 # lazyrig-ports
 
 The traits the application needs from the outside, one per outside thing. The agent names these and never
-an adapter, so the dependency list itself says the agent cannot touch a file, a socket or a clock except
-through a port.
+an adapter, so it cannot touch a file, a socket or a clock except through a port.
 
 A port grows when the application needs something, never because an adapter wants to show something.
-Today it holds one:
 
-| Port | Implemented by | What the application uses it for |
+| Port | Implemented by | What the agent uses it for |
 | --- | --- | --- |
-| `Clock`, `Watch` | `lazyrig-ticker` | start and stop ticks, and watch a task that can be killed |
+| `Ledger` | `store` | append the user line and the assistant line |
+| `Context` | `context` | build the messages for a turn |
+| `Models` | `providers` | run one model step as a stream of frames |
+| `Settings` | `config` | read the declared providers |
+| `Clock`, `Watch` | `ticker` | time ticks, and watch work that can be killed |
 
-## Rules it keeps
+Errors: `LedgerError`, `ContextError`, `ModelError`. Each adapter maps its own error into one of these.
 
-- Every trait is object safe, so the agent holds `Arc<dyn Clock>` and a test holds a fake.
-- A port names core types only. It never names a type from an adapter.
+## Rules
+
+- Every trait is object safe, so the agent holds `Arc<dyn Models>` and a test holds a fake. A test checks it.
+- A port names core types only, never a type from an adapter.
+- Port errors are plain enums with `Display`, no `thiserror`.
+
+## Test
+
+```sh
+cargo test -p lazyrig-ports
+```

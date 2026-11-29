@@ -381,6 +381,7 @@ dependencies = [
 name = "lazyrig-ports"
 version = "0.0.0"
 dependencies = [
+ "futures-core",
  "lazyrig-core",
  "tokio-util",
 ]
