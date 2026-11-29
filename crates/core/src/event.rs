@@ -1,0 +1,168 @@
+//! Harness events: agents send them, the frontend reads them.
+
+use std::time::Duration;
+
+use crate::{id::ConvId, ledger::Usage, provider::Provider, scope::Scope, status::Status};
+
+/// One event. Keep it at 48 bytes or less: one is sent per text delta.
+#[derive(Debug)]
+pub struct Event {
+    /// Owner of the event.
+    pub scope: Scope,
+    /// What happened.
+    pub kind: EventKind,
+}
+
+/// What happened.
+#[derive(Debug)]
+pub enum EventKind {
+    /// A turn started.
+    TurnStart {
+        /// Conv of the turn's first line.
+        conv: ConvId,
+    },
+    /// Reply text delta.
+    Text(Box<str>),
+    /// One step's tokens.
+    Usage(Box<Usage>),
+    /// Turn failure, sent just before `TurnEnd`.
+    Failed(Box<Failure>),
+    /// Turn ended: `Closed`, `Cancelled` or `Error`.
+    TurnEnd {
+        /// End state.
+        status: Status,
+    },
+    /// A user line reached the ledger.
+    Accepted(Accepted),
+}
+
+/// What the ledger accepted. Sent in send order per scope.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Accepted {
+    /// A user message or steer.
+    Message,
+}
+
+/// Why a provider key is unusable.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CredError {
+    /// No key stored.
+    Missing,
+    /// Provider refused the key.
+    Rejected,
+    /// Keyring is locked.
+    Locked,
+    /// No keyring service.
+    Unavailable,
+    /// Stored key is not valid text.
+    Unreadable,
+}
+
+/// Why a turn failed. The frontend renders it.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Failure {
+    /// The entity's provider is not declared.
+    NoProvider {
+        /// Undeclared provider.
+        provider: Provider,
+    },
+    /// Key unusable.
+    Credential {
+        /// Failing provider.
+        provider: Provider,
+        /// Key problem.
+        kind: CredError,
+    },
+    /// Provider rejected auth.
+    Auth {
+        /// Failing provider.
+        provider: Provider,
+        /// HTTP status, 401 or 403.
+        status: u16,
+    },
+    /// Provider error after retries.
+    Provider {
+        /// Failing provider.
+        provider: Provider,
+        /// HTTP status; `None` on network failure.
+        status: Option<u16>,
+        /// Provider message, truncated.
+        detail: Box<str>,
+        /// A retry may succeed.
+        retryable: bool,
+        /// Wait the provider asked for.
+        retry_after: Option<Duration>,
+    },
+    /// Stream cut after content began.
+    Truncated {
+        /// Bytes received.
+        bytes: usize,
+    },
+    /// Context build failed.
+    Context {
+        /// Cause.
+        detail: Box<str>,
+    },
+    /// Ledger write failed.
+    Ledger {
+        /// Cause.
+        detail: Box<str>,
+    },
+}
+
+impl Failure {
+    /// Appends `[stream truncated]` or `[failed: <word>]` to an assistant line.
+    pub fn push_marker(&self, content: &mut String) {
+        let word = match self {
+            Self::Truncated { .. } => {
+                content.push_str(MARK_TRUNCATED);
+                return;
+            }
+            Self::NoProvider { .. } => "no provider",
+            Self::Credential { .. } => "credential",
+            Self::Auth { .. } => "auth",
+            Self::Provider { .. } => "provider",
+            Self::Context { .. } => "context",
+            Self::Ledger { .. } => "ledger",
+        };
+        content.push_str(MARK_FAILED);
+        content.push_str(word);
+        content.push(']');
+    }
+}
+
+/// Reply hit `max_output`.
+pub const MARK_OUTPUT_LIMIT: &str = "[output limit reached]";
+/// Model refused.
+pub const MARK_REFUSED: &str = "[refused by model]";
+/// User stopped the turn.
+pub const MARK_CANCELLED: &str = "[cancelled by user]";
+/// Stream died mid-reply.
+pub const MARK_TRUNCATED: &str = "[stream truncated]";
+/// Failure marker prefix; a word and `]` follow.
+pub const MARK_FAILED: &str = "[failed: ";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_fits_its_budget() {
+        assert!(size_of::<Event>() <= 48, "{}", size_of::<Event>());
+    }
+
+    #[test]
+    fn push_marker_names_the_failure() {
+        let mut line = String::from("partial ");
+        Failure::Credential {
+            provider: Provider::Gemini,
+            kind: CredError::Missing,
+        }
+        .push_marker(&mut line);
+        assert_eq!(line, "partial [failed: credential]");
+
+        let mut line = String::new();
+        Failure::Truncated { bytes: 3 }.push_marker(&mut line);
+        assert_eq!(line, MARK_TRUNCATED);
+    }
+}

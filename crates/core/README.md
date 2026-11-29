@@ -1,27 +1,34 @@
 # lazyrig-core
 
-The words every lazyrig crate shares: ids, scopes and timing types. No I/O, no async, no traits and no
-workspace dependency, so it is the one crate every other crate can name without pulling anything in.
+Shared types for every lazyrig crate: ids, scopes, timing and the turn vocabulary. No I/O, no async, no
+traits, no workspace dependency.
 
-It grows only when a crate needs a new word. Today that is what the ticker needs.
+It grows only when another crate needs a new type.
 
 ## Modules
 
-| Module | What it holds |
+| Module | Holds |
 | --- | --- |
-| `id` | `ToolId`, `SubSessionId`, `SubagentId`: a short prefix plus lowercase base36, made by one `id!` macro |
-| `scope` | `Scope`, the owner of a call, a record, a tick or a tab, and its one log spelling |
+| `id` | `ConvId`, `ToolId`, `SubSessionId`, `SubagentId` |
+| `scope` | `Scope`: who owns a call, record, tick or tab |
+| `status` | `Status`: lifecycle state |
+| `models` | `models`: model ids per provider, default first |
+| `provider` | `Provider`, `UnknownProvider`, `Effort`, `Generation`, `EntityParams`, `ProviderProfile`, `Providers` |
+| `prompt` | `Part`, `Msg`, `Step`, `Frame`, `StopReason`, `UsageDelta` |
+| `ledger` | `Role`, `Turn`, `Usage`, `NewMessage` |
+| `event` | `Event`, `EventKind`, `Failure`, `CredError`, `Accepted`, `MARK_*` |
 | `time` | `TickId`, `TickKind`, `WatchKind`, `Tick`, `Budget`, `Timeouts`, `Expiry` |
-| `pulse` | `Pulse` and `Hold`: the activity signal of a running task |
+| `pulse` | `Pulse`, `Hold`: activity signal of a running task |
 
-## Rules it keeps
+## Rules
 
-- `FromStr` is the only way to make an id from a string. It checks the prefix, the length and the
-  alphabet once, and every later use trusts the type.
-- An id error names the kind of id and never carries the input.
-- Ids are fixed-size arrays, so they are `Copy` and never allocate.
-- `Pulse` is the one type with behaviour. A beat is one clock read and one atomic store, and a released
-  `Hold` beats before it lets go, so a reader never sees a stale beat after a hold.
+- Ids come from strings only through `FromStr`, which checks prefix, length and alphabet.
+- Ids are fixed-size arrays: `Copy`, no allocation.
+- Provider names parse once into `Provider`, a 1-byte `Copy` enum. A new variant does not compile until
+  `name`, `profile` and `models` handle it; add it to `Provider::ALL` too.
+- To add a model, edit `models.rs`. The first id per provider is the default.
+- `Event` stays at 48 bytes or less. A test checks it.
+- A new `Failure` arm does not compile until `push_marker` gives it a word.
 
 ## Test
 

@@ -90,6 +90,7 @@ macro_rules! id {
 id!(ToolId, "t", 7);
 id!(SubSessionId, "ss", 6);
 id!(SubagentId, "sa", 6);
+id!(ConvId, "c", 7);
 
 #[cfg(test)]
 mod tests {
@@ -102,6 +103,7 @@ mod tests {
         assert_eq!(format!("{id:?}"), "t7q3gt5x");
         assert!("ss2n4t6y".parse::<SubSessionId>().is_ok());
         assert!("sa1f3t5k".parse::<SubagentId>().is_ok());
+        assert!("c3k9m2u7".parse::<ConvId>().is_ok());
     }
 
     #[test]
