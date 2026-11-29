@@ -2,17 +2,19 @@
 
 use std::sync::{Arc, Mutex};
 
+use futures_util::{StreamExt, stream};
 use lazyrig_agent::{Adapters, Rig, Setup};
 use lazyrig_core::{
     event::Event,
     id::ConvId,
     ledger::NewMessage,
-    prompt::{Msg, Step},
+    prompt::{Frame, Msg, Step},
     provider::{Provider, Providers},
     scope::Scope,
 };
 use lazyrig_ports::{
-    Context, ContextError, FrameStream, Ledger, LedgerError, ModelCall, Models, Settings,
+    Context, ContextError, FrameStream, Ledger, LedgerError, ModelCall, ModelError, Models,
+    Settings,
 };
 use tokio::sync::mpsc;
 
@@ -51,11 +53,23 @@ impl Context for FakeContext {
     }
 }
 
-struct FakeModels;
+/// Frames the fake model sends, in order.
+pub type Script = Vec<Result<Frame, ModelError>>;
+
+/// Plays one script, then ends, or waits forever when `hang` is set.
+struct FakeModels {
+    script: Mutex<Option<Script>>,
+    hang: bool,
+}
 
 impl Models for FakeModels {
     fn send(&self, _call: ModelCall<'_>) -> FrameStream<'_> {
-        Box::pin(futures_util::stream::empty())
+        let script = self.script.lock().unwrap().take().unwrap_or_default();
+        if self.hang {
+            Box::pin(stream::iter(script).chain(stream::pending()))
+        } else {
+            Box::pin(stream::iter(script))
+        }
     }
 }
 
@@ -67,12 +81,18 @@ impl Settings for FakeSettings {
     }
 }
 
-/// A session rig on fakes, its event receiver, a session setup and its ledger.
-pub fn setup() -> (Arc<Rig>, mpsc::Receiver<Event>, Setup, Arc<FakeLedger>) {
+/// A session rig on fakes that plays `script`, its event receiver, a session setup and its ledger.
+pub fn setup(
+    script: Script,
+    hang: bool,
+) -> (Arc<Rig>, mpsc::Receiver<Event>, Setup, Arc<FakeLedger>) {
     let (events, rx) = mpsc::channel(256);
     let rig = Rig::new(
         Adapters {
-            models: Arc::new(FakeModels),
+            models: Arc::new(FakeModels {
+                script: Mutex::new(Some(script)),
+                hang,
+            }),
             settings: Arc::new(FakeSettings),
         },
         events,

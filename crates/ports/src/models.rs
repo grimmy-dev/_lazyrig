@@ -29,5 +29,6 @@ pub struct ModelCall<'a> {
 /// The model endpoint. The providers crate implements it.
 pub trait Models: Send + Sync {
     /// Run one step. Frames arrive in model order and end with `Usage`, then `Done`.
+    /// Encode the request before returning: the stream must not borrow the call.
     fn send(&self, call: ModelCall<'_>) -> FrameStream<'_>;
 }

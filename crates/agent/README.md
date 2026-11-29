@@ -16,7 +16,9 @@ handle and talks to the worker through its inbox.
 
 Dropping an `Agent` without `close` aborts its worker. `close` is the main path.
 
-Today a turn records the user line, builds the context and ends. The model call lands next.
+A turn records the user line, streams the model's reply to the frontend as it arrives, and records the
+reply. Stop, a model error or a dropped stream still end with one assistant line that says why, and one
+`TurnEnd`.
 
 ## Test
 

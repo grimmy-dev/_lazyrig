@@ -16,7 +16,6 @@ pub struct Adapters {
 
 /// One per session: the shared ports and the event channel to the frontend.
 pub struct Rig {
-    #[expect(dead_code, reason = "the turn loop calls the model from C4")]
     pub(crate) adapters: Adapters,
     pub(crate) events: mpsc::Sender<Event>,
 }

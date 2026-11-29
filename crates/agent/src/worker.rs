@@ -28,7 +28,6 @@ pub(crate) enum Input {
 pub(crate) struct Worker {
     pub(crate) rig: Arc<Rig>,
     pub(crate) scope: Scope,
-    #[expect(dead_code, reason = "the turn loop reads it from C4")]
     pub(crate) params: EntityParams,
     pub(crate) ledger: Arc<dyn Ledger>,
     pub(crate) ctx: Box<dyn Context>,
