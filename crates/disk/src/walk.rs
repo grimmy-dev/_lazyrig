@@ -69,10 +69,8 @@ pub fn tree(
     Ok(())
 }
 
-/// The one place the walk rules live. `ignore` reads its flags as "skip this", the opposite of
-/// our `hidden`, hence every `!hidden`. Ignore files above `root` still apply, so a subdir keeps
-/// the repo's `.gitignore`. Links are never followed: a loop never ends, and a link out of the
-/// project would leak files.
+/// The walk rules, in one place. `ignore` flags mean "skip", so each one is `!hidden`. Ignore
+/// files above `root` still apply. Links are never followed: no loops, no files from outside.
 pub(crate) fn walker(root: &Path, hidden: bool) -> Result<WalkBuilder> {
     // Without this check a missing root gives an empty walk, not an error.
     fs::metadata(root).map_err(|e| io(root, e))?;

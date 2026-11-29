@@ -119,9 +119,8 @@ fn is_no_hard_link(e: &io::Error) -> bool {
     )
 }
 
-/// Fallback for file systems with no hard links: create and write in place, with the same steps
-/// as a temp. Only here can a half file carry the real name; a failed write removes it, since we
-/// just made it.
+/// Fallback when the file system has no hard links: write in place. Only here can a half file
+/// carry the real name, so a failed write removes it.
 fn write_direct(path: &Path, dir: &Path, bytes: &[u8]) -> Result<bool> {
     match write_temp(path, bytes, None).and_then(|()| sync_dir(dir)) {
         Ok(()) => Ok(true),

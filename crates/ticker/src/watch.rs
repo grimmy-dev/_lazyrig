@@ -12,9 +12,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-/// The longest budget a timer keeps; a larger one (a lua typo, a huge model timeout) is cut
-/// to this when the timer is armed. So the deadline math in `check` never overflows, and
-/// every deadline stays far inside tokio's timer range (about 2 years).
+/// Longest budget a timer keeps. A larger one is cut to this, so deadline math cannot overflow
+/// and stays inside tokio's timer range.
 pub(crate) const MAX_BUDGET: Duration = Duration::from_hours(30 * 24);
 
 /// One armed timer. Budgets are ms after the tick's start, so they fit in atomics:

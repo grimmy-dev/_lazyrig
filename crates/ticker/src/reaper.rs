@@ -26,10 +26,8 @@ pub(crate) enum Check {
     Wait(Instant),
 }
 
-/// Fire now, or wait until an instant. Pure: no clock read, no lock, so a test passes any
-/// `now`. The hard timer wins over the stale one; a hold pauses the stale timer only.
-///
-/// No overflow check: `Timer::new` clamps every budget to `MAX_BUDGET`.
+/// Fire now, or wait until an instant. Pure: no clock read, no lock, so a test passes any `now`.
+/// The hard timer wins; a hold pauses only the stale one. Budgets are clamped to `MAX_BUDGET`.
 pub(crate) fn check(now: Instant, timer: &Timer) -> Check {
     let start = timer.pulse.start();
 

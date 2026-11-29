@@ -25,7 +25,7 @@ pub enum EventKind {
     Text(Box<str>),
     /// One step's tokens.
     Usage(Box<Usage>),
-    /// Turn failure, sent just before `TurnEnd`.
+    /// Turn failure, sent right before `TurnEnd`.
     Failed(Box<Failure>),
     /// Turn ended: `Closed`, `Cancelled` or `Error`.
     TurnEnd {
