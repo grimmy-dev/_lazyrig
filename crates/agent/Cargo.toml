@@ -1,0 +1,23 @@
+[package]
+name = "lazyrig-agent"
+description = "The turn engine: one task per scope, talking to the world through ports."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+lazyrig-core.workspace = true
+lazyrig-ports.workspace = true
+parking_lot.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+tokio-util.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+
+[lints]
+workspace = true

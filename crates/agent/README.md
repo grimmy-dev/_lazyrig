@@ -1,0 +1,27 @@
+# lazyrig-agent
+
+The turn engine. It takes a user line, runs the turn and writes the ledger, and it talks to the world only
+through ports: the dependency list holds `core` and `ports`, nothing that does I/O.
+
+One `Worker` task per scope owns that scope's state, so the turn needs no lock. The binary holds an `Agent`
+handle and talks to the worker through its inbox.
+
+| Call | What it does |
+| --- | --- |
+| `Rig::new` | shares the ports and the event channel across a session's agents |
+| `Agent::start_session` | spawns the worker under a child of the root token |
+| `send` | queues a user line, never waits; a full inbox gives the text back |
+| `stop_turn` | cancels the running turn, the agent stays up |
+| `close` | stops the worker and waits; `Crashed` if it panicked |
+
+Dropping an `Agent` without `close` aborts its worker. `close` is the main path.
+
+Today a turn records the user line, builds the context and ends. The model call lands next.
+
+## Test
+
+```sh
+cargo test -p lazyrig-agent
+```
+
+The tests run on in-memory fake ports, with no network, disk or clock.
