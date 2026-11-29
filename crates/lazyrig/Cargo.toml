@@ -1,0 +1,26 @@
+[package]
+name = "lazyrig"
+description = "The lazyrig binary: flags, wiring and the exit code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+lazyrig-agent.workspace = true
+lazyrig-core.workspace = true
+lazyrig-tui.workspace = true
+lazyrig-ports.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+tokio= { workspace = true, features = ["macros","rt-multi-thread", "sync"] }
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,65 @@
+//! lazyrig: a lazy, minimal multi-agent harness. This file only wires and picks the exit code.
+
+mod boot;
+mod cli;
+mod control;
+mod testkit;
+
+use std::process::ExitCode;
+
+use clap::Parser;
+use lazyrig_tui::plain;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tracing_subscriber::EnvFilter;
+
+/// Command slots between the frontend and the control task.
+const COMMANDS: usize = 64;
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = cli::Cli::parse();
+    if !cli.plain {
+        eprintln!("only --plain is built yet");
+        return ExitCode::from(2);
+    }
+
+    // Logs go to stderr, so stdout stays model text only.
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(filter)
+        .init();
+
+    let root = CancellationToken::new();
+    let boot::Booted {
+        agent,
+        events,
+        header,
+    } = boot::boot(&root);
+    let (commands, commands_rx) = mpsc::channel(COMMANDS);
+    let control = tokio::spawn(control::run(agent, commands_rx));
+
+    // `commands` moves in; its drop on return is what ends the control loop.
+    let end = plain::run(commands, events, &header).await;
+
+    match control.await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::error!(%e, "agent failed");
+            return ExitCode::from(101);
+        }
+        Err(e) => {
+            tracing::error!(%e, "control task failed");
+            return ExitCode::from(101);
+        }
+    }
+
+    if end.interrupted {
+        ExitCode::from(130)
+    } else if end.last_failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}

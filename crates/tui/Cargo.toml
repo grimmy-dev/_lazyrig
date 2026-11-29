@@ -1,0 +1,17 @@
+[package]
+name = "lazyrig-tui"
+description = "The screens of lazyrig: the plain line frontend now, the full-screen view later."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+lazyrig-core.workspace = true
+tokio = { workspace = true, features=["io-std", "io-util","macros","rt","signal","sync"]}
+
+[lints]
+workspace = true
