@@ -107,6 +107,10 @@ async fn wait_turn(
                     let _ = out.flush().await;
                     wrote = true;
                 }
+                EventKind::Retrying { attempt, after, reason } => eprintln!(
+                    "  retrying · attempt {attempt} failed ({reason:?}), next in {}s",
+                    after.as_secs()
+                ),
                 EventKind::Failed(f) => failure = Some(f),
                 EventKind::TurnEnd { status } => {
                     if wrote {

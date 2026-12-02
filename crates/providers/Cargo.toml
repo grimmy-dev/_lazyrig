@@ -1,0 +1,29 @@
+[package]
+name = "lazyrig-providers"
+description = "Model providers: the shared HTTP transport and one wire folder per provider."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-stream.workspace = true
+bytes.workspace = true
+fastrand.workspace = true
+futures-util.workspace = true
+lazyrig-core.workspace = true
+lazyrig-ports.workspace = true
+memchr.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+wiremock.workspace = true
+
+[lints]
+workspace = true

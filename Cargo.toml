@@ -14,7 +14,10 @@ publish = false
 
 [workspace.dependencies]
 anyhow = "1"
+async-stream = "0.3"
+bytes = "1"
 clap = {version = "4", features= ['derive'] }
+fastrand = "2"
 futures-core = "0.3"
 futures-util = "0.3"
 grep-regex = "0.1"
@@ -24,8 +27,10 @@ lazyrig-agent = { path = "crates/agent" }
 lazyrig-core = { path = "crates/core" }
 lazyrig-tui = { path = "crates/tui" }
 lazyrig-ports = { path = "crates/ports" }
+lazyrig-providers = { path = "crates/providers" }
 memchr = "2"
 parking_lot = "0.13"
+reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls", "stream", "system-proxy"] }
 sha2 = "0.11"
 tempfile = "3"
 thiserror = "2"
@@ -34,6 +39,7 @@ tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 trash = "5"
+wiremock = "0.6"
 
 [workspace.lints.rust]
 missing_docs = "warn"

@@ -1,5 +1,7 @@
 //! Model input and output: messages, steps and stream frames.
 
+use std::time::Duration;
+
 /// One block of a message.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Part {
@@ -71,10 +73,61 @@ pub enum StopReason {
 pub enum Frame {
     /// Text delta.
     Text(Box<str>),
+    /// An attempt failed before any text; the client waits `after`, then tries again.
+    Retrying {
+        /// The attempt that failed, from 1.
+        attempt: u8,
+        /// Wait before the next attempt.
+        after: Duration,
+        /// Why the attempt failed.
+        reason: RetryReason,
+    },
     /// Step token counts.
     Usage(UsageDelta),
     /// End of step.
     Done(StopReason),
+}
+
+/// Why an attempt is tried again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RetryReason {
+    /// HTTP 429.
+    RateLimit,
+    /// HTTP 503 or 529.
+    Overloaded,
+    /// Another retryable HTTP status.
+    Server,
+    /// No reply or no bytes in time.
+    Timeout,
+    /// The connection failed.
+    Network,
+}
+
+/// Retry and timeout bounds of one model call.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Retry {
+    /// Most attempts, the first one included.
+    pub attempts: u8,
+    /// Backoff ceiling of the first retry; it doubles per retry.
+    pub base: Duration,
+    /// Largest backoff ceiling.
+    pub cap: Duration,
+    /// Whole budget from the first send to the response head, waits included.
+    pub request: Duration,
+    /// Longest gap between two body chunks.
+    pub idle: Duration,
+}
+
+impl Default for Retry {
+    fn default() -> Self {
+        Self {
+            attempts: 4,
+            base: Duration::from_secs(1),
+            cap: Duration::from_secs(30),
+            request: Duration::from_secs(120),
+            idle: Duration::from_secs(120),
+        }
+    }
 }
 
 #[cfg(test)]

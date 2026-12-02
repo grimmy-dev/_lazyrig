@@ -2,7 +2,10 @@
 
 use std::time::Duration;
 
-use crate::{id::ConvId, ledger::Usage, provider::Provider, scope::Scope, status::Status};
+use crate::{
+    id::ConvId, ledger::Usage, prompt::RetryReason, provider::Provider, scope::Scope,
+    status::Status,
+};
 
 /// One event. Keep it at 48 bytes or less: one is sent per text delta.
 #[derive(Debug)]
@@ -23,6 +26,15 @@ pub enum EventKind {
     },
     /// Reply text delta.
     Text(Box<str>),
+    /// A model attempt failed before any text; the next one starts after `after`.
+    Retrying {
+        /// The attempt that failed, from 1.
+        attempt: u8,
+        /// Wait before the next attempt.
+        after: Duration,
+        /// Why the attempt failed.
+        reason: RetryReason,
+    },
     /// One step's tokens.
     Usage(Box<Usage>),
     /// Turn failure, sent right before `TurnEnd`.

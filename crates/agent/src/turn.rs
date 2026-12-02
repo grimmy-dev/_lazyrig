@@ -165,6 +165,10 @@ async fn call_model(w: &mut Worker, cancel: &CancellationToken, step: &mut Step)
                     let usage = Usage { provider, model: Arc::clone(&model), counts };
                     w.emit(EventKind::Usage(Box::new(usage))).await;
                 }
+                // Not content: the step keeps nothing, the frontend shows the wait.
+                Some(Ok(Frame::Retrying { attempt, after, reason })) => {
+                    w.emit(EventKind::Retrying { attempt, after, reason }).await;
+                }
                 Some(Ok(Frame::Done(StopReason::End))) => return Outcome::Done,
                 Some(Ok(Frame::Done(StopReason::MaxTokens))) => return Outcome::OutputLimit,
                 Some(Ok(Frame::Done(StopReason::Refusal))) => return Outcome::Refused,
