@@ -1443,10 +1443,12 @@ dependencies = [
  "lazyrig-agent",
  "lazyrig-auth",
  "lazyrig-config",
+ "lazyrig-context",
  "lazyrig-core",
  "lazyrig-disk",
  "lazyrig-ports",
  "lazyrig-providers",
+ "lazyrig-store",
  "lazyrig-tui",
  "rpassword",
  "serde_json",
@@ -1498,6 +1500,17 @@ dependencies = [
  "tempfile",
  "thiserror",
  "url",
+]
+
+[[package]]
+name = "lazyrig-context"
+version = "0.0.0"
+dependencies = [
+ "lazyrig-core",
+ "lazyrig-disk",
+ "lazyrig-ports",
+ "lazyrig-store",
+ "tempfile",
 ]
 
 [[package]]

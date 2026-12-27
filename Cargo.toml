@@ -28,6 +28,7 @@ keyring-core = "1"
 lazyrig-agent = { path = "crates/agent" }
 lazyrig-auth = { path = "crates/auth" }
 lazyrig-config = { path = "crates/config" }
+lazyrig-context = { path = "crates/context" }
 lazyrig-core = { path = "crates/core" }
 lazyrig-store = { path = "crates/store" }
 lazyrig-disk = { path = "crates/disk" }

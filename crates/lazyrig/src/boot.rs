@@ -1,28 +1,29 @@
 //! Wire the adapters into a running agent. The one place that names concrete types.
 
-use std::{path::Path, sync::Arc};
+use std::{env, path::Path, sync::Arc};
 
-use anyhow::bail;
+use anyhow::{Context as _, bail};
 use lazyrig_agent::{Adapters, Agent, Rig, Setup};
 use lazyrig_auth::Auth;
 use lazyrig_config::{Config, Defaults, INIT_FILE};
+use lazyrig_context::SessionContext;
 use lazyrig_core::{event::Event, prompt::Retry, provider::EntityParams, scope::Scope};
 use lazyrig_disk::paths;
-use lazyrig_ports::{Models, Settings};
 use lazyrig_providers::Client;
+use lazyrig_store::{Session, Store};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-
-use crate::testkit::{Memory, MemoryContext};
 
 /// Event slots between the agents and the frontend.
 const EVENTS: usize = 256;
 
-/// A started session: its agent, the events it sends and the header line.
+/// A started session: its agent, the events it sends, the header line and its stored side.
 pub(crate) struct Booted {
     pub agent: Agent,
     pub events: mpsc::Receiver<Event>,
     pub header: String,
+    /// Close it after the agent.
+    pub session: Arc<Session>,
 }
 
 /// Read the config in `home`. Its warnings go to stderr.
@@ -40,7 +41,7 @@ pub(crate) fn config(home: &Path) -> anyhow::Result<Config> {
 /// Start one session on the model set in the config.
 ///
 /// # Errors
-/// Fails when home or the config cannot be read, or when no usable model is set.
+/// Fails when home, the config or the project's data cannot be used, or when no usable model is set.
 pub(crate) fn boot(root: &CancellationToken) -> anyhow::Result<Booted> {
     let home = paths::ensure_home()?;
     let config = config(&home)?;
@@ -54,18 +55,28 @@ pub(crate) fn boot(root: &CancellationToken) -> anyhow::Result<Booted> {
     };
 
     let client = Client::new(Arc::new(Auth::new()), Retry::default())?;
-    Ok(start(Arc::new(config), Arc::new(client), params, root))
+    let cwd = env::current_dir().context("cannot read the current folder")?;
+    let session = Store::open(&paths::project(&cwd)?)?.new_session(&params)?;
+    Ok(start(
+        Adapters {
+            models: Arc::new(client),
+            settings: Arc::new(config),
+        },
+        session,
+        params,
+        root,
+    ))
 }
 
 /// Start the session agent on these adapters.
 fn start(
-    settings: Arc<dyn Settings>,
-    models: Arc<dyn Models>,
+    adapters: Adapters,
+    session: Session,
     params: EntityParams,
     root: &CancellationToken,
 ) -> Booted {
     let (events_tx, events) = mpsc::channel(EVENTS);
-    let rig = Rig::new(Adapters { models, settings }, events_tx);
+    let rig = Rig::new(adapters, events_tx);
 
     let header = format!(
         "lazyrig {} · {}/{}",
@@ -74,24 +85,28 @@ fn start(
         params.model
     );
 
-    let memory = Memory::default();
+    let session = Arc::new(session);
     let setup = Setup {
         scope: Scope::Session,
         params,
-        ledger: Arc::new(memory.clone()),
-        ctx: Box::new(MemoryContext::new(memory)),
+        ledger: Arc::clone(&session) as _,
+        ctx: Box::new(SessionContext::new(Arc::clone(&session))),
     };
     let agent = Agent::start_session(rig, setup, root);
     Booted {
         agent,
         events,
         header,
+        session,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use lazyrig_core::{event::EventKind, provider::ProviderName, secret::Secret, status::Status};
+    use lazyrig_core::{
+        event::EventKind, ledger::Role, provider::ProviderName, secret::Secret, status::Status,
+    };
+    use lazyrig_disk::paths::Project;
     use lazyrig_ports::{CredentialSource, Credentials, KeyFuture};
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
@@ -123,7 +138,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_lua_block_reaches_the_provider_and_the_second_turn_knows_the_first() {
+    async fn a_chat_runs_from_the_lua_block_to_the_stored_lines() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(header("authorization", "Bearer k"))
@@ -149,7 +164,18 @@ mod tests {
         };
         let client = Client::new(Arc::new(OneKey), Retry::default()).unwrap();
         let root = CancellationToken::new();
-        let mut booted = start(Arc::new(config), Arc::new(client), params, &root);
+        let store = Store::open(&Project {
+            home: home.path().to_path_buf(),
+            dir: home.path().to_path_buf(),
+            key: "p-1".into(),
+        })
+        .unwrap();
+        let session = store.new_session(&params).unwrap();
+        let adapters = Adapters {
+            models: Arc::new(client),
+            settings: Arc::new(config),
+        };
+        let mut booted = start(adapters, session, params, &root);
 
         for (line, want) in [("hi", "first answer"), ("more", "second answer")] {
             booted.agent.send(line.to_owned()).unwrap();
@@ -164,5 +190,17 @@ mod tests {
             assert_eq!((text.as_str(), status), (want, Status::Closed));
         }
         booted.agent.close().await.unwrap();
+
+        let lines = booted.session.lines_after(0).unwrap();
+        let stored: Vec<_> = lines.iter().map(|l| (l.role, l.content.as_str())).collect();
+        assert_eq!(
+            stored,
+            [
+                (Role::User, "hi"),
+                (Role::Assistant, "first answer"),
+                (Role::User, "more"),
+                (Role::Assistant, "second answer"),
+            ]
+        );
     }
 }

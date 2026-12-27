@@ -5,7 +5,6 @@ mod cli;
 mod control;
 mod keys;
 mod provider;
-mod testkit;
 
 use std::process::ExitCode;
 
@@ -52,6 +51,7 @@ async fn main() -> ExitCode {
         agent,
         events,
         header,
+        session,
     } = match boot::boot(&root) {
         Ok(booted) => booted,
         Err(e) => {
@@ -76,6 +76,11 @@ async fn main() -> ExitCode {
             tracing::error!(%e, "control task failed");
             return ExitCode::from(101);
         }
+    }
+
+    // The agent is gone, so no line can follow. The replies are saved already: no exit code for this.
+    if let Err(e) = session.close() {
+        tracing::error!("session did not close: {e}");
     }
 
     if end.interrupted {

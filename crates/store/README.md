@@ -3,8 +3,8 @@
 Session data on disk. One SQLite file per project, and one locked folder per open session. SQL and paths stay
 inside; a caller sees typed values only.
 
-`Session` implements the `Ledger` port, so the agent writes lines and never sees SQL. The binary does not use it
-yet: the context still reads its lines from memory.
+`Session` implements the `Ledger` port, so the agent writes lines and never sees SQL. The `context` crate reads
+them back for each turn.
 
 ```
 $ROOT/projects/<project key>/

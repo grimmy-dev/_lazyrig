@@ -6,13 +6,13 @@ session ended into an exit code. It is the only crate that names a concrete adap
 | File | Job |
 | --- | --- |
 | `main.rs` | flags, tracing, tasks, exit code |
-| `boot.rs` | read the config, build the rig and start the session agent |
+| `boot.rs` | read the config, open the project's store and start the session agent |
 | `keys.rs` | `key set`: read a key, check it, save it |
 | `provider.rs` | `provider add`: a registry record into `init.lua`, then its key |
 | `control.rs` | turn frontend commands into agent calls |
-| `testkit.rs` | in-memory ledger and context |
 
-`testkit` holds stand-ins for adapters not built yet. Each one goes when its real adapter lands.
+Each run is a new session, saved in `~/.lazyrig/projects/<project>/sessions.db`. A run with no message leaves
+no session. There is no way to open an old one yet.
 
 ## Run
 
@@ -39,7 +39,7 @@ With no answer, such as offline, it says so and saves the key.
 | --- | --- |
 | 0 | ok |
 | 1 | the last turn failed, or `key set` or `provider add` failed |
-| 2 | bad flags, unreadable config, or no model set |
+| 2 | bad flags, unreadable config or data, or no model set |
 | 101 | the agent task panicked |
 | 130 | Ctrl-C |
 
