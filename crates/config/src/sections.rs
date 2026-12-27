@@ -30,6 +30,8 @@ pub enum Defaults {
 pub(crate) struct Sections {
     pub providers: Vec<ProviderRecord>,
     pub defaults: Defaults,
+    /// The file sets `model`, good or bad.
+    pub has_model: bool,
 }
 
 /// Reads every section from the globals the file set. A bad entry is skipped with one warning.
@@ -37,7 +39,9 @@ pub(crate) fn read(env: &Table, warnings: &mut Vec<String>) -> mlua::Result<Sect
     let mut warn = |text: String| warnings.push(format!("{INIT_FILE}: {text}"));
     unknown_keys(env, "", &KEYS, &mut warn)?;
     let providers = providers(env, &mut warn)?;
-    let defaults = match env.raw_get("model")? {
+    let model_value: Value = env.raw_get("model")?;
+    let has_model = !model_value.is_nil();
+    let defaults = match model_value {
         Value::Nil => Defaults::Unset,
         value => match model(&value, &providers) {
             Ok(params) => Defaults::Ready(params),
@@ -50,6 +54,7 @@ pub(crate) fn read(env: &Table, warnings: &mut Vec<String>) -> mlua::Result<Sect
     Ok(Sections {
         providers,
         defaults,
+        has_model,
     })
 }
 
@@ -109,7 +114,7 @@ fn record(key: &Value, block: &Table) -> Result<ProviderRecord, String> {
 }
 
 /// A URL that is safe to send a key to: `https`, or `http` to this machine only.
-fn base_url(text: &str) -> Result<Box<str>, &'static str> {
+pub(crate) fn base_url(text: &str) -> Result<Box<str>, &'static str> {
     let url = Url::parse(text).map_err(|_| "not a URL")?;
     let local = match url.host() {
         Some(Host::Domain(host)) => host == "localhost",
@@ -137,13 +142,7 @@ fn model(value: &Value, providers: &[ProviderRecord]) -> Result<EntityParams, St
     let (name, id) = text
         .split_once('/')
         .ok_or("expected \"provider/model-id\"")?;
-    let id_ok = (1..=MODEL_ID_MAX).contains(&id.len())
-        && !id.contains(|c: char| c.is_whitespace() || c.is_control());
-    if !id_ok {
-        return Err(format!(
-            "the model id must be 1-{MODEL_ID_MAX} bytes with no space"
-        ));
-    }
+    check_model_id(id).map_err(|why| format!("the model id {why}"))?;
     let record = providers
         .iter()
         .find(|record| record.name.as_str() == name)
@@ -153,6 +152,17 @@ fn model(value: &Value, providers: &[ProviderRecord]) -> Result<EntityParams, St
         model: id.into(),
         generation: Generation::default(),
     })
+}
+
+/// The rule for a bare model id.
+pub(crate) fn check_model_id(id: &str) -> Result<(), String> {
+    let ok = (1..=MODEL_ID_MAX).contains(&id.len())
+        && !id.contains(|c: char| c.is_whitespace() || c.is_control());
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("must be 1-{MODEL_ID_MAX} bytes with no space"))
+    }
 }
 
 /// Warns about each key of `table` not in `known`, so a typo is not silent. Functions are helpers and pass.

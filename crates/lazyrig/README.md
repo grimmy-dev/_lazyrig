@@ -8,6 +8,7 @@ session ended into an exit code. It is the only crate that names a concrete adap
 | `main.rs` | flags, tracing, tasks, exit code |
 | `boot.rs` | read the config, build the rig and start the session agent |
 | `keys.rs` | `key set`: read a key, check it, save it |
+| `provider.rs` | `provider add`: a registry record into `init.lua`, then its key |
 | `control.rs` | turn frontend commands into agent calls |
 | `testkit.rs` | in-memory ledger and context |
 
@@ -23,13 +24,21 @@ cargo run -q -p lazyrig -- key set gemini
 printf 'hi\nthere\n' | cargo run -q -p lazyrig -- --plain
 ```
 
+With a [registry](../providers/README.md#registry), one command writes the block and asks for the key. There is
+no public registry yet, so serve a folder of records:
+
+```sh
+python3 -m http.server 8377 --bind 127.0.0.1 --directory <registry folder> &
+LAZYRIG_REGISTRY=http://127.0.0.1:8377 cargo run -q -p lazyrig -- provider add gemini
+```
+
 `key set` also reads a key from a pipe. It asks the provider first and saves nothing when the key is refused.
 With no answer, such as offline, it says so and saves the key.
 
 | Exit | Meaning |
 | --- | --- |
 | 0 | ok |
-| 1 | the last turn failed, or `key set` failed |
+| 1 | the last turn failed, or `key set` or `provider add` failed |
 | 2 | bad flags, unreadable config, or no model set |
 | 101 | the agent task panicked |
 | 130 | Ctrl-C |

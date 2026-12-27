@@ -23,6 +23,12 @@ model = "gemini/gemini-3.1-flash-lite"
 
 Keys never go in this file.
 
+## Adding a provider
+
+`add_provider` puts one block at the end of the file and changes no line of yours. It sets `model` only when
+the file has none. It runs the new text before it writes, so a file with a lua error is refused and stays as
+it was.
+
 ## When something is wrong
 
 | Problem | Result |

@@ -21,6 +21,22 @@ config reload does not change a running turn. No usable key means no request is 
 does not, because a restricted key can work for chat and still not list models. A provider with a public
 model list, such as OpenRouter, accepts any key here.
 
+## Registry
+
+`registry::fetch` gets one provider record, `GET {registry}/v1/providers/{name}`, from static JSON files:
+
+```json
+{
+  "schema": 1,
+  "name": "gemini",
+  "dialect": "chat-completions",
+  "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+  "default_model": "gemini-3.1-flash-lite"
+}
+```
+
+A record of another schema, name or dialect is refused. The fetch stops at 64 KiB or 15 s.
+
 ## Retry rule
 
 An attempt is retried only before the first text frame. Once text is on screen, a retry would show it

@@ -3,17 +3,33 @@
 use std::{
     fs,
     io::Write,
+    path::Path,
     process::{Command, Output, Stdio},
 };
 
-/// Runs lazyrig on `input` with a fresh home that holds `init`, and no keyring to reach.
-fn lazyrig(args: &[&str], init: &str, input: &[u8]) -> Output {
+use tempfile::TempDir;
+use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+/// A fresh home that holds `init`.
+fn home(init: &str) -> TempDir {
     let home = tempfile::tempdir().unwrap();
     fs::write(home.path().join("init.lua"), init).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_lazyrig"))
+    home
+}
+
+/// The binary on `home`, with no keyring to reach.
+fn lazyrig(home: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lazyrig"));
+    command
         .args(args)
-        .env("LAZYRIG_HOME", home.path())
-        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+        .env("LAZYRIG_HOME", home)
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent");
+    command
+}
+
+/// Runs `command` with `input` on stdin.
+fn run(mut command: Command, input: &[u8]) -> Output {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -31,7 +47,7 @@ fn stderr(out: &Output) -> String {
 
 #[test]
 fn a_broken_config_exits_2_and_names_the_line() {
-    let out = lazyrig(&["--plain"], "model = = 1", b"hi\n");
+    let out = run(lazyrig(home("model = = 1").path(), &["--plain"]), b"hi\n");
 
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     assert!(out.stdout.is_empty(), "{out:?}");
@@ -49,7 +65,7 @@ fn without_a_keyring_the_turn_fails_and_stdout_stays_empty() {
         model = "p/m1"
     "#;
 
-    let out = lazyrig(&["--plain"], init, b"hi\n");
+    let out = run(lazyrig(home(init).path(), &["--plain"]), b"hi\n");
 
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(out.stdout.is_empty(), "{out:?}");
@@ -61,26 +77,39 @@ fn without_a_keyring_the_turn_fails_and_stdout_stays_empty() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_refused_key_is_not_saved_or_printed() {
-    let server = wiremock::MockServer::start().await;
-    wiremock::Mock::given(wiremock::matchers::path("/models"))
-        .respond_with(wiremock::ResponseTemplate::new(401))
+async fn provider_add_writes_the_block_and_a_refused_key_is_not_printed() {
+    let server = MockServer::start().await;
+    let record = serde_json::json!({
+        "schema": 1, "name": "p", "dialect": "chat-completions",
+        "base_url": server.uri(), "default_model": "m1"
+    });
+    Mock::given(path("/v1/providers/p"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(record))
         .expect(1)
         .mount(&server)
         .await;
-    let init = format!(
-        "providers.p = {{ dialect = 'chat-completions', base_url = '{}' }}",
-        server.uri()
-    );
+    Mock::given(path("/models"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let home = home("-- mine\n");
+    let mut command = lazyrig(home.path(), &["provider", "add", "p"]);
+    command.env("LAZYRIG_REGISTRY", server.uri());
 
-    let out = lazyrig(&["key", "set", "p"], &init, b"not-a-real-key\n");
+    let out = run(command, b"not-a-real-key\n");
 
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(out.stdout.is_empty(), "{out:?}");
     let stderr = stderr(&out);
+    assert!(stderr.contains("p added to init.lua"), "{stderr}");
     assert!(
         stderr.contains("p refused the key (HTTP 401); nothing saved"),
         "{stderr}"
     );
     assert!(!stderr.contains("not-a-real-key"), "{stderr}");
+    let init = fs::read_to_string(home.path().join("init.lua")).unwrap();
+    assert!(init.starts_with("-- mine\n"), "{init}");
+    assert!(init.contains("providers[\"p\"]"), "{init}");
+    assert!(init.ends_with("model = \"p/m1\"\n"), "{init}");
 }

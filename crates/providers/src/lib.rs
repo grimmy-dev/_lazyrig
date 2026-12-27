@@ -5,6 +5,7 @@ mod backoff;
 mod client;
 mod dialect;
 mod error;
+pub mod registry;
 mod send;
 mod sse;
 

@@ -1419,6 +1419,7 @@ dependencies = [
  "lazyrig-providers",
  "lazyrig-tui",
  "rpassword",
+ "serde_json",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -1461,6 +1462,7 @@ name = "lazyrig-config"
 version = "0.0.0"
 dependencies = [
  "lazyrig-core",
+ "lazyrig-disk",
  "lazyrig-ports",
  "mlua",
  "tempfile",
@@ -1512,6 +1514,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "thiserror",
  "tokio",
  "tracing",
  "wiremock",

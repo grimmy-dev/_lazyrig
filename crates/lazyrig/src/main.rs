@@ -4,11 +4,13 @@ mod boot;
 mod cli;
 mod control;
 mod keys;
+mod provider;
 mod testkit;
 
 use std::process::ExitCode;
 
 use clap::Parser;
+use cli::{Command, KeyCommand, ProviderCommand};
 use lazyrig_tui::plain;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -27,8 +29,12 @@ async fn main() -> ExitCode {
         .with_env_filter(filter)
         .init();
 
-    if let Some(cli::Command::Key(cli::KeyCommand::Set { provider })) = cli.command {
-        return match keys::set(&provider).await {
+    if let Some(command) = cli.command {
+        let done = match command {
+            Command::Key(KeyCommand::Set { provider }) => keys::set(&provider).await,
+            Command::Provider(ProviderCommand::Add { provider }) => provider::add(&provider).await,
+        };
+        return match done {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("lazyrig: {e:#}");

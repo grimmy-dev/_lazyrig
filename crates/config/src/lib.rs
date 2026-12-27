@@ -1,5 +1,6 @@
 //! The user's lua settings, checked and typed. A bad value costs one warning and that value, never the session.
 
+mod add;
 mod eval;
 mod sections;
 
@@ -12,6 +13,7 @@ use std::{
 use lazyrig_core::provider::ProviderRecord;
 use lazyrig_ports::Settings;
 
+pub use add::{AddError, NewProvider, add_provider};
 pub use sections::Defaults;
 use sections::Sections;
 
@@ -41,12 +43,7 @@ impl Config {
     /// # Errors
     /// [`ConfigError`] when the file exists but cannot be read as UTF-8 text.
     pub fn load(home: &Path) -> Result<Self, ConfigError> {
-        let path = home.join(INIT_FILE);
-        match fs::read_to_string(&path) {
-            Ok(text) => Ok(Self::parse(&text)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::parse("")),
-            Err(source) => Err(ConfigError { path, source }),
-        }
+        Ok(Self::parse(&read_init(home)?))
     }
 
     /// Settings from lua text. A lua error drops the whole file: half a config is worse than none.
@@ -82,6 +79,16 @@ impl Config {
 impl Settings for Config {
     fn providers(&self) -> Arc<[ProviderRecord]> {
         Arc::clone(&self.providers)
+    }
+}
+
+/// The text of `init.lua` in `home`, empty when there is no file.
+fn read_init(home: &Path) -> Result<String, ConfigError> {
+    let path = home.join(INIT_FILE);
+    match fs::read_to_string(&path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(source) => Err(ConfigError { path, source }),
     }
 }
 

@@ -11,6 +11,7 @@ publish.workspace = true
 
 [dependencies]
 lazyrig-core.workspace = true
+lazyrig-disk.workspace = true
 lazyrig-ports.workspace = true
 mlua.workspace = true
 thiserror.workspace = true

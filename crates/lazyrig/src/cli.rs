@@ -20,6 +20,19 @@ pub(crate) enum Command {
     /// Manage provider keys.
     #[command(subcommand)]
     Key(KeyCommand),
+    /// Manage providers.
+    #[command(subcommand)]
+    Provider(ProviderCommand),
+}
+
+/// What to do with a provider.
+#[derive(clap::Subcommand)]
+pub(crate) enum ProviderCommand {
+    /// Declare a provider from the registry in init.lua, then ask for its key.
+    Add {
+        /// Provider name in the registry.
+        provider: ProviderName,
+    },
 }
 
 /// What to do with a key.
