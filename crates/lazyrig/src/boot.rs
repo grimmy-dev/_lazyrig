@@ -7,10 +7,13 @@ use lazyrig_agent::{Adapters, Agent, Rig, Setup};
 use lazyrig_auth::Auth;
 use lazyrig_config::{Config, Defaults, INIT_FILE};
 use lazyrig_context::SessionContext;
-use lazyrig_core::{event::Event, prompt::Retry, provider::EntityParams, scope::Scope};
+use lazyrig_core::{
+    event::Event, prompt::Retry, provider::EntityParams, scope::Scope, time::Timeouts,
+};
 use lazyrig_disk::paths;
 use lazyrig_providers::Client;
 use lazyrig_store::{Session, Store};
+use lazyrig_ticker::Ticker;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -61,6 +64,7 @@ pub(crate) fn boot(root: &CancellationToken) -> anyhow::Result<Booted> {
         Adapters {
             models: Arc::new(client),
             settings: Arc::new(config),
+            clock: Arc::new(Ticker::new(Timeouts::default)),
         },
         session,
         params,
@@ -103,17 +107,17 @@ fn start(
 
 #[cfg(test)]
 mod tests {
-    use lazyrig_core::{
-        event::EventKind, ledger::Role, provider::ProviderName, secret::Secret, status::Status,
-    };
+    use lazyrig_core::{ledger::Role, provider::ProviderName, secret::Secret};
     use lazyrig_disk::paths::Project;
     use lazyrig_ports::{CredentialSource, Credentials, KeyFuture};
+    use lazyrig_tui::plain;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{body_string_contains, header, method},
     };
 
     use super::*;
+    use crate::control;
 
     /// Gives every provider the key `k`.
     #[derive(Clone, Copy)]
@@ -138,7 +142,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_chat_runs_from_the_lua_block_to_the_stored_lines() {
+    async fn a_chat_runs_from_typed_lines_to_the_screen_and_the_store() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(header("authorization", "Bearer k"))
@@ -174,24 +178,31 @@ mod tests {
         let adapters = Adapters {
             models: Arc::new(client),
             settings: Arc::new(config),
+            clock: Arc::new(Ticker::new(Timeouts::default)),
         };
-        let mut booted = start(adapters, session, params, &root);
+        let Booted {
+            agent,
+            events,
+            header,
+            session,
+        } = start(adapters, session, params, &root);
+        let options = plain::Options {
+            header,
+            usage: true,
+        };
+        let (commands, commands_rx) = mpsc::channel(4);
+        let control = tokio::spawn(control::run(agent, commands_rx));
+        let mut out = Vec::new();
 
-        for (line, want) in [("hi", "first answer"), ("more", "second answer")] {
-            booted.agent.send(line.to_owned()).unwrap();
-            let mut text = String::new();
-            let status = loop {
-                match booted.events.recv().await.unwrap().kind {
-                    EventKind::Text(delta) => text.push_str(&delta),
-                    EventKind::TurnEnd { status } => break status,
-                    _ => {}
-                }
-            };
-            assert_eq!((text.as_str(), status), (want, Status::Closed));
-        }
-        booted.agent.close().await.unwrap();
+        let end = plain::run_on(&options, commands, events, &b"hi\nmore\n"[..], &mut out).await;
 
-        let lines = booted.session.lines_after(0).unwrap();
+        control.await.unwrap().unwrap();
+        assert!(!end.last_failed);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "first answer\nsecond answer\n"
+        );
+        let lines = session.lines_after(0).unwrap();
         let stored: Vec<_> = lines.iter().map(|l| (l.role, l.content.as_str())).collect();
         assert_eq!(
             stored,

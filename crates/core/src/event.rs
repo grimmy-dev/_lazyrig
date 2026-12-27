@@ -43,6 +43,8 @@ pub enum EventKind {
     TurnEnd {
         /// End state.
         status: Status,
+        /// How long the turn ran.
+        took: Duration,
     },
     /// A user line reached the ledger.
     Accepted(Accepted),

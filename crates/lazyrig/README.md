@@ -32,6 +32,8 @@ python3 -m http.server 8377 --bind 127.0.0.1 --directory <registry folder> &
 LAZYRIG_REGISTRY=http://127.0.0.1:8377 cargo run -q -p lazyrig -- provider add gemini
 ```
 
+Add `-u` to see the tokens of each turn.
+
 `key set` also reads a key from a pipe. It asks the provider first and saves nothing when the key is refused.
 With no answer, such as offline, it says so and saves the key.
 

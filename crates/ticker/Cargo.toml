@@ -16,6 +16,7 @@ lazyrig-ports.workspace = true
 parking_lot.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["time"] }
+tracing.workspace = true
 
 [lints]
 workspace = true

@@ -1,19 +1,29 @@
 //! The line frontend: lines in on stdin, model text out on stdout, everything else on stderr.
 
-use std::{borrow::Cow, io::IsTerminal};
+use std::{borrow::Cow, io::IsTerminal, time::Duration};
 
 use lazyrig_core::{
     event::{CredError, Event, EventKind, Failure},
+    prompt::UsageDelta,
     status::Status,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Stdout},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     select,
     signal::ctrl_c,
     sync::mpsc,
 };
 
 use crate::protocol::Command;
+
+/// What a plain session shows on stderr.
+#[derive(Debug)]
+pub struct Options {
+    /// First line, before any prompt.
+    pub header: String,
+    /// Add each turn's tokens to its footer.
+    pub usage: bool,
+}
 
 /// How a plain session ended. The binary picks the exit code from it.
 #[derive(Debug, Default)]
@@ -24,16 +34,27 @@ pub struct PlainEnd {
     pub interrupted: bool,
 }
 
-/// Read lines until EOF or Ctrl-C. Each line is one turn, and the next prompt waits for its end.
+/// Read stdin until EOF or Ctrl-C. Each line is one turn, and the next prompt waits for its end.
 pub async fn run(
+    options: &Options,
+    commands: mpsc::Sender<Command>,
+    events: mpsc::Receiver<Event>,
+) -> PlainEnd {
+    let input = BufReader::new(tokio::io::stdin());
+    run_on(options, commands, events, input, tokio::io::stdout()).await
+}
+
+/// [`run`] on any input and output, so a test needs no process.
+pub async fn run_on(
+    options: &Options,
     commands: mpsc::Sender<Command>,
     mut events: mpsc::Receiver<Event>,
-    header: &str,
+    input: impl AsyncBufRead + Unpin,
+    mut out: impl AsyncWrite + Unpin,
 ) -> PlainEnd {
-    eprintln!("{header}");
+    eprintln!("{}", options.header);
     let tty = std::io::stdin().is_terminal();
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut out = tokio::io::stdout();
+    let mut lines = input.lines();
     let mut end = PlainEnd::default();
 
     loop {
@@ -61,7 +82,7 @@ pub async fn run(
             Ok(None) | Err(_) => break,
         }
 
-        match wait_turn(&commands, &mut events, &mut out).await {
+        match wait_turn(options, &commands, &mut events, &mut out).await {
             None => break,
             Some(turn) => {
                 end.last_failed = turn.failed;
@@ -84,12 +105,14 @@ struct TurnDone {
 
 /// Print the turn's events until `TurnEnd`. `None` when the agent is gone.
 async fn wait_turn(
+    options: &Options,
     commands: &mpsc::Sender<Command>,
     events: &mut mpsc::Receiver<Event>,
-    out: &mut Stdout,
+    out: &mut (impl AsyncWrite + Unpin),
 ) -> Option<TurnDone> {
     let mut wrote = false;
     let mut failure = None;
+    let mut used = UsageDelta::default();
     let mut interrupted = false;
 
     loop {
@@ -111,13 +134,15 @@ async fn wait_turn(
                     "  retrying · attempt {attempt} failed ({reason:?}), next in {}s",
                     after.as_secs()
                 ),
+                EventKind::Usage(step) => add(&mut used, step.counts),
                 EventKind::Failed(f) => failure = Some(f),
-                EventKind::TurnEnd { status } => {
+                EventKind::TurnEnd { status, took } => {
                     if wrote {
                         let _ = out.write_all(b"\n").await;
                         let _ = out.flush().await;
                     }
-                    eprintln!("{}", footer(status, failure.as_deref()));
+                    let used = options.usage.then_some(used);
+                    eprintln!("{}", footer(status, took, failure.as_deref(), used));
                     return Some(TurnDone { failed: status == Status::Error, interrupted });
                 }
                 _ => {}
@@ -127,13 +152,47 @@ async fn wait_turn(
 }
 
 /// The stderr line that closes a turn.
-fn footer(status: Status, failure: Option<&Failure>) -> String {
+fn footer(
+    status: Status,
+    took: Duration,
+    failure: Option<&Failure>,
+    used: Option<UsageDelta>,
+) -> String {
+    let took = span(took);
+    let tokens = used.map(tokens).unwrap_or_default();
     match status {
-        Status::Closed => "* done".to_owned(),
-        Status::Cancelled => "* stopped".to_owned(),
-        Status::Error => format!("* failed · {}", reason(failure)),
-        Status::Active | Status::Idle => "* ended".to_owned(),
+        Status::Closed => format!("* done in {took}{tokens}"),
+        Status::Cancelled => format!("* stopped after {took}{tokens}"),
+        Status::Error => format!("* failed after {took} · {}{tokens}", reason(failure)),
+        Status::Active | Status::Idle => format!("* ended after {took}{tokens}"),
     }
+}
+
+/// The token part of a footer.
+fn tokens(used: UsageDelta) -> String {
+    let (input, output) = (used.input, used.output);
+    match used.cache_read {
+        0 => format!(" · {input} in, {output} out"),
+        cached => format!(" · {input} in, {output} out, {cached} cached"),
+    }
+}
+
+/// `3.2s`, or `2m 05s` from a minute on.
+fn span(took: Duration) -> String {
+    let secs = took.as_secs();
+    if secs < 60 {
+        format!("{:.1}s", took.as_secs_f64())
+    } else {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    }
+}
+
+/// Add one step's counts to the turn's.
+fn add(total: &mut UsageDelta, step: UsageDelta) {
+    total.input = total.input.saturating_add(step.input);
+    total.output = total.output.saturating_add(step.output);
+    total.cache_read = total.cache_read.saturating_add(step.cache_read);
+    total.cache_write = total.cache_write.saturating_add(step.cache_write);
 }
 
 /// A short reason for a failed turn, with the fix when it is a key.
@@ -157,5 +216,36 @@ fn reason(failure: Option<&Failure>) -> Cow<'_, str> {
             | Failure::Ledger { detail },
         ) => (&**detail).into(),
         None => "unknown".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_footer_tells_time_reason_and_tokens() {
+        let took = Duration::from_millis(3240);
+        let mut used = UsageDelta {
+            input: 24,
+            output: 7,
+            ..UsageDelta::default()
+        };
+        assert_eq!(footer(Status::Closed, took, None, None), "* done in 3.2s");
+        assert_eq!(
+            footer(Status::Closed, took, None, Some(used)),
+            "* done in 3.2s · 24 in, 7 out"
+        );
+        used.cache_read = 5;
+        let failure = Failure::Truncated { bytes: 1 };
+        assert_eq!(
+            footer(
+                Status::Error,
+                Duration::from_secs(125),
+                Some(&failure),
+                Some(used)
+            ),
+            "* failed after 2m 05s · stream cut · 24 in, 7 out, 5 cached"
+        );
     }
 }

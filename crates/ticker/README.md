@@ -48,8 +48,8 @@ pulse.beat();
 let took = watch.finish();   // or drop it: the same cleanup, without the elapsed
 ```
 
-`watch` must run inside a tokio runtime: the first call spawns the reaper. The ticker logs nothing yet.
-One line per fired timer comes with the binary.
+`watch` must run inside a tokio runtime: the first call spawns the reaper. A fired timer logs
+one warning with its kind, owner, reason and run time, never its label.
 
 ## Test
 

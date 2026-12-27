@@ -31,6 +31,7 @@ lazyrig-config = { path = "crates/config" }
 lazyrig-context = { path = "crates/context" }
 lazyrig-core = { path = "crates/core" }
 lazyrig-store = { path = "crates/store" }
+lazyrig-ticker = { path = "crates/ticker" }
 lazyrig-disk = { path = "crates/disk" }
 lazyrig-tui = { path = "crates/tui" }
 lazyrig-ports = { path = "crates/ports" }

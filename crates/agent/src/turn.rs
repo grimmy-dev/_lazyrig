@@ -1,6 +1,6 @@
 //! One turn, from the user line to `TurnEnd`.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use futures_util::StreamExt;
 use lazyrig_core::{
@@ -9,6 +9,7 @@ use lazyrig_core::{
     prompt::{Frame, Part, Step, StopReason, UsageDelta},
     provider::ProviderName,
     status::Status,
+    time::{TickId, TickKind},
 };
 use lazyrig_ports::{ModelCall, ModelError};
 use tokio_util::sync::CancellationToken;
@@ -17,6 +18,8 @@ use crate::worker::Worker;
 
 /// Run one turn for `text`: record the line, call the model, record the reply.
 pub(crate) async fn run(w: &mut Worker, text: String, cancel: &CancellationToken) {
+    let clock = &w.rig.adapters.clock;
+    let tick = clock.start(TickKind::Turn, w.scope, None, None);
     let line = NewMessage {
         turn: Turn::New,
         role: Role::User,
@@ -28,7 +31,7 @@ pub(crate) async fn run(w: &mut Worker, text: String, cancel: &CancellationToken
         Ok(conv) => conv,
         Err(err) => {
             let detail = err.to_string().into();
-            return fail(w, Failure::Ledger { detail }).await;
+            return fail(w, Failure::Ledger { detail }, tick).await;
         }
     };
     w.emit(EventKind::TurnStart { conv }).await;
@@ -36,16 +39,23 @@ pub(crate) async fn run(w: &mut Worker, text: String, cancel: &CancellationToken
 
     let mut step = Step::default();
     let outcome = call_model(w, cancel, &mut step).await;
-    finish(w, outcome, step).await;
+    finish(w, outcome, step, tick).await;
 }
 
 /// End a turn whose user line never reached the ledger. There is no conv to reply into.
-async fn fail(w: &mut Worker, failure: Failure) {
+async fn fail(w: &mut Worker, failure: Failure, tick: TickId) {
+    let took = stop(w, tick);
     w.emit(EventKind::Failed(Box::new(failure))).await;
     w.emit(EventKind::TurnEnd {
         status: Status::Error,
+        took,
     })
     .await;
+}
+
+/// End the turn's tick and say how long it ran.
+fn stop(w: &Worker, tick: TickId) -> Duration {
+    w.rig.adapters.clock.stop(tick).unwrap_or_default()
 }
 
 /// How the model part of a turn ended.
@@ -190,7 +200,8 @@ fn text_len(step: &Step) -> usize {
 }
 
 /// Write the assistant line, then report how the turn ended. Every turn with a conv ends here.
-async fn finish(w: &mut Worker, outcome: Outcome, step: Step) {
+async fn finish(w: &mut Worker, outcome: Outcome, step: Step, tick: TickId) {
+    let took = stop(w, tick);
     let mut content = String::new();
     // By value, so each part's String moves out instead of being copied.
     for Part::Text { text } in step.parts {
@@ -213,7 +224,7 @@ async fn finish(w: &mut Worker, outcome: Outcome, step: Step) {
         role: Role::Assistant,
         content,
         usage,
-        duration: None,
+        duration: Some(u32::try_from(took.as_millis()).unwrap_or(u32::MAX)),
     };
     // A reply that could not be saved makes the turn an error, whatever the model did.
     let outcome = match w.ledger.append(line) {
@@ -229,5 +240,5 @@ async fn finish(w: &mut Worker, outcome: Outcome, step: Step) {
     if let Outcome::Failed(failure) = outcome {
         w.emit(EventKind::Failed(Box::new(failure))).await;
     }
-    w.emit(EventKind::TurnEnd { status }).await;
+    w.emit(EventKind::TurnEnd { status, took }).await;
 }

@@ -1,27 +1,36 @@
 //! In-memory ports for agent tests.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    num::NonZeroU64,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use futures_util::{StreamExt, stream};
 use lazyrig_agent::{Adapters, Rig, Setup};
 use lazyrig_core::{
     event::Event,
-    id::ConvId,
+    id::{ConvId, ToolId},
     ledger::NewMessage,
     prompt::{Frame, Msg, Step},
     provider::{Dialect, EntityParams, Generation, ProviderRecord},
     scope::Scope,
+    time::{TickId, TickKind, WatchKind},
 };
 use lazyrig_ports::{
-    Context, ContextError, FrameStream, Ledger, LedgerError, ModelCall, ModelError, Models,
-    Settings,
+    Clock, Context, ContextError, FrameStream, Ledger, LedgerError, ModelCall, ModelError, Models,
+    Settings, Watch,
 };
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+/// What every turn takes on the fake clock.
+pub const TURN: Duration = Duration::from_millis(1500);
 
 /// Keeps every appended line.
 #[derive(Default)]
 pub struct FakeLedger {
-    lines: Mutex<Vec<NewMessage>>,
+    pub lines: Mutex<Vec<NewMessage>>,
 }
 
 impl FakeLedger {
@@ -85,6 +94,39 @@ impl Settings for FakeSettings {
     }
 }
 
+/// Every tick ran for `TURN`.
+struct FakeClock;
+
+impl Clock for FakeClock {
+    fn start(&self, _: TickKind, _: Scope, _: Option<ToolId>, _: Option<Arc<str>>) -> TickId {
+        TickId::new(NonZeroU64::MIN)
+    }
+
+    fn stop(&self, _: TickId) -> Option<Duration> {
+        Some(TURN)
+    }
+
+    fn elapsed(&self, _: TickId) -> Option<Duration> {
+        Some(TURN)
+    }
+
+    fn stop_all(&self, _: Scope) -> Duration {
+        TURN
+    }
+
+    fn watch(
+        &self,
+        _: WatchKind,
+        _: Scope,
+        _: Option<ToolId>,
+        _: Option<Arc<str>>,
+        _: Option<Duration>,
+        _: CancellationToken,
+    ) -> Box<dyn Watch> {
+        unreachable!("a turn arms no timer")
+    }
+}
+
 /// A session rig on fakes that plays `script`, its event receiver, a session setup and its ledger.
 pub fn setup(
     script: Script,
@@ -98,6 +140,7 @@ pub fn setup(
                 hang,
             }),
             settings: Arc::new(FakeSettings),
+            clock: Arc::new(FakeClock),
         },
         events,
     );

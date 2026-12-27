@@ -10,6 +10,10 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub plain: bool,
 
+    /// Show the tokens of each turn.
+    #[arg(short, long, requires = "plain")]
+    pub usage: bool,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }

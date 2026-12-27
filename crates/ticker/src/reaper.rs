@@ -137,11 +137,17 @@ fn due(now: Instant, timer: &Timer) -> tokio::time::Instant {
 fn fire(table: &Table, id: TickId, timer: &Timer, expiry: Expiry) {
     // A token that already fired (`stop_all`, a parent stop) is not an expiry (G1). Both
     // can still race in a tiny window; the only cost is a wrong reason text.
-    if !timer.cancel.is_cancelled() {
+    let spent = !timer.cancel.is_cancelled();
+    if spent {
         let _ = timer.expired.set(expiry);
     }
     timer.cancel.cancel();
-    let _ = table.remove(id);
+    let entry = table.remove(id);
+    // No label: it can be a shell command.
+    if let Some(entry) = entry.filter(|_| spent) {
+        let ran_ms = entry.start.elapsed().as_millis();
+        tracing::warn!(kind = ?entry.kind, owner = %entry.owner, ?expiry, ran_ms, "timer fired");
+    }
 }
 
 #[cfg(test)]

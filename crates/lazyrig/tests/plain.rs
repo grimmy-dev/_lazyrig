@@ -70,10 +70,7 @@ fn without_a_keyring_the_turn_fails_and_stdout_stays_empty() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(out.stdout.is_empty(), "{out:?}");
     let stderr = stderr(&out);
-    assert!(
-        stderr.contains("* failed · credential, no keyring"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("credential, no keyring"), "{stderr}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

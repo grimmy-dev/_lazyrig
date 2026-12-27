@@ -30,7 +30,8 @@ async fn send_runs_one_turn() {
         matches!(
             kind,
             EventKind::TurnEnd {
-                status: Status::Closed
+                status: Status::Closed,
+                ..
             }
         ),
         "{kind:?}"

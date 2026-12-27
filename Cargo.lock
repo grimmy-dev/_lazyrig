@@ -1449,6 +1449,7 @@ dependencies = [
  "lazyrig-ports",
  "lazyrig-providers",
  "lazyrig-store",
+ "lazyrig-ticker",
  "lazyrig-tui",
  "rpassword",
  "serde_json",
@@ -1587,6 +1588,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "tokio",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]

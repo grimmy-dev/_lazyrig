@@ -58,12 +58,14 @@ async fn reply_streams_into_events_and_the_ledger() {
         matches!(
             kinds[5],
             EventKind::TurnEnd {
-                status: Status::Closed
+                status: Status::Closed,
+                took: fakes::TURN
             }
         ),
         "{kinds:?}"
     );
     assert_eq!(ledger.contents(), ["hi", "hello"]);
+    assert_eq!(ledger.lines.lock().unwrap()[1].duration, Some(1500));
     agent.close().await.unwrap();
 }
 
@@ -83,7 +85,8 @@ async fn stop_keeps_the_text() {
         matches!(
             kind,
             EventKind::TurnEnd {
-                status: Status::Cancelled
+                status: Status::Cancelled,
+                ..
             }
         ),
         "{kind:?}"
@@ -111,7 +114,8 @@ async fn provider_error_fails_the_turn() {
         matches!(
             kinds[3],
             EventKind::TurnEnd {
-                status: Status::Error
+                status: Status::Error,
+                ..
             }
         ),
         "{kinds:?}"

@@ -64,7 +64,11 @@ async fn main() -> ExitCode {
     let control = tokio::spawn(control::run(agent, commands_rx));
 
     // `commands` moves in; its drop on return is what ends the control loop.
-    let end = plain::run(commands, events, &header).await;
+    let options = plain::Options {
+        header,
+        usage: cli.usage,
+    };
+    let end = plain::run(&options, commands, events).await;
 
     match control.await {
         Ok(Ok(())) => {}
