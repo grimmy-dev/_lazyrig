@@ -29,6 +29,7 @@ lazyrig-agent = { path = "crates/agent" }
 lazyrig-auth = { path = "crates/auth" }
 lazyrig-config = { path = "crates/config" }
 lazyrig-core = { path = "crates/core" }
+lazyrig-store = { path = "crates/store" }
 lazyrig-disk = { path = "crates/disk" }
 lazyrig-tui = { path = "crates/tui" }
 lazyrig-ports = { path = "crates/ports" }
@@ -38,6 +39,7 @@ mlua = { version = "0.12", features = ["lua54", "vendored"] }
 parking_lot = "0.13"
 reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls", "stream", "system-proxy"] }
 rpassword = "8"
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -49,6 +51,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 trash = "5"
 url = "2"
+uuid = { version = "1", features = ["v7"] }
 wiremock = "0.6"
 # Not the tokio runtime: its store panics when it is dropped on a tokio thread.
 zbus-secret-service-keyring-store = { version = "1", features = ["rt-async-io-crypto-rust"] }
