@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use lazyrig_core::{
     ledger::Role,
-    prompt::{Msg, Part, Step},
+    prompt::{Msg, Part, Step, ToolResult},
 };
 use lazyrig_ports::{Context, ContextError};
 use lazyrig_store::{Session, StoreError};
@@ -56,6 +56,10 @@ impl Context for SessionContext {
 
     fn step(&mut self, step: Step) {
         self.messages.push(Msg::Assistant(step.parts));
+    }
+
+    fn feed(&mut self, results: Vec<ToolResult>) {
+        self.messages.push(Msg::Tool(results));
     }
 
     fn messages(&self) -> &[Msg] {
@@ -120,9 +124,18 @@ mod tests {
             parts: text("step"),
             ..Step::default()
         });
+        let results = vec![ToolResult {
+            call_id: "1".into(),
+            text: "r".to_owned(),
+        }];
+        ctx.feed(results.clone());
         assert_eq!(
             ctx.messages(),
-            [Msg::User(text("q1")), Msg::Assistant(text("step"))]
+            [
+                Msg::User(text("q1")),
+                Msg::Assistant(text("step")),
+                Msg::Tool(results)
+            ]
         );
 
         say(Turn::Same, Role::Assistant, "a1");

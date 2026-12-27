@@ -42,6 +42,12 @@ to the first text and to the end, retries, and one word for the outcome.
 
 A record of another schema, name or dialect is refused. The fetch stops at 64 KiB or 15 s.
 
+## Tool calls
+
+A dialect sends the tool list with each request and gives back whole calls, however the server cut them up. A
+call can carry provider data that must go back unchanged with it, such as Gemini's signature; the dialect keeps
+it as it came. A step that hit its token limit gives no calls, because the last one can be half written.
+
 ## Retry rule
 
 An attempt is retried only before the first text frame. Once text is on screen, a retry would show it

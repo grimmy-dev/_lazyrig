@@ -16,9 +16,12 @@ use crate::{StoreError, error::io};
 /// How long a call waits for another lazyrig's write.
 const BUSY_MAX: Duration = Duration::from_secs(5);
 /// Newest schema this build knows: the version of the last step.
-const VERSION: i32 = 1;
+const VERSION: i32 = 2;
 /// Schema steps by version. The file's `user_version` is the last one it has.
-const STEPS: [(i32, &str); 1] = [(VERSION, include_str!("schema.sql"))];
+const STEPS: [(i32, &str); 2] = [
+    (1, include_str!("schema.sql")),
+    (VERSION, include_str!("schema_2.sql")),
+];
 
 /// The open database.
 pub(crate) struct Db(Mutex<Connection>);
@@ -128,6 +131,25 @@ mod tests {
         assert_eq!(pragma("user_version"), VERSION.to_string());
         let mode = fs::metadata(dir.join("s.db")).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn an_old_file_gets_the_new_steps_and_keeps_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = Connection::open(dir.path().join("s.db")).unwrap();
+        old.execute_batch(STEPS[0].1).unwrap();
+        old.pragma_update(None, "user_version", 1).unwrap();
+        let row = "INSERT INTO sessions VALUES ('a', NULL, 'session', 'closed', 'p', 'm', 0, 0, 0)";
+        old.execute(row, []).unwrap();
+        drop(old);
+
+        let db = Db::open(dir.path(), "s.db").unwrap();
+
+        let count = |table| -> i64 {
+            let sql = format!("SELECT count(*) FROM {table}");
+            db.lock().query_row(&sql, [], |row| row.get(0)).unwrap()
+        };
+        assert_eq!((count("sessions"), count("tools")), (1, 0));
     }
 
     #[test]

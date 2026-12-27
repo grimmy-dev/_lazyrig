@@ -33,7 +33,8 @@ python3 -m http.server 8377 --bind 127.0.0.1 --directory <registry folder> &
 LAZYRIG_REGISTRY=http://127.0.0.1:8377 cargo run -q -p lazyrig -- provider add gemini
 ```
 
-Add `-u` to see the tokens of each turn.
+The model can read files of the current project; [`tools`](../tools/README.md) has the limits. Add `-u` to see
+the tokens of each turn, tool steps included.
 
 `key set` also reads a key from a pipe. It asks the provider first and saves nothing when the key is refused.
 With no answer, such as offline, it says so and saves the key.
@@ -55,6 +56,7 @@ Nothing is logged to the terminal, so a frontend owns the whole screen.
 | --- | --- |
 | `start` | version, session, model, and how long the config, the client and the store took |
 | `model request` | how long the key took, the first text and the whole reply, the retries, and how it ended |
+| `tool call` | the tool, how long it ran and the size of its result, never its arguments |
 | `turn ended`, `turn failed` | how long the turn ran and its tokens, or one word for why it failed |
 | `panic` | the place in the code, without the panic text |
 | `exit` | exit code and uptime |

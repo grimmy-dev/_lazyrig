@@ -7,6 +7,7 @@ mod error;
 mod ledger;
 mod models;
 mod settings;
+mod tools;
 
 pub use clock::{Clock, Watch};
 pub use context::Context;
@@ -15,6 +16,7 @@ pub use error::{ContextError, LedgerError, ModelError};
 pub use ledger::Ledger;
 pub use models::{FrameStream, ModelCall, Models};
 pub use settings::Settings;
+pub use tools::{ToolFuture, ToolOutput, ToolRunner};
 
 #[cfg(test)]
 mod tests {
@@ -23,8 +25,8 @@ mod tests {
     // Compiling is the test: a generic method or an `impl Trait` return on any port breaks it.
     #[test]
     fn ports_are_object_safe() {
+        fn take_scoped(_: &dyn Ledger, _: &dyn ToolRunner) {}
         fn take_all(
-            _: &dyn Ledger,
             _: &mut dyn Context,
             _: &dyn Models,
             _: &dyn Settings,
@@ -33,6 +35,6 @@ mod tests {
             _: &dyn Clock,
         ) {
         }
-        let _ = take_all;
+        let _ = (take_scoped, take_all);
     }
 }

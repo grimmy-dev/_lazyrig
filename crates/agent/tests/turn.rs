@@ -4,8 +4,8 @@ mod fakes;
 
 use lazyrig_agent::Agent;
 use lazyrig_core::{
-    event::{Event, EventKind, Failure},
-    prompt::{Frame, StopReason, UsageDelta},
+    event::{Cut, Event, EventKind, Failure},
+    prompt::{Frame, StopReason, ToolCall, UsageDelta},
     status::Status,
 };
 use lazyrig_ports::ModelError;
@@ -34,7 +34,7 @@ async fn reply_streams_into_events_and_the_ledger() {
         Ok(Frame::Usage(usage)),
         Ok(Frame::Done(StopReason::End)),
     ];
-    let (rig, mut events, setup, ledger) = fakes::setup(script, false);
+    let (rig, mut events, setup, ledger) = fakes::setup(vec![script], false);
     let agent = Agent::start_session(rig, setup, &CancellationToken::new());
 
     agent.send("hi".to_owned()).unwrap();
@@ -59,7 +59,8 @@ async fn reply_streams_into_events_and_the_ledger() {
             kinds[5],
             EventKind::TurnEnd {
                 status: Status::Closed,
-                took: fakes::TURN
+                took: fakes::TURN,
+                cut: None,
             }
         ),
         "{kinds:?}"
@@ -72,7 +73,7 @@ async fn reply_streams_into_events_and_the_ledger() {
 #[tokio::test]
 async fn stop_keeps_the_text() {
     let script = vec![Ok(Frame::Text("par".into()))];
-    let (rig, mut events, setup, ledger) = fakes::setup(script, true);
+    let (rig, mut events, setup, ledger) = fakes::setup(vec![script], true);
     let agent = Agent::start_session(rig, setup, &CancellationToken::new());
 
     agent.send("hi".to_owned()).unwrap();
@@ -104,7 +105,7 @@ async fn provider_error_fails_the_turn() {
         retryable: true,
         retry_after: None,
     })];
-    let (rig, mut events, setup, ledger) = fakes::setup(script, false);
+    let (rig, mut events, setup, ledger) = fakes::setup(vec![script], false);
     let agent = Agent::start_session(rig, setup, &CancellationToken::new());
 
     agent.send("hi".to_owned()).unwrap();
@@ -131,5 +132,91 @@ async fn provider_error_fails_the_turn() {
         }
     ));
     assert_eq!(ledger.contents(), ["hi", "[failed: provider]"]);
+    agent.close().await.unwrap();
+}
+
+/// A step that says `text` and calls `look`.
+fn tool_step(text: &str) -> fakes::Script {
+    let call = ToolCall {
+        id: "1".into(),
+        name: "look".into(),
+        args: "{}".into(),
+        extra: None,
+    };
+    let usage = UsageDelta {
+        input: 3,
+        ..UsageDelta::default()
+    };
+    vec![
+        Ok(Frame::Text(text.into())),
+        Ok(Frame::Call(Box::new(call))),
+        Ok(Frame::Usage(usage)),
+        Ok(Frame::Done(StopReason::ToolUse)),
+    ]
+}
+
+/// Events up to the end of the turn.
+async fn turn(events: &mut mpsc::Receiver<Event>) -> Vec<EventKind> {
+    let mut kinds = Vec::new();
+    loop {
+        kinds.push(events.recv().await.unwrap().kind);
+        if let Some(EventKind::TurnEnd { .. }) = kinds.last() {
+            return kinds;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_tool_result_reaches_the_next_step() {
+    let scripts = vec![tool_step("one"), tool_step("two")];
+    let (rig, mut events, setup, ledger) = fakes::setup(scripts, false);
+    let agent = Agent::start_session(rig, setup, &CancellationToken::new());
+
+    agent.send("hi".to_owned()).unwrap();
+    let kinds = turn(&mut events).await;
+
+    let mut screen = String::new();
+    let mut tools = 0;
+    for kind in &kinds {
+        match kind {
+            EventKind::Text(text) => screen.push_str(text),
+            EventKind::Tool(tool) => {
+                tools += 1;
+                assert_eq!((&*tool.name, &*tool.label), ("look", "here"));
+            }
+            _ => {}
+        }
+    }
+    // The fake model ends with the last result, so the loop fed it back.
+    assert_eq!(screen, "one\n\ntwo\n\nsaw {}");
+    assert_eq!(tools, 2);
+    assert_eq!(ledger.contents(), ["hi", "one\n\ntwo\n\nsaw {}"]);
+    let usage = ledger.lines.lock().unwrap()[1].usage.clone().unwrap();
+    assert_eq!(usage.counts.input, 6);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_model_that_loops_on_tools_is_stopped() {
+    let scripts = (0..60).map(|_| tool_step("x")).collect();
+    let (rig, mut events, setup, ledger) = fakes::setup(scripts, false);
+    let agent = Agent::start_session(rig, setup, &CancellationToken::new());
+
+    agent.send("hi".to_owned()).unwrap();
+    let kinds = turn(&mut events).await;
+
+    let tools = kinds.iter().filter(|k| matches!(k, EventKind::Tool(_)));
+    assert_eq!(tools.count(), 50);
+    let end = kinds.last().unwrap();
+    let shown = matches!(
+        end,
+        EventKind::TurnEnd {
+            cut: Some(Cut::StepLimit),
+            ..
+        }
+    );
+    assert!(shown, "{end:?}");
+    let reply = &ledger.contents()[1];
+    assert!(reply.ends_with("\n[step limit reached]"), "{reply}");
     agent.close().await.unwrap();
 }

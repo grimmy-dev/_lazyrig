@@ -33,6 +33,21 @@ pub struct Usage {
     pub counts: UsageDelta,
 }
 
+/// One finished tool call to record.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ToolRecord<'a> {
+    /// Tool name as the model wrote it.
+    pub name: &'a str,
+    /// Its JSON arguments.
+    pub args: &'a str,
+    /// It gave an error back.
+    pub failed: bool,
+    /// How long it ran, in millis.
+    pub duration: u32,
+    /// Size of the text it gave back.
+    pub bytes: usize,
+}
+
 /// One line to append. The store rejects `usage` or `duration` on a `User` line.
 #[derive(Clone, PartialEq, Debug)]
 pub struct NewMessage {

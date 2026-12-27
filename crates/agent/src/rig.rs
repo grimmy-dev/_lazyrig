@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use lazyrig_core::event::Event;
-use lazyrig_ports::{Clock, Models, Settings};
+use lazyrig_ports::{Clock, Models, Settings, ToolRunner};
 use tokio::sync::mpsc;
 
 /// The ports shared by every agent of a session.
@@ -12,6 +12,8 @@ pub struct Adapters {
     pub models: Arc<dyn Models>,
     /// The user's settings.
     pub settings: Arc<dyn Settings>,
+    /// The tools the model may call.
+    pub tools: Arc<dyn ToolRunner>,
     /// Times each turn.
     pub clock: Arc<dyn Clock>,
 }

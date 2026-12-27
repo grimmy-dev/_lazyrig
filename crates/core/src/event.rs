@@ -35,6 +35,8 @@ pub enum EventKind {
         /// Why the attempt failed.
         reason: RetryReason,
     },
+    /// A tool call ended.
+    Tool(Box<ToolDone>),
     /// One step's tokens.
     Usage(Box<Usage>),
     /// Turn failure, sent right before `TurnEnd`.
@@ -45,9 +47,47 @@ pub enum EventKind {
         status: Status,
         /// How long the turn ran.
         took: Duration,
+        /// Why the reply of a closed turn is not whole.
+        cut: Option<Cut>,
     },
     /// A user line reached the ledger.
     Accepted(Accepted),
+}
+
+/// Why a turn that did not fail has no whole reply.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cut {
+    /// The reply hit `max_output`.
+    OutputLimit,
+    /// The model refused.
+    Refused,
+    /// The model still wanted tools after the last allowed step.
+    StepLimit,
+}
+
+impl Cut {
+    /// The text that marks it, in the ledger and on the screen.
+    #[must_use]
+    pub const fn mark(self) -> &'static str {
+        match self {
+            Self::OutputLimit => MARK_OUTPUT_LIMIT,
+            Self::Refused => MARK_REFUSED,
+            Self::StepLimit => MARK_STEP_LIMIT,
+        }
+    }
+}
+
+/// A finished tool call, as the user sees it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ToolDone {
+    /// Tool name.
+    pub name: Box<str>,
+    /// What it worked on, such as a path. Safe to print: no control characters.
+    pub label: Box<str>,
+    /// It gave an error back.
+    pub failed: bool,
+    /// How long it ran.
+    pub took: Duration,
 }
 
 /// What the ledger accepted. Sent in send order per scope.
@@ -155,6 +195,8 @@ impl Failure {
 pub const MARK_OUTPUT_LIMIT: &str = "[output limit reached]";
 /// Model refused.
 pub const MARK_REFUSED: &str = "[refused by model]";
+/// The turn used all its steps.
+pub const MARK_STEP_LIMIT: &str = "[step limit reached]";
 /// User stopped the turn.
 pub const MARK_CANCELLED: &str = "[cancelled by user]";
 /// Stream died mid-reply.

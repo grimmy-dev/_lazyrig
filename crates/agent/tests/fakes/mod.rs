@@ -1,6 +1,7 @@
 //! In-memory ports for agent tests.
 
 use std::{
+    collections::VecDeque,
     num::NonZeroU64,
     sync::{Arc, Mutex},
     time::Duration,
@@ -11,15 +12,15 @@ use lazyrig_agent::{Adapters, Rig, Setup};
 use lazyrig_core::{
     event::Event,
     id::{ConvId, ToolId},
-    ledger::NewMessage,
-    prompt::{Frame, Msg, Step},
+    ledger::{NewMessage, ToolRecord},
+    prompt::{Frame, Msg, Part, Step, StopReason, ToolCall, ToolDef, ToolResult},
     provider::{Dialect, EntityParams, Generation, ProviderRecord},
     scope::Scope,
     time::{TickId, TickKind, WatchKind},
 };
 use lazyrig_ports::{
     Clock, Context, ContextError, FrameStream, Ledger, LedgerError, ModelCall, ModelError, Models,
-    Settings, Watch,
+    Settings, ToolFuture, ToolOutput, ToolRunner, Watch,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -46,6 +47,10 @@ impl Ledger for FakeLedger {
         self.lines.lock().unwrap().push(msg);
         Ok("c0000001".parse().unwrap())
     }
+
+    fn record_tool(&self, _: ToolRecord<'_>) -> Result<(), LedgerError> {
+        Ok(())
+    }
 }
 
 struct FakeContext(Vec<Msg>);
@@ -55,7 +60,13 @@ impl Context for FakeContext {
         Ok(())
     }
 
-    fn step(&mut self, _step: Step) {}
+    fn step(&mut self, step: Step) {
+        self.0.push(Msg::Assistant(step.parts));
+    }
+
+    fn feed(&mut self, results: Vec<ToolResult>) {
+        self.0.push(Msg::Tool(results));
+    }
 
     fn messages(&self) -> &[Msg] {
         &self.0
@@ -65,15 +76,26 @@ impl Context for FakeContext {
 /// Frames the fake model sends, in order.
 pub type Script = Vec<Result<Frame, ModelError>>;
 
-/// Plays one script, then ends, or waits forever when `hang` is set.
+/// Plays one script per call, then ends, or waits forever when `hang` is set. With no script left it
+/// replies with the last tool result.
 struct FakeModels {
-    script: Mutex<Option<Script>>,
+    scripts: Mutex<VecDeque<Script>>,
     hang: bool,
 }
 
 impl Models for FakeModels {
-    fn send(&self, _call: ModelCall<'_>) -> FrameStream<'_> {
-        let script = self.script.lock().unwrap().take().unwrap_or_default();
+    fn send(&self, call: ModelCall<'_>) -> FrameStream<'_> {
+        let script = self.scripts.lock().unwrap().pop_front();
+        let script = script.unwrap_or_else(|| match call.messages {
+            [.., Msg::Assistant(parts), Msg::Tool(results)] => {
+                assert!(matches!(parts.last(), Some(Part::Call(_))), "{parts:?}");
+                vec![
+                    Ok(Frame::Text(results[0].text.as_str().into())),
+                    Ok(Frame::Done(StopReason::End)),
+                ]
+            }
+            _ => Vec::new(),
+        });
         if self.hang {
             Box::pin(stream::iter(script).chain(stream::pending()))
         } else {
@@ -91,6 +113,31 @@ impl Settings for FakeSettings {
             dialect: Dialect::ChatCompletions,
             base_url: "https://example.invalid".into(),
         }])
+    }
+}
+
+/// One tool, `look`, that says what it was asked.
+struct FakeTools;
+
+impl ToolRunner for FakeTools {
+    fn defs(&self) -> &[ToolDef] {
+        const {
+            &[ToolDef {
+                name: "look",
+                description: "",
+                params: "{}",
+            }]
+        }
+    }
+
+    fn run<'a>(&'a self, call: &'a ToolCall) -> ToolFuture<'a> {
+        Box::pin(async {
+            ToolOutput {
+                label: "here".into(),
+                text: format!("saw {}", call.args),
+                failed: false,
+            }
+        })
     }
 }
 
@@ -127,19 +174,20 @@ impl Clock for FakeClock {
     }
 }
 
-/// A session rig on fakes that plays `script`, its event receiver, a session setup and its ledger.
+/// A session rig on fakes that plays `scripts`, its event receiver, a session setup and its ledger.
 pub fn setup(
-    script: Script,
+    scripts: Vec<Script>,
     hang: bool,
 ) -> (Arc<Rig>, mpsc::Receiver<Event>, Setup, Arc<FakeLedger>) {
     let (events, rx) = mpsc::channel(256);
     let rig = Rig::new(
         Adapters {
             models: Arc::new(FakeModels {
-                script: Mutex::new(Some(script)),
+                scripts: Mutex::new(scripts.into()),
                 hang,
             }),
             settings: Arc::new(FakeSettings),
+            tools: Arc::new(FakeTools),
             clock: Arc::new(FakeClock),
         },
         events,

@@ -20,6 +20,10 @@ A turn records the user line, streams the model's reply to the frontend as it ar
 reply with how long the turn ran. Stop, a model error or a dropped stream still end with one assistant line that says why, and one
 `TurnEnd`.
 
+When the model calls tools, the turn runs them in order, records each in the ledger, gives the results back and
+calls the model again. It ends when a step has no calls, or after 50 steps. A tool that fails is an answer to
+the model, not the end of the turn.
+
 ## Test
 
 ```sh

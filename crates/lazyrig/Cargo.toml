@@ -21,6 +21,7 @@ lazyrig-ports.workspace = true
 lazyrig-providers.workspace = true
 lazyrig-store.workspace = true
 lazyrig-ticker.workspace = true
+lazyrig-tools.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 rpassword.workspace = true

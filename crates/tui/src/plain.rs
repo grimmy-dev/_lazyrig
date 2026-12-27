@@ -3,7 +3,7 @@
 use std::{borrow::Cow, io::IsTerminal, time::Duration};
 
 use lazyrig_core::{
-    event::{CredError, Event, EventKind, Failure},
+    event::{CredError, Cut, Event, EventKind, Failure, ToolDone},
     prompt::UsageDelta,
     status::Status,
 };
@@ -111,6 +111,7 @@ async fn wait_turn(
     out: &mut (impl AsyncWrite + Unpin),
 ) -> Option<TurnDone> {
     let mut wrote = false;
+    let mut mid_line = false;
     let mut failure = None;
     let mut used = UsageDelta::default();
     let mut interrupted = false;
@@ -129,20 +130,29 @@ async fn wait_turn(
                     let _ = out.write_all(delta.as_bytes()).await;
                     let _ = out.flush().await;
                     wrote = true;
+                    mid_line = !delta.ends_with('\n');
                 }
                 EventKind::Retrying { attempt, after, reason } => eprintln!(
                     "  retrying · attempt {attempt} failed ({reason:?}), next in {}s",
                     after.as_secs()
                 ),
-                EventKind::Usage(step) => add(&mut used, step.counts),
+                EventKind::Usage(step) => used.add(step.counts),
+                EventKind::Tool(tool) => {
+                    // On a terminal both streams share the screen, so the line must not follow half a text line.
+                    if mid_line && std::io::stdout().is_terminal() {
+                        eprintln!();
+                    }
+                    mid_line = false;
+                    eprintln!("{}", tool_line(&tool));
+                }
                 EventKind::Failed(f) => failure = Some(f),
-                EventKind::TurnEnd { status, took } => {
+                EventKind::TurnEnd { status, took, cut } => {
                     if wrote {
                         let _ = out.write_all(b"\n").await;
                         let _ = out.flush().await;
                     }
                     let used = options.usage.then_some(used);
-                    eprintln!("{}", footer(status, took, failure.as_deref(), used));
+                    eprintln!("{}", footer(status, took, cut, failure.as_deref(), used));
                     return Some(TurnDone { failed: status == Status::Error, interrupted });
                 }
                 _ => {}
@@ -151,17 +161,32 @@ async fn wait_turn(
     }
 }
 
+/// The stderr line of a tool call.
+fn tool_line(tool: &ToolDone) -> String {
+    let how = if tool.failed { "failed" } else { "done" };
+    format!(
+        "  {} {} · {how} in {}",
+        tool.name,
+        tool.label,
+        span(tool.took)
+    )
+}
+
 /// The stderr line that closes a turn.
 fn footer(
     status: Status,
     took: Duration,
+    cut: Option<Cut>,
     failure: Option<&Failure>,
     used: Option<UsageDelta>,
 ) -> String {
     let took = span(took);
     let tokens = used.map(tokens).unwrap_or_default();
     match status {
-        Status::Closed => format!("* done in {took}{tokens}"),
+        Status::Closed => match cut {
+            Some(cut) => format!("* done in {took} · {}{tokens}", cut.mark()),
+            None => format!("* done in {took}{tokens}"),
+        },
         Status::Cancelled => format!("* stopped after {took}{tokens}"),
         Status::Error => format!("* failed after {took} · {}{tokens}", reason(failure)),
         Status::Active | Status::Idle => format!("* ended after {took}{tokens}"),
@@ -185,14 +210,6 @@ fn span(took: Duration) -> String {
     } else {
         format!("{}m {:02}s", secs / 60, secs % 60)
     }
-}
-
-/// Add one step's counts to the turn's.
-fn add(total: &mut UsageDelta, step: UsageDelta) {
-    total.input = total.input.saturating_add(step.input);
-    total.output = total.output.saturating_add(step.output);
-    total.cache_read = total.cache_read.saturating_add(step.cache_read);
-    total.cache_write = total.cache_write.saturating_add(step.cache_write);
 }
 
 /// A short reason for a failed turn, with the fix when it is a key.
@@ -231,10 +248,13 @@ mod tests {
             output: 7,
             ..UsageDelta::default()
         };
-        assert_eq!(footer(Status::Closed, took, None, None), "* done in 3.2s");
         assert_eq!(
-            footer(Status::Closed, took, None, Some(used)),
-            "* done in 3.2s · 24 in, 7 out"
+            footer(Status::Closed, took, None, None, None),
+            "* done in 3.2s"
+        );
+        assert_eq!(
+            footer(Status::Closed, took, Some(Cut::StepLimit), None, Some(used)),
+            "* done in 3.2s · [step limit reached] · 24 in, 7 out"
         );
         used.cache_read = 5;
         let failure = Failure::Truncated { bytes: 1 };
@@ -242,6 +262,7 @@ mod tests {
             footer(
                 Status::Error,
                 Duration::from_secs(125),
+                None,
                 Some(&failure),
                 Some(used)
             ),

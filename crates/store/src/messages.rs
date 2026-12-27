@@ -2,7 +2,7 @@
 
 use lazyrig_core::{
     id::ConvId,
-    ledger::{NewMessage, Role, Turn},
+    ledger::{NewMessage, Role, ToolRecord, Turn},
 };
 use lazyrig_ports::{Ledger, LedgerError};
 use rusqlite::{ErrorCode, OptionalExtension, params};
@@ -11,6 +11,8 @@ use crate::{Session, StoreError, now_ms};
 
 /// Largest line, in bytes. Above any model's context window.
 const LINE_MAX: usize = 1 << 20;
+/// Most bytes kept of a tool call's arguments.
+const ARGS_MAX: usize = 16 << 10;
 
 /// One stored line.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -55,6 +57,40 @@ impl Ledger for Session {
             return Err(LedgerError::Invalid("the session is closed".into()));
         }
         insert(self, &msg).map_err(ledger_error)?
+    }
+
+    fn record_tool(&self, tool: ToolRecord<'_>) -> Result<(), LedgerError> {
+        let status = if tool.failed { "error" } else { "success" };
+        let args = &tool.args[..tool.args.floor_char_boundary(ARGS_MAX)];
+        let closed = self.closed.lock();
+        if *closed {
+            return Err(LedgerError::Invalid("the session is closed".into()));
+        }
+        // The conv comes from the last line, so a call before any line writes no row.
+        let written = self
+            .db
+            .lock()
+            .prepare_cached(
+                "INSERT INTO tools (session, conv, name, status, at, duration, bytes, args)
+                 SELECT session, conv, ?2, ?3, ?4, ?5, ?6, ?7 FROM messages
+                 WHERE session = ?1 ORDER BY id DESC LIMIT 1",
+            )
+            .and_then(|mut insert| {
+                insert.execute(params![
+                    self.id.to_string(),
+                    tool.name,
+                    status,
+                    now_ms(),
+                    tool.duration,
+                    i64::try_from(tool.bytes).unwrap_or(i64::MAX),
+                    args,
+                ])
+            })
+            .map_err(ledger_error)?;
+        if written == 0 {
+            return Err(LedgerError::Invalid("no conv to join".into()));
+        }
+        Ok(())
     }
 }
 
@@ -211,6 +247,40 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_call_joins_the_last_conv() {
+        let home = tempfile::tempdir().unwrap();
+        let store = store(home.path());
+        let session = start(&store);
+        let args = "é".repeat(ARGS_MAX);
+        let tool = ToolRecord {
+            name: "read_file",
+            args: &args,
+            failed: true,
+            duration: 3,
+            bytes: 10,
+        };
+        assert!(matches!(
+            session.record_tool(tool),
+            Err(LedgerError::Invalid(_))
+        ));
+
+        for _ in 0..2 {
+            session.append(line(Turn::New, Role::User, "q")).unwrap();
+        }
+        session.record_tool(tool).unwrap();
+
+        let sql = "SELECT conv, name, status, length(CAST(args AS BLOB)) FROM tools";
+        let row: (i64, String, String, i64) = store
+            .db
+            .lock()
+            .query_row(sql, [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .unwrap();
+        assert_eq!(row, (1, "read_file".into(), "error".into(), 16 << 10));
+    }
+
+    #[test]
     fn a_bad_line_is_refused_and_not_stored() {
         let home = tempfile::tempdir().unwrap();
         let store = store(home.path());
@@ -235,6 +305,17 @@ mod tests {
         session.append(line(Turn::New, Role::User, "q")).unwrap();
         session.close().unwrap();
         assert!(invalid(line(Turn::New, Role::User, "late")));
+        let tool = ToolRecord {
+            name: "t",
+            args: "{}",
+            failed: false,
+            duration: 0,
+            bytes: 0,
+        };
+        assert!(matches!(
+            session.record_tool(tool),
+            Err(LedgerError::Invalid(_))
+        ));
     }
 
     #[test]

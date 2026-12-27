@@ -1,6 +1,6 @@
 //! The messages of one scope, built per turn.
 
-use lazyrig_core::prompt::{Msg, Step};
+use lazyrig_core::prompt::{Msg, Step, ToolResult};
 
 use crate::ContextError;
 
@@ -15,6 +15,9 @@ pub trait Context: Send {
 
     /// Add a finished model step as an assistant message.
     fn step(&mut self, step: Step);
+
+    /// Add the results of the last step's tool calls, one per call.
+    fn feed(&mut self, results: Vec<ToolResult>);
 
     /// The messages to send next.
     fn messages(&self) -> &[Msg];

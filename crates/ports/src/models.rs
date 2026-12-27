@@ -4,7 +4,7 @@ use std::pin::Pin;
 
 use futures_core::Stream;
 use lazyrig_core::{
-    prompt::{Frame, Msg},
+    prompt::{Frame, Msg, ToolDef},
     provider::{Generation, ProviderRecord},
 };
 
@@ -22,6 +22,8 @@ pub struct ModelCall<'a> {
     pub model: &'a str,
     /// The conversation so far.
     pub messages: &'a [Msg],
+    /// Tools the model may call.
+    pub tools: &'a [ToolDef],
     /// Knobs for the call.
     pub generation: Generation,
 }

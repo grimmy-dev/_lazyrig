@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 #[tokio::test]
 async fn send_runs_one_turn() {
     let (rig, mut events, setup, ledger) =
-        fakes::setup(vec![Ok(Frame::Done(StopReason::End))], false);
+        fakes::setup(vec![vec![Ok(Frame::Done(StopReason::End))]], false);
     let agent = Agent::start_session(rig, setup, &CancellationToken::new());
 
     agent.send("hi".to_owned()).unwrap();

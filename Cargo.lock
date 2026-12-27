@@ -1465,6 +1465,7 @@ dependencies = [
  "lazyrig-providers",
  "lazyrig-store",
  "lazyrig-ticker",
+ "lazyrig-tools",
  "lazyrig-tui",
  "rpassword",
  "serde_json",
@@ -1606,6 +1607,20 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "lazyrig-tools"
+version = "0.0.0"
+dependencies = [
+ "lazyrig-core",
+ "lazyrig-disk",
+ "lazyrig-ports",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

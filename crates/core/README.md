@@ -13,9 +13,9 @@ It grows only when another crate needs a new type.
 | `scope` | `Scope`: who owns a call, record, tick or tab |
 | `status` | `Status`: lifecycle state |
 | `provider` | `ProviderName`, `Dialect`, `ProviderRecord`, `Effort`, `Generation`, `EntityParams` |
-| `prompt` | `Part`, `Msg`, `Step`, `Frame`, `StopReason`, `UsageDelta`, `Retry`, `RetryReason` |
-| `ledger` | `Role`, `Turn`, `Usage`, `NewMessage` |
-| `event` | `Event`, `EventKind`, `Failure`, `CredError`, `Accepted`, `MARK_*` |
+| `prompt` | `Part`, `Msg`, `ToolCall`, `ToolResult`, `ToolDef`, `Step`, `Frame`, `StopReason`, `UsageDelta`, `Retry`, `RetryReason` |
+| `ledger` | `Role`, `Turn`, `Usage`, `NewMessage`, `ToolRecord` |
+| `event` | `Event`, `EventKind`, `ToolDone`, `Cut`, `Failure`, `CredError`, `Accepted`, `MARK_*` |
 | `secret` | `Secret`: a key that never prints and is wiped on drop |
 | `time` | `TickId`, `TickKind`, `WatchKind`, `Tick`, `Budget`, `Timeouts`, `Expiry` |
 | `pulse` | `Pulse`, `Hold`: activity signal of a running task |

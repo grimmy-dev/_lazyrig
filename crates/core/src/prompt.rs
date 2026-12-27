@@ -10,6 +10,41 @@ pub enum Part {
         /// The text.
         text: String,
     },
+    /// A tool call. Only the model writes one.
+    Call(ToolCall),
+}
+
+/// A tool the model asks to run.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ToolCall {
+    /// The provider's id. The result carries the same one.
+    pub id: Box<str>,
+    /// Tool name, not checked.
+    pub name: Box<str>,
+    /// Arguments as the model wrote them: JSON text, not checked.
+    pub args: Box<str>,
+    /// Provider data that must go back unchanged with the call, as JSON text. Gemini signs its calls here.
+    pub extra: Option<Box<str>>,
+}
+
+/// What a call gave back.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ToolResult {
+    /// Id of the call.
+    pub call_id: Box<str>,
+    /// Text for the model. A failed call says why.
+    pub text: String,
+}
+
+/// A tool as the model sees it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ToolDef {
+    /// Name to call it by.
+    pub name: &'static str,
+    /// When and how to use it.
+    pub description: &'static str,
+    /// JSON schema of the arguments.
+    pub params: &'static str,
 }
 
 /// One message of a model call.
@@ -19,6 +54,8 @@ pub enum Msg {
     User(Vec<Part>),
     /// From the model.
     Assistant(Vec<Part>),
+    /// The results of the calls in the message before.
+    Tool(Vec<ToolResult>),
 }
 
 /// Token counts of one step or one turn. `u32` keeps `Frame` at 24 bytes. Add with
@@ -33,6 +70,16 @@ pub struct UsageDelta {
     pub cache_read: u32,
     /// Prompt tokens written to cache.
     pub cache_write: u32,
+}
+
+impl UsageDelta {
+    /// Adds the counts of another step.
+    pub fn add(&mut self, step: Self) {
+        self.input = self.input.saturating_add(step.input);
+        self.output = self.output.saturating_add(step.output);
+        self.cache_read = self.cache_read.saturating_add(step.cache_read);
+        self.cache_write = self.cache_write.saturating_add(step.cache_write);
+    }
 }
 
 /// One model step, folded from its stream in arrival order.
@@ -55,6 +102,14 @@ impl Step {
             });
         }
     }
+
+    /// The tool calls, in model order.
+    pub fn calls(&self) -> impl Iterator<Item = &ToolCall> {
+        self.parts.iter().filter_map(|part| match part {
+            Part::Call(call) => Some(call),
+            Part::Text { .. } => None,
+        })
+    }
 }
 
 /// Why the model stopped.
@@ -62,17 +117,21 @@ impl Step {
 pub enum StopReason {
     /// Reply finished.
     End,
+    /// Waits for the results of its tool calls.
+    ToolUse,
     /// Hit `max_output`.
     MaxTokens,
     /// Refused or filtered.
     Refusal,
 }
 
-/// One decoded stream frame. Order: deltas, then `Usage` once, then `Done`.
+/// One decoded stream frame. Order: text deltas, calls, then `Usage` once, then `Done`.
 #[derive(PartialEq, Debug)]
 pub enum Frame {
     /// Text delta.
     Text(Box<str>),
+    /// A whole tool call.
+    Call(Box<ToolCall>),
     /// An attempt failed before any text; the client waits `after`, then tries again.
     Retrying {
         /// The attempt that failed, from 1.

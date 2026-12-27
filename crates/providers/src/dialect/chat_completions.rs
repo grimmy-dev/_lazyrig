@@ -5,12 +5,13 @@ use std::borrow::Cow;
 use bytes::Bytes;
 use lazyrig_core::{
     event::CredError,
-    prompt::{Frame, Msg, Part, StopReason, UsageDelta},
+    prompt::{Frame, Msg, Part, StopReason, ToolCall, ToolDef, UsageDelta},
     provider::{Effort, ProviderName, ProviderRecord},
 };
 use lazyrig_ports::{ModelCall, ModelError};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 use crate::{error::http_error, send::Request};
 
@@ -18,6 +19,10 @@ use crate::{error::http_error, send::Request};
 const PATH: &str = "/chat/completions";
 /// Model list path under `base_url`.
 const MODELS_PATH: &str = "/models";
+/// Most calls in one step.
+const CALLS_MAX: usize = 64;
+/// Most bytes of all names and arguments in one step.
+const ARGS_MAX: usize = 1 << 20;
 /// The payload that ends the stream.
 const DONE: &[u8] = b"[DONE]";
 
@@ -25,6 +30,8 @@ const DONE: &[u8] = b"[DONE]";
 struct Body<'a> {
     model: &'a str,
     messages: Vec<Message<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<Tool<'a>>,
     stream: bool,
     stream_options: StreamOptions,
     max_tokens: u32,
@@ -42,14 +49,52 @@ struct StreamOptions {
 #[derive(Serialize)]
 struct Message<'a> {
     role: &'static str,
-    content: Cow<'a, str>,
+    /// Left out when the model only called tools.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<Cow<'a, str>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tool_calls: Vec<CallOut<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct CallOut<'a> {
+    id: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: FunctionOut<'a>,
+    /// Gemini's signature. It refuses the next step when this does not come back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extra_content: Option<&'a RawValue>,
+}
+
+#[derive(Serialize)]
+struct FunctionOut<'a> {
+    name: &'a str,
+    arguments: &'a str,
+}
+
+#[derive(Serialize)]
+struct Tool<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: FunctionDef<'a>,
+}
+
+#[derive(Serialize)]
+struct FunctionDef<'a> {
+    name: &'a str,
+    description: &'a str,
+    parameters: &'a RawValue,
 }
 
 /// Builds the POST for `call`: URL and JSON body. The key header comes later, from `authorize`.
 pub(super) fn encode(call: &ModelCall<'_>) -> Result<Request, ModelError> {
     let body = Body {
         model: call.model,
-        messages: call.messages.iter().map(message).collect(),
+        messages: messages(call.messages)?,
+        tools: tools(call.tools)?,
         stream: true,
         stream_options: StreamOptions {
             include_usage: true,
@@ -98,22 +143,72 @@ pub(super) fn authorize(
     Ok(())
 }
 
-/// One message; parts join into one string, borrowed when there is one part.
-fn message(msg: &Msg) -> Message<'_> {
-    let (role, parts) = match msg {
-        Msg::User(parts) => ("user", parts),
-        Msg::Assistant(parts) => ("assistant", parts),
-    };
-    let content = match parts.as_slice() {
-        [Part::Text { text }] => Cow::Borrowed(text.as_str()),
-        parts => Cow::Owned(
-            parts
-                .iter()
-                .map(|Part::Text { text }| text.as_str())
-                .collect(),
-        ),
-    };
-    Message { role, content }
+/// The messages of the call. Each tool result is a message of its own on this wire.
+fn messages(msgs: &[Msg]) -> Result<Vec<Message<'_>>, ModelError> {
+    let mut out = Vec::with_capacity(msgs.len());
+    for msg in msgs {
+        match msg {
+            Msg::User(parts) => out.push(message("user", parts)?),
+            Msg::Assistant(parts) => out.push(message("assistant", parts)?),
+            Msg::Tool(results) => out.extend(results.iter().map(|result| Message {
+                role: "tool",
+                content: Some(Cow::Borrowed(&result.text)),
+                tool_calls: Vec::new(),
+                tool_call_id: Some(&result.call_id),
+            })),
+        }
+    }
+    Ok(out)
+}
+
+/// One message; text parts join into one string, borrowed when there is one part.
+fn message<'a>(role: &'static str, parts: &'a [Part]) -> Result<Message<'a>, ModelError> {
+    let mut content: Option<Cow<'a, str>> = None;
+    let mut tool_calls = Vec::new();
+    for part in parts {
+        match part {
+            Part::Text { text } => match &mut content {
+                None => content = Some(Cow::Borrowed(text)),
+                Some(joined) => joined.to_mut().push_str(text),
+            },
+            Part::Call(call) => tool_calls.push(CallOut {
+                id: &call.id,
+                kind: "function",
+                function: FunctionOut {
+                    name: &call.name,
+                    arguments: &call.args,
+                },
+                extra_content: call.extra.as_deref().map(raw).transpose()?,
+            }),
+        }
+    }
+    Ok(Message {
+        role,
+        content,
+        tool_calls,
+        tool_call_id: None,
+    })
+}
+
+/// The tools offered with the call.
+fn tools(defs: &[ToolDef]) -> Result<Vec<Tool<'_>>, ModelError> {
+    defs.iter()
+        .map(|def| {
+            Ok(Tool {
+                kind: "function",
+                function: FunctionDef {
+                    name: def.name,
+                    description: def.description,
+                    parameters: raw(def.params)?,
+                },
+            })
+        })
+        .collect()
+}
+
+/// JSON text that goes into the body as it is.
+fn raw(json: &str) -> Result<&RawValue, ModelError> {
+    serde_json::from_str(json).map_err(|_| ModelError::Decode("request part is not JSON".into()))
 }
 
 /// `Medium` is the provider default, so it is not sent.
@@ -146,6 +241,37 @@ struct Choice<'a> {
 struct Delta<'a> {
     #[serde(borrow)]
     content: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    tool_calls: Option<Vec<CallDelta<'a>>>,
+}
+
+/// A piece of a tool call. The first piece has the id and the name, later ones add to the arguments.
+#[derive(Deserialize)]
+struct CallDelta<'a> {
+    index: Option<u32>,
+    #[serde(borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    function: Option<FunctionDelta<'a>>,
+    #[serde(borrow)]
+    extra_content: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct FunctionDelta<'a> {
+    #[serde(borrow)]
+    name: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    arguments: Option<Cow<'a, str>>,
+}
+
+/// A call being put together.
+struct Draft {
+    index: Option<u32>,
+    id: String,
+    name: String,
+    args: String,
+    extra: Option<Box<str>>,
 }
 
 #[derive(Deserialize)]
@@ -177,11 +303,12 @@ struct OwnedError {
     message: Option<String>,
 }
 
-/// Stream state of one attempt. The stop reason and usage are held until the stream ends.
+/// Stream state of one attempt. The calls, the stop reason and the usage are held until the stream ends.
 pub(crate) struct Decoder {
     provider: ProviderName,
     stop: Option<StopReason>,
     usage: Option<UsageDelta>,
+    calls: Vec<Draft>,
     done: bool,
 }
 
@@ -191,6 +318,7 @@ impl Decoder {
             provider,
             stop: None,
             usage: None,
+            calls: Vec::new(),
             done: false,
         }
     }
@@ -222,10 +350,13 @@ impl Decoder {
             self.usage = Some(usage_delta(&usage));
         }
         if let Some(choice) = chunk.choices.into_iter().next() {
-            if let Some(text) = choice.delta.and_then(|d| d.content)
-                && !text.is_empty()
-            {
-                out.push(Frame::Text(text.into()));
+            if let Some(delta) = choice.delta {
+                if let Some(text) = delta.content.filter(|text| !text.is_empty()) {
+                    out.push(Frame::Text(text.into()));
+                }
+                for piece in delta.tool_calls.into_iter().flatten() {
+                    self.add_call(piece)?;
+                }
             }
             if let Some(reason) = choice.finish_reason {
                 self.stop = Some(stop_reason(&reason));
@@ -246,12 +377,77 @@ impl Decoder {
         Err(ModelError::Truncated { bytes: 0 })
     }
 
+    /// Adds a piece to its call, or starts a call. Some servers give every call the index 0 or none, so a
+    /// new id starts a call too.
+    fn add_call(&mut self, piece: CallDelta<'_>) -> Result<(), ModelError> {
+        let id = piece.id.unwrap_or_default();
+        let open = match piece.index {
+            Some(_) => self.calls.iter().rposition(|c| c.index == piece.index),
+            None => self.calls.len().checked_sub(1),
+        };
+        let known = open.filter(|at| id.is_empty() || self.calls[*at].id == *id);
+        let at = known.unwrap_or_else(|| {
+            self.calls.push(Draft {
+                index: piece.index,
+                id: id.into_owned(),
+                name: String::new(),
+                args: String::new(),
+                extra: None,
+            });
+            self.calls.len() - 1
+        });
+        let call = &mut self.calls[at];
+        if let Some(function) = piece.function {
+            call.name.push_str(&function.name.unwrap_or_default());
+            call.args.push_str(&function.arguments.unwrap_or_default());
+        }
+        if let Some(extra) = piece.extra_content {
+            call.extra = Some(extra.get().into());
+        }
+        let bytes: usize = self.calls.iter().map(|c| c.name.len() + c.args.len()).sum();
+        if self.calls.len() > CALLS_MAX || bytes > ARGS_MAX {
+            return Err(ModelError::Decode("too many tool calls in one step".into()));
+        }
+        Ok(())
+    }
+
     fn finish(&mut self, out: &mut Vec<Frame>) {
+        let mut stop = self.stop.unwrap_or(StopReason::End);
+        // A step cut at its token limit can hold half a call, so its calls are dropped.
+        if matches!(stop, StopReason::End | StopReason::ToolUse) {
+            // Some servers say `stop` for a step with calls.
+            stop = if self.calls.is_empty() {
+                StopReason::End
+            } else {
+                StopReason::ToolUse
+            };
+            for (n, call) in self.calls.drain(..).enumerate() {
+                out.push(Frame::Call(Box::new(whole_call(n, call))));
+            }
+        }
         if let Some(usage) = self.usage.take() {
             out.push(Frame::Usage(usage));
         }
-        out.push(Frame::Done(self.stop.unwrap_or(StopReason::End)));
+        out.push(Frame::Done(stop));
         self.done = true;
+    }
+}
+
+/// The finished call. An id or arguments the server left out are filled in, so the call can be sent back.
+fn whole_call(n: usize, call: Draft) -> ToolCall {
+    let (mut id, mut args) = (call.id, call.args);
+    if id.is_empty() {
+        // Not a form any provider uses, so it cannot meet an id the server gave.
+        id = format!("lazyrig_{n}");
+    }
+    if args.is_empty() {
+        args.push_str("{}");
+    }
+    ToolCall {
+        id: id.into(),
+        name: call.name.into(),
+        args: args.into(),
+        extra: call.extra,
     }
 }
 
@@ -274,6 +470,7 @@ fn stop_reason(reason: &str) -> StopReason {
     match reason {
         "length" => StopReason::MaxTokens,
         "content_filter" => StopReason::Refusal,
+        "tool_calls" | "function_call" => StopReason::ToolUse,
         _ => StopReason::End,
     }
 }
@@ -295,7 +492,10 @@ pub(super) fn error_message(body: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use lazyrig_core::provider::{Dialect, Generation};
+    use lazyrig_core::{
+        prompt::ToolResult,
+        provider::{Dialect, Generation},
+    };
 
     use super::*;
 
@@ -328,11 +528,26 @@ mod tests {
                 Part::Text { text: "a".into() },
                 Part::Text { text: "b".into() },
             ]),
+            Msg::Assistant(vec![Part::Call(ToolCall {
+                id: "c1".into(),
+                name: "look".into(),
+                args: r#"{"at":1}"#.into(),
+                extra: Some(r#"{"google":{"thought_signature":"s"}}"#.into()),
+            })]),
+            Msg::Tool(vec![ToolResult {
+                call_id: "c1".into(),
+                text: "seen".into(),
+            }]),
         ];
         let call = ModelCall {
             provider: &record,
             model: "m1",
             messages: &messages,
+            tools: &[ToolDef {
+                name: "look",
+                description: "d",
+                params: r#"{"type":"object"}"#,
+            }],
             generation: Generation {
                 effort: Effort::High,
                 max_output: 100,
@@ -353,8 +568,17 @@ mod tests {
                 "model": "m1",
                 "messages": [
                     { "role": "user", "content": "hi" },
-                    { "role": "assistant", "content": "ab" }
+                    { "role": "assistant", "content": "ab" },
+                    { "role": "assistant", "tool_calls": [{
+                        "id": "c1", "type": "function",
+                        "function": { "name": "look", "arguments": "{\"at\":1}" },
+                        "extra_content": { "google": { "thought_signature": "s" } }
+                    }] },
+                    { "role": "tool", "tool_call_id": "c1", "content": "seen" }
                 ],
+                "tools": [{ "type": "function", "function": {
+                    "name": "look", "description": "d", "parameters": { "type": "object" }
+                } }],
                 "stream": true,
                 "stream_options": { "include_usage": true },
                 "max_tokens": 100,
@@ -387,6 +611,74 @@ mod tests {
                 Frame::Done(StopReason::MaxTokens),
             ]
         );
+    }
+
+    #[test]
+    fn calls_come_whole_whatever_the_pieces() {
+        let call = |id: &str, args: &str, extra: Option<&str>| {
+            Frame::Call(Box::new(ToolCall {
+                id: id.into(),
+                name: "look".into(),
+                args: args.into(),
+                extra: extra.map(Into::into),
+            }))
+        };
+        // In pieces, two at once.
+        let (frames, end) = decode(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"look","arguments":""}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"b","function":{"name":"look"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"x\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]},"finish_reason":"tool_calls"}]}"#,
+        ]);
+        end.unwrap();
+        let done = Frame::Done(StopReason::ToolUse);
+        assert_eq!(
+            frames,
+            [call("a", r#"{"x":1}"#, None), call("b", "{}", None), done]
+        );
+
+        // Whole, all with index 0, signed, and ended by `stop`: what Gemini sends.
+        let (frames, end) = decode(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"look","arguments":"{}"},"extra_content":{"g":"s"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"look","arguments":"{}"}}]},"finish_reason":"stop"}]}"#,
+        ]);
+        end.unwrap();
+        let done = Frame::Done(StopReason::ToolUse);
+        assert_eq!(
+            frames,
+            [
+                call("a", "{}", Some(r#"{"g":"s"}"#)),
+                call("b", "{}", None),
+                done
+            ]
+        );
+
+        // Cut at the token limit: half a call must not run.
+        let (frames, end) = decode(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"look","arguments":"{"}}]},"finish_reason":"length"}]}"#,
+        ]);
+        end.unwrap();
+        assert_eq!(frames, [Frame::Done(StopReason::MaxTokens)]);
+    }
+
+    #[test]
+    fn odd_calls_stay_apart_and_bounded() {
+        let (frames, end) = decode(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"look"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"name":"look"}}]},"finish_reason":"tool_calls"}]}"#,
+        ]);
+        end.unwrap();
+        let [Frame::Call(a), Frame::Call(b), Frame::Done(_)] = frames.as_slice() else {
+            panic!("{frames:?}");
+        };
+        assert_ne!(a.id, b.id);
+
+        let name = "x".repeat(ARGS_MAX / 2);
+        let piece = format!(
+            r#"{{"choices":[{{"delta":{{"tool_calls":[{{"index":0,"function":{{"name":"{name}"}}}}]}}}}]}}"#
+        );
+        let (_, end) = decode(&[&piece, &piece, &piece]);
+        assert!(matches!(end, Err(ModelError::Decode(_))), "{end:?}");
     }
 
     #[test]

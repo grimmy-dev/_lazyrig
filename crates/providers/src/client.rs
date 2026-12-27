@@ -232,6 +232,7 @@ mod tests {
             provider: &record,
             model: "m1",
             messages: &[],
+            tools: &[],
             generation: Generation::default(),
         };
         client.send(call).collect().await

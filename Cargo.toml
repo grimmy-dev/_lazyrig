@@ -31,6 +31,7 @@ lazyrig-config = { path = "crates/config" }
 lazyrig-context = { path = "crates/context" }
 lazyrig-core = { path = "crates/core" }
 lazyrig-store = { path = "crates/store" }
+lazyrig-tools = { path = "crates/tools" }
 lazyrig-ticker = { path = "crates/ticker" }
 lazyrig-disk = { path = "crates/disk" }
 lazyrig-tui = { path = "crates/tui" }
@@ -43,7 +44,7 @@ reqwest = { version = "0.13", default-features = false, features = ["http2", "ru
 rpassword = "8"
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.11"
 tempfile = "3"
 thiserror = "2"

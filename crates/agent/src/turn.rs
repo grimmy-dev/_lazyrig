@@ -4,17 +4,22 @@ use std::{sync::Arc, time::Duration};
 
 use futures_util::StreamExt;
 use lazyrig_core::{
-    event::{Accepted, EventKind, Failure, MARK_CANCELLED, MARK_OUTPUT_LIMIT, MARK_REFUSED},
-    ledger::{NewMessage, Role, Turn, Usage},
-    prompt::{Frame, Part, Step, StopReason, UsageDelta},
-    provider::ProviderName,
+    event::{Accepted, Cut, EventKind, Failure, MARK_CANCELLED, ToolDone},
+    ledger::{NewMessage, Role, ToolRecord, Turn, Usage},
+    prompt::{Frame, Part, Step, StopReason, ToolResult, UsageDelta},
+    provider::{ProviderName, ProviderRecord},
     status::Status,
     time::{TickId, TickKind},
 };
-use lazyrig_ports::{ModelCall, ModelError};
+use lazyrig_ports::{ModelCall, ModelError, ToolOutput, ToolRunner};
 use tokio_util::sync::CancellationToken;
 
 use crate::worker::Worker;
+
+/// Most model calls in one turn, so a model that loops on tools ends.
+const STEPS_MAX: usize = 50;
+/// Between the texts of two steps, on the screen and in the ledger.
+const STEP_GAP: &str = "\n\n";
 
 /// Run one turn for `text`: record the line, call the model, record the reply.
 pub(crate) async fn run(w: &mut Worker, text: String, cancel: &CancellationToken) {
@@ -38,9 +43,9 @@ pub(crate) async fn run(w: &mut Worker, text: String, cancel: &CancellationToken
     w.emit(EventKind::TurnStart { conv }).await;
     w.emit(EventKind::Accepted(Accepted::Message)).await;
 
-    let mut step = Step::default();
-    let outcome = call_model(w, cancel, &mut step).await;
-    finish(w, outcome, step, tick).await;
+    let mut reply = Reply::default();
+    let outcome = call_model(w, cancel, &mut reply).await;
+    finish(w, outcome, reply, tick).await;
 }
 
 /// End a turn whose user line never reached the ledger. There is no conv to reply into.
@@ -51,6 +56,7 @@ async fn fail(w: &mut Worker, failure: Failure, tick: TickId) {
     w.emit(EventKind::TurnEnd {
         status: Status::Error,
         took,
+        cut: None,
     })
     .await;
 }
@@ -79,10 +85,8 @@ fn log_end(status: Status, took: Duration, used: UsageDelta, failure: Option<&Fa
 enum Outcome {
     /// The model finished.
     Done,
-    /// The reply hit `max_output`.
-    OutputLimit,
-    /// The model refused.
-    Refused,
+    /// The model stopped with no whole reply.
+    Cut(Cut),
     /// The user stopped the turn.
     Cancelled,
     /// Something broke.
@@ -93,7 +97,7 @@ impl Outcome {
     /// The status `TurnEnd` reports.
     fn status(&self) -> Status {
         match self {
-            Self::Done | Self::OutputLimit | Self::Refused => Status::Closed,
+            Self::Done | Self::Cut(_) => Status::Closed,
             Self::Cancelled => Status::Cancelled,
             Self::Failed(_) => Status::Error,
         }
@@ -103,14 +107,13 @@ impl Outcome {
     fn marker(&self, content: &mut String) {
         let mark = match self {
             Self::Done => return,
-            Self::OutputLimit => MARK_OUTPUT_LIMIT,
-            Self::Refused => MARK_REFUSED,
             Self::Cancelled => MARK_CANCELLED,
             Self::Failed(failure) => {
                 new_line(content);
                 failure.push_marker(content);
                 return;
             }
+            Self::Cut(cut) => cut.mark(),
         };
         new_line(content);
         content.push_str(mark);
@@ -153,95 +156,205 @@ fn model_failure(err: ModelError, provider: ProviderName) -> Failure {
     }
 }
 
-/// Build the context, call the model and stream the reply into `step` and the frontend.
-/// Writes nothing to the ledger; `finish` does.
-async fn call_model(w: &mut Worker, cancel: &CancellationToken, step: &mut Step) -> Outcome {
+/// The reply of the whole turn: what every step added.
+#[derive(Default)]
+struct Reply {
+    text: String,
+    usage: UsageDelta,
+}
+
+/// How one step ended.
+enum StepEnd {
+    /// The model waits for its tool calls.
+    Calls,
+    /// The turn is over.
+    Turn(Outcome),
+}
+
+/// Call the model until it stops asking for tools. Fills `reply` and writes nothing to the ledger but
+/// the tool calls; `finish` writes the reply.
+async fn call_model(w: &mut Worker, cancel: &CancellationToken, reply: &mut Reply) -> Outcome {
     if let Err(err) = w.ctx.build() {
         let detail = err.to_string().into();
         return Outcome::Failed(Failure::Context { detail });
     }
+    // Read once, so a config reload does not change a running turn.
     let provider = w.params.provider.clone();
     let enabled = w.rig.adapters.settings.providers();
     let Some(record) = enabled.iter().find(|record| record.name == provider) else {
         return Outcome::Failed(Failure::NoProvider { provider });
     };
 
-    // A local Arc, so the stream borrows it and not `w`: `emit` below needs `&mut w`.
+    for _ in 0..STEPS_MAX {
+        let mut step = Step::default();
+        let end = model_step(w, record, cancel, reply, &mut step).await;
+        reply.usage.add(step.usage);
+        match end {
+            StepEnd::Turn(outcome) => return outcome,
+            StepEnd::Calls => {
+                if let Err(outcome) = run_tools(w, cancel, step).await {
+                    return outcome;
+                }
+            }
+        }
+    }
+    Outcome::Cut(Cut::StepLimit)
+}
+
+/// One model call: stream its text into the reply, the step and the frontend.
+async fn model_step(
+    w: &mut Worker,
+    record: &ProviderRecord,
+    cancel: &CancellationToken,
+    reply: &mut Reply,
+    step: &mut Step,
+) -> StepEnd {
+    // Local Arcs, so the stream borrows them and not `w`: `emit` below needs `&mut w`.
     let models = Arc::clone(&w.rig.adapters.models);
+    let tools = Arc::clone(&w.rig.adapters.tools);
     let model: Arc<str> = Arc::from(&*w.params.model);
     let call = ModelCall {
         provider: record,
         model: &w.params.model,
         messages: w.ctx.messages(),
+        tools: tools.defs(),
         generation: w.params.generation,
     };
     let mut stream = models.send(call);
+    let failed = |err| {
+        let provider = record.name.clone();
+        StepEnd::Turn(Outcome::Failed(model_failure(err, provider)))
+    };
 
     loop {
         tokio::select! {
             // A stop press wins over a waiting frame.
             biased;
-            () = cancel.cancelled() => return Outcome::Cancelled,
+            () = cancel.cancelled() => return StepEnd::Turn(Outcome::Cancelled),
             frame = stream.next() => match frame {
                 Some(Ok(Frame::Text(delta))) => {
-                    // Copy into the step first: the event takes the box.
+                    if step.parts.is_empty() && !reply.text.is_empty() {
+                        reply.text.push_str(STEP_GAP);
+                        w.emit(EventKind::Text(STEP_GAP.into())).await;
+                    }
+                    // Copy first: the event takes the box.
                     step.push_text(&delta);
+                    reply.text.push_str(&delta);
                     w.emit(EventKind::Text(delta)).await;
                 }
+                Some(Ok(Frame::Call(call))) => step.parts.push(Part::Call(*call)),
                 Some(Ok(Frame::Usage(counts))) => {
                     step.usage = counts;
-                    let usage = Usage { provider: provider.clone(), model: Arc::clone(&model), counts };
+                    let provider = record.name.clone();
+                    let usage = Usage { provider, model: Arc::clone(&model), counts };
                     w.emit(EventKind::Usage(Box::new(usage))).await;
                 }
                 // Not content: the step keeps nothing, the frontend shows the wait.
                 Some(Ok(Frame::Retrying { attempt, after, reason })) => {
                     w.emit(EventKind::Retrying { attempt, after, reason }).await;
                 }
-                Some(Ok(Frame::Done(StopReason::End))) => return Outcome::Done,
-                Some(Ok(Frame::Done(StopReason::MaxTokens))) => return Outcome::OutputLimit,
-                Some(Ok(Frame::Done(StopReason::Refusal))) => return Outcome::Refused,
-                Some(Err(err)) => return Outcome::Failed(model_failure(err, provider)),
+                Some(Ok(Frame::Done(reason))) => return match reason {
+                    StopReason::ToolUse if step.calls().next().is_some() => StepEnd::Calls,
+                    StopReason::End | StopReason::ToolUse => StepEnd::Turn(Outcome::Done),
+                    StopReason::MaxTokens => StepEnd::Turn(Outcome::Cut(Cut::OutputLimit)),
+                    StopReason::Refusal => StepEnd::Turn(Outcome::Cut(Cut::Refused)),
+                },
+                Some(Err(err)) => return failed(err),
                 // The stream ended without `Done`: the connection dropped mid-reply.
-                None => return Outcome::Failed(Failure::Truncated { bytes: text_len(step) }),
+                None => return failed(ModelError::Truncated { bytes: reply.text.len() }),
             },
         }
     }
 }
 
-/// Bytes of reply text in the step.
-fn text_len(step: &Step) -> usize {
-    step.parts
-        .iter()
-        .map(|Part::Text { text }| text.len())
-        .sum()
+/// Run the calls of a step in order, record each and give the results to the context.
+async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Result<(), Outcome> {
+    let tools = Arc::clone(&w.rig.adapters.tools);
+    let clock = Arc::clone(&w.rig.adapters.clock);
+    let mut results = Vec::new();
+    for call in step.calls() {
+        let tick = clock.start(TickKind::Tools, w.scope, None, None);
+        let done = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            done = tools.run(call) => Some(done),
+        };
+        let took = clock.stop(tick).unwrap_or_default();
+        let Some(ToolOutput {
+            label,
+            text,
+            failed,
+        }) = done
+        else {
+            return Err(Outcome::Cancelled);
+        };
+
+        let bytes = text.len();
+        // No arguments and no label: they come from the model and can quote the user.
+        tracing::info!(
+            tool = known(&*tools, &call.name),
+            failed,
+            ?took,
+            bytes,
+            "tool call"
+        );
+        let record = ToolRecord {
+            name: &call.name,
+            args: &call.args,
+            failed,
+            duration: millis(took),
+            bytes,
+        };
+        if let Err(err) = w.ledger.record_tool(record) {
+            let detail = err.to_string().into();
+            return Err(Outcome::Failed(Failure::Ledger { detail }));
+        }
+        w.emit(EventKind::Tool(Box::new(ToolDone {
+            name: known(&*tools, &call.name).into(),
+            label,
+            failed,
+            took,
+        })))
+        .await;
+        results.push(ToolResult {
+            call_id: call.id.clone(),
+            text,
+        });
+    }
+    w.ctx.step(step);
+    w.ctx.feed(results);
+    Ok(())
+}
+
+/// The tool's name when it exists. A made-up name is the model's text, so it is not shown or logged.
+fn known(tools: &dyn ToolRunner, name: &str) -> &'static str {
+    let def = tools.defs().iter().find(|def| def.name == name);
+    def.map_or("unknown", |def| def.name)
+}
+
+/// Whole milliseconds, as the ledger keeps them.
+fn millis(took: Duration) -> u32 {
+    u32::try_from(took.as_millis()).unwrap_or(u32::MAX)
 }
 
 /// Write the assistant line, then report how the turn ended. Every turn with a conv ends here.
-async fn finish(w: &mut Worker, outcome: Outcome, step: Step, tick: TickId) {
+async fn finish(w: &mut Worker, outcome: Outcome, reply: Reply, tick: TickId) {
     let took = stop(w, tick);
-    let mut content = String::new();
-    // By value, so each part's String moves out instead of being copied.
-    for Part::Text { text } in step.parts {
-        if content.is_empty() {
-            content = text;
-        } else {
-            content.push_str(&text);
-        }
-    }
+    let mut content = reply.text;
     outcome.marker(&mut content);
 
     // All-zero counts mean the model never answered: nothing worth storing.
-    let usage = (step.usage != UsageDelta::default()).then(|| Usage {
+    let usage = (reply.usage != UsageDelta::default()).then(|| Usage {
         provider: w.params.provider.clone(),
         model: Arc::from(&*w.params.model),
-        counts: step.usage,
+        counts: reply.usage,
     });
     let line = NewMessage {
         turn: Turn::Same,
         role: Role::Assistant,
         content,
         usage,
-        duration: Some(u32::try_from(took.as_millis()).unwrap_or(u32::MAX)),
+        duration: Some(millis(took)),
     };
     // A reply that could not be saved makes the turn an error, whatever the model did.
     let outcome = match w.ledger.append(line) {
@@ -254,13 +367,17 @@ async fn finish(w: &mut Worker, outcome: Outcome, step: Step, tick: TickId) {
 
     // Read the status first: the `if let` below moves the failure out.
     let status = outcome.status();
+    let cut = match &outcome {
+        Outcome::Cut(cut) => Some(*cut),
+        _ => None,
+    };
     let failure = match &outcome {
         Outcome::Failed(failure) => Some(failure),
         _ => None,
     };
-    log_end(status, took, step.usage, failure);
+    log_end(status, took, reply.usage, failure);
     if let Outcome::Failed(failure) = outcome {
         w.emit(EventKind::Failed(Box::new(failure))).await;
     }
-    w.emit(EventKind::TurnEnd { status, took }).await;
+    w.emit(EventKind::TurnEnd { status, took, cut }).await;
 }

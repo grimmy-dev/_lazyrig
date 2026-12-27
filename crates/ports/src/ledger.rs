@@ -1,6 +1,9 @@
 //! The ledger of one entity. The agent writes to it and never reads it.
 
-use lazyrig_core::{id::ConvId, ledger::NewMessage};
+use lazyrig_core::{
+    id::ConvId,
+    ledger::{NewMessage, ToolRecord},
+};
 
 use crate::LedgerError;
 
@@ -14,4 +17,11 @@ pub trait Ledger: Send + Sync {
     ///
     /// See [`LedgerError`] for which errors end the turn.
     fn append(&self, msg: NewMessage) -> Result<ConvId, LedgerError>;
+
+    /// Record a finished tool call in the last conv.
+    ///
+    /// # Errors
+    ///
+    /// See [`LedgerError`] for which errors end the turn.
+    fn record_tool(&self, tool: ToolRecord<'_>) -> Result<(), LedgerError>;
 }

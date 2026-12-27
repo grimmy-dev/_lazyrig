@@ -14,6 +14,7 @@ use lazyrig_disk::paths::Project;
 use lazyrig_providers::Client;
 use lazyrig_store::{Session, Store};
 use lazyrig_ticker::Ticker;
+use lazyrig_tools::Tools;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -83,6 +84,7 @@ pub(crate) fn boot(
         Adapters {
             models: Arc::new(client),
             settings: Arc::new(config),
+            tools: Arc::new(Tools::new(project.dir.clone())),
             clock: Arc::new(Ticker::new(Timeouts::default)),
         },
         session,
@@ -162,22 +164,37 @@ mod tests {
         ))
     }
 
-    #[tokio::test]
-    async fn a_chat_reaches_the_screen_and_the_store_and_its_text_stays_out_of_the_log() {
-        let server = MockServer::start().await;
+    /// A model that reads `note.txt`, answers from it, and then knows its own first answer.
+    async fn mount_replies(server: &MockServer) {
         Mock::given(method("POST"))
             .and(header("authorization", "Bearer key-4417"))
             .and(body_string_contains("first answer"))
             .respond_with(reply("second answer"))
             .with_priority(1)
-            .mount(&server)
+            .mount(server)
             .await;
         Mock::given(method("POST"))
-            .and(body_string_contains("\"model\":\"m1\""))
+            .and(body_string_contains("note from the file"))
             .respond_with(reply("first answer"))
-            .mount(&server)
+            .with_priority(2)
+            .mount(server)
             .await;
+        let call = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read_file","arguments":"{\"path\":\"note.txt\"}"}}]},"finish_reason":"tool_calls"}]}"#;
+        Mock::given(method("POST"))
+            .and(body_string_contains("\"model\":\"m1\""))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(format!("{call}\n\ndata: [DONE]\n\n")),
+            )
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_chat_reaches_the_screen_and_the_store_and_its_text_stays_out_of_the_log() {
+        let server = MockServer::start().await;
+        mount_replies(&server).await;
         let home = tempfile::tempdir().unwrap();
+        fs::write(home.path().join("note.txt"), "note from the file").unwrap();
         let log_path = home.path().join("log");
         let log = tracing_subscriber::fmt()
             .with_env_filter("warn,lazyrig=trace")
@@ -206,6 +223,7 @@ mod tests {
         let adapters = Adapters {
             models: Arc::new(client),
             settings: Arc::new(config),
+            tools: Arc::new(Tools::new(home.path().canonicalize().unwrap())),
             clock: Arc::new(Ticker::new(Timeouts::default)),
         };
         let Booted {
@@ -250,12 +268,16 @@ mod tests {
         );
 
         let log = fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log.contains("tool call tool=\"read_file\" failed=false"),
+            "{log}"
+        );
         let conv = "turn{scope=session conv=c0000001}";
         for line in ["model request provider=p", "turn ended status=Closed"] {
             let found = log.lines().any(|l| l.contains(conv) && l.contains(line));
             assert!(found, "{line}: {log}");
         }
-        for private in ["question", "answer", "key-4417"] {
+        for private in ["question", "answer", "note", "key-4417"] {
             assert!(!log.contains(private), "{private}: {log}");
         }
     }
