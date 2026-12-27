@@ -2,16 +2,15 @@
 
 use std::sync::Arc;
 
+use anyhow::bail;
 use lazyrig_agent::{Adapters, Agent, Rig, Setup};
-use lazyrig_core::{
-    event::Event,
-    provider::{EntityParams, Generation},
-    scope::Scope,
-};
+use lazyrig_config::{Config, Defaults, INIT_FILE};
+use lazyrig_core::{event::Event, scope::Scope};
+use lazyrig_disk::paths;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::testkit::{EchoModels, FixedSettings, Memory, MemoryContext, echo_provider};
+use crate::testkit::{EchoModels, Memory, MemoryContext};
 
 /// Event slots between the agents and the frontend.
 const EVENTS: usize = 256;
@@ -23,20 +22,32 @@ pub(crate) struct Booted {
     pub header: String,
 }
 
-/// Start one session on the default provider.
-pub(crate) fn boot(root: &CancellationToken) -> Booted {
+/// Start one session on the model set in the config. Config warnings go to stderr.
+///
+/// # Errors
+/// Fails when home or the config cannot be read, or when no usable model is set.
+pub(crate) fn boot(root: &CancellationToken) -> anyhow::Result<Booted> {
+    let home = paths::ensure_home()?;
+    let config = Config::load(&home)?;
+    for warning in config.warnings() {
+        eprintln!("config: {warning}");
+    }
+    let Defaults::Ready(params) = config.defaults().clone() else {
+        bail!(
+            "no model is set. Declare a provider and a model in {}:\n\n  \
+             providers.<name> = {{ dialect = \"chat-completions\", base_url = \"https://...\" }}\n  \
+             model = \"<name>/<model id>\"",
+            home.join(INIT_FILE).display()
+        );
+    };
+
     let (events_tx, events) = mpsc::channel(EVENTS);
     let adapters = Adapters {
         models: Arc::new(EchoModels),
-        settings: Arc::new(FixedSettings),
+        settings: Arc::new(config),
     };
     let rig = Rig::new(adapters, events_tx);
 
-    let params = EntityParams {
-        provider: echo_provider(),
-        model: "echo".into(),
-        generation: Generation::default(),
-    };
     let header = format!(
         "lazyrig {} · {}/{}",
         env!("CARGO_PKG_VERSION"),
@@ -52,9 +63,9 @@ pub(crate) fn boot(root: &CancellationToken) -> Booted {
         ctx: Box::new(MemoryContext::new(memory)),
     };
     let agent = Agent::start_session(rig, setup, root);
-    Booted {
+    Ok(Booted {
         agent,
         events,
         header,
-    }
+    })
 }

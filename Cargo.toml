@@ -24,11 +24,14 @@ grep-regex = "0.1"
 grep-searcher = "0.1"
 ignore = "0.4"
 lazyrig-agent = { path = "crates/agent" }
+lazyrig-config = { path = "crates/config" }
 lazyrig-core = { path = "crates/core" }
+lazyrig-disk = { path = "crates/disk" }
 lazyrig-tui = { path = "crates/tui" }
 lazyrig-ports = { path = "crates/ports" }
 lazyrig-providers = { path = "crates/providers" }
 memchr = "2"
+mlua = { version = "0.12", features = ["lua54", "vendored"] }
 parking_lot = "0.13"
 reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls", "stream", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
@@ -41,6 +44,7 @@ tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 trash = "5"
+url = "2"
 wiremock = "0.6"
 zeroize = "1"
 

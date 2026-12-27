@@ -1,0 +1,322 @@
+//! What each key means and which values pass. Reads the lua tables; keeps none of them.
+
+use lazyrig_core::provider::{Dialect, EntityParams, Generation, ProviderName, ProviderRecord};
+use mlua::{Table, Value};
+use url::{Host, Url};
+
+use crate::INIT_FILE;
+
+/// Longest model id, in bytes.
+const MODEL_ID_MAX: usize = 128;
+/// Longest key or model shown in a warning, in chars.
+const SHOWN_MAX: usize = 64;
+/// Keys of the file.
+const KEYS: [&str; 2] = ["model", "providers"];
+/// Keys of one provider block.
+const PROVIDER_KEYS: [&str; 2] = ["base_url", "dialect"];
+
+/// What a new session runs on.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub enum Defaults {
+    /// `model` names a declared provider.
+    Ready(EntityParams),
+    /// No usable `model`.
+    #[default]
+    Unset,
+}
+
+/// Everything read from the file.
+#[derive(Default)]
+pub(crate) struct Sections {
+    pub providers: Vec<ProviderRecord>,
+    pub defaults: Defaults,
+}
+
+/// Reads every section from the globals the file set. A bad entry is skipped with one warning.
+pub(crate) fn read(env: &Table, warnings: &mut Vec<String>) -> mlua::Result<Sections> {
+    let mut warn = |text: String| warnings.push(format!("{INIT_FILE}: {text}"));
+    unknown_keys(env, "", &KEYS, &mut warn)?;
+    let providers = providers(env, &mut warn)?;
+    let defaults = match env.raw_get("model")? {
+        Value::Nil => Defaults::Unset,
+        value => match model(&value, &providers) {
+            Ok(params) => Defaults::Ready(params),
+            Err(why) => {
+                warn(format!("model: {why}"));
+                Defaults::Unset
+            }
+        },
+    };
+    Ok(Sections {
+        providers,
+        defaults,
+    })
+}
+
+/// The `providers` blocks, sorted by name: lua gives them in no fixed order.
+fn providers(env: &Table, warn: &mut impl FnMut(String)) -> mlua::Result<Vec<ProviderRecord>> {
+    let blocks = match env.raw_get("providers")? {
+        Value::Nil => return Ok(Vec::new()),
+        Value::Table(blocks) => blocks,
+        other => {
+            warn(format!(
+                "providers: expected a table, got {}",
+                other.type_name()
+            ));
+            return Ok(Vec::new());
+        }
+    };
+    let mut records = Vec::new();
+    for pair in blocks.pairs::<Value, Value>() {
+        let (key, block) = pair?;
+        let path = format!("providers.{}", shown(&key));
+        let Value::Table(block) = block else {
+            warn(format!(
+                "{path}: expected a table, got {}",
+                block.type_name()
+            ));
+            continue;
+        };
+        unknown_keys(&block, &format!("{path}."), &PROVIDER_KEYS, warn)?;
+        match record(&key, &block) {
+            Ok(record) => records.push(record),
+            Err(why) => warn(format!("{path}{why}")),
+        }
+    }
+    records.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+    Ok(records)
+}
+
+/// One provider block. The error continues the block's key path.
+fn record(key: &Value, block: &Table) -> Result<ProviderRecord, String> {
+    let name = text(key)
+        .and_then(|name| name.parse::<ProviderName>().map_err(|e| e.to_string()))
+        .map_err(|why| format!(": {why}"))?;
+    let field = |name: &str| {
+        let value = block.raw_get(name).unwrap_or(Value::Nil);
+        text(&value).map_err(|why| format!(".{name}: {why}"))
+    };
+    let dialect = field("dialect")?.parse::<Dialect>().map_err(|_| {
+        let known = Dialect::ALL.map(Dialect::name).join(", ");
+        format!(".dialect: expected one of: {known}")
+    })?;
+    let base_url = base_url(&field("base_url")?).map_err(|why| format!(".base_url: {why}"))?;
+    Ok(ProviderRecord {
+        name,
+        dialect,
+        base_url,
+    })
+}
+
+/// A URL that is safe to send a key to: `https`, or `http` to this machine only.
+fn base_url(text: &str) -> Result<Box<str>, &'static str> {
+    let url = Url::parse(text).map_err(|_| "not a URL")?;
+    let local = match url.host() {
+        Some(Host::Domain(host)) => host == "localhost",
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => return Err("has no host"),
+    };
+    match url.scheme() {
+        "https" => {}
+        "http" if local => {}
+        _ => return Err("must be https, or http on localhost"),
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("must not hold a user or password");
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("must not hold `?` or `#`");
+    }
+    Ok(String::from(url).into())
+}
+
+/// `provider/model-id`, split at the first `/`: the id can hold more of them.
+fn model(value: &Value, providers: &[ProviderRecord]) -> Result<EntityParams, String> {
+    let text = text(value)?;
+    let (name, id) = text
+        .split_once('/')
+        .ok_or("expected \"provider/model-id\"")?;
+    let id_ok = (1..=MODEL_ID_MAX).contains(&id.len())
+        && !id.contains(|c: char| c.is_whitespace() || c.is_control());
+    if !id_ok {
+        return Err(format!(
+            "the model id must be 1-{MODEL_ID_MAX} bytes with no space"
+        ));
+    }
+    let record = providers
+        .iter()
+        .find(|record| record.name.as_str() == name)
+        .ok_or_else(|| format!("{} names no declared provider", quoted(&text)))?;
+    Ok(EntityParams {
+        provider: record.name.clone(),
+        model: id.into(),
+        generation: Generation::default(),
+    })
+}
+
+/// Warns about each key of `table` not in `known`, so a typo is not silent. Functions are helpers and pass.
+fn unknown_keys(
+    table: &Table,
+    path: &str,
+    known: &[&str],
+    warn: &mut impl FnMut(String),
+) -> mlua::Result<()> {
+    for pair in table.pairs::<Value, Value>() {
+        let (key, value) = pair?;
+        let is_known = text(&key).is_ok_and(|key| known.contains(&key.as_str()));
+        if !is_known && !value.is_function() {
+            warn(format!("{path}{}: unknown key", shown(&key)));
+        }
+    }
+    Ok(())
+}
+
+/// The value as UTF-8 text, or what it is instead.
+fn text(value: &Value) -> Result<String, String> {
+    match value {
+        Value::Nil => Err("missing".to_owned()),
+        Value::String(s) => match s.to_str() {
+            Ok(s) => Ok(s.to_owned()),
+            Err(_) => Err("not UTF-8 text".to_owned()),
+        },
+        other => Err(format!("expected a string, got {}", other.type_name())),
+    }
+}
+
+/// A key as shown in a path: bare when it is a plain word, else quoted.
+fn shown(key: &Value) -> String {
+    match text(key) {
+        Ok(key)
+            if key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
+        {
+            key.chars().take(SHOWN_MAX).collect()
+        }
+        Ok(key) => quoted(&key),
+        Err(_) => format!("[{}]", key.type_name()),
+    }
+}
+
+/// `text` cut short and escaped, so it cannot break the line or the terminal.
+fn quoted(text: &str) -> String {
+    format!("{:?}", text.chars().take(SHOWN_MAX).collect::<String>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(lua: &str) -> (Sections, Vec<String>) {
+        let mut warnings = Vec::new();
+        let sections = crate::eval::run(lua, |env| read(env, &mut warnings)).unwrap();
+        (sections, warnings)
+    }
+
+    #[test]
+    fn blocks_and_model_become_records_and_defaults() {
+        let (sections, warnings) = parse(
+            r#"
+            local function url(host) return "https://" .. host .. "/v1" end
+            providers.router = { dialect = "chat-completions", base_url = url("r.test") }
+            providers["local"] = { dialect = "chat-completions", base_url = "http://localhost:11434/v1" }
+            model = "router/vendor/m-1"
+            "#,
+        );
+
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let urls: Vec<_> = sections
+            .providers
+            .iter()
+            .map(|r| (r.name.as_str(), &*r.base_url))
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                ("local", "http://localhost:11434/v1"),
+                ("router", "https://r.test/v1")
+            ]
+        );
+        let Defaults::Ready(params) = sections.defaults else {
+            panic!("model is set");
+        };
+        assert_eq!(params.provider.as_str(), "router");
+        assert_eq!(&*params.model, "vendor/m-1");
+    }
+
+    #[test]
+    fn a_bad_block_is_skipped_and_named() {
+        let with_url = |url: &str| {
+            format!("providers.p = {{ dialect = 'chat-completions', base_url = '{url}' }}")
+        };
+        for (lua, want) in [
+            ("providers = 1".to_owned(), "providers: expected a table"),
+            (
+                "providers.p = 1".to_owned(),
+                "providers.p: expected a table",
+            ),
+            (
+                "providers.P = {}".to_owned(),
+                "providers.P: provider name must",
+            ),
+            (
+                "providers.p = {}".to_owned(),
+                "providers.p.dialect: missing",
+            ),
+            (
+                "providers.p = { dialect = 'x' }".to_owned(),
+                "providers.p.dialect: expected one of",
+            ),
+            (with_url("x.test"), "providers.p.base_url: not a URL"),
+            (
+                with_url("http://x.test"),
+                "providers.p.base_url: must be https",
+            ),
+            (
+                with_url("http://localhost@x.test"),
+                "providers.p.base_url: must be https",
+            ),
+            (
+                with_url("https://u:pw@x.test"),
+                "providers.p.base_url: must not hold a user",
+            ),
+            (
+                with_url("https://x.test?key=1"),
+                "providers.p.base_url: must not hold `?`",
+            ),
+        ] {
+            let (sections, warnings) = parse(&lua);
+            assert!(sections.providers.is_empty(), "{lua}");
+            let [warning] = warnings.as_slice() else {
+                panic!("{lua}: {warnings:?}");
+            };
+            assert!(
+                warning.starts_with(&format!("init.lua: {want}")),
+                "{lua}: {warning}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bad_model_or_key_warns() {
+        for (lua, want) in [
+            ("model = 5", "model: expected a string"),
+            ("model = 'm1'", "model: expected \"provider/model-id\""),
+            ("model = 'p/'", "model: the model id must"),
+            ("model = 'p/m\\27[0m'", "model: the model id must"),
+            ("model = 'p/m'", "model: \"p/m\" names no declared provider"),
+            ("modle = 'p/m'", "modle: unknown key"),
+        ] {
+            let (sections, warnings) = parse(lua);
+            assert_eq!(sections.defaults, Defaults::Unset, "{lua}");
+            let [warning] = warnings.as_slice() else {
+                panic!("{lua}: {warnings:?}");
+            };
+            assert!(
+                warning.starts_with(&format!("init.lua: {want}")),
+                "{lua}: {warning}"
+            );
+        }
+    }
+}

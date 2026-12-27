@@ -28,7 +28,8 @@ disk      beside the adapters: stateless file functions over std
 
 ## Build
 
-Unix only (Linux, macOS). You need `rustup`; `rust-toolchain.toml` pins the compiler and rustup picks it up.
+Unix only (Linux, macOS). You need `rustup` and a C compiler, which builds the bundled lua. `rust-toolchain.toml` pins
+the Rust compiler and rustup picks it up.
 
 ```sh
 cargo build

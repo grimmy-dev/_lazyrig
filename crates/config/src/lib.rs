@@ -1,0 +1,125 @@
+//! The user's lua settings, checked and typed. A bad value costs one warning and that value, never the session.
+
+mod eval;
+mod sections;
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use lazyrig_core::provider::ProviderRecord;
+use lazyrig_ports::Settings;
+
+pub use sections::Defaults;
+use sections::Sections;
+
+/// The settings file under `$ROOT`. Lua errors name it too.
+pub const INIT_FILE: &str = "init.lua";
+
+/// `init.lua` could not be read.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot read {}", .path.display())]
+pub struct ConfigError {
+    /// The file.
+    pub path: PathBuf,
+    /// The OS error.
+    pub source: io::Error,
+}
+
+/// The settings of one run.
+pub struct Config {
+    providers: Arc<[ProviderRecord]>,
+    defaults: Defaults,
+    warnings: Vec<String>,
+}
+
+impl Config {
+    /// Reads `init.lua` in `home`. A missing file gives empty settings.
+    ///
+    /// # Errors
+    /// [`ConfigError`] when the file exists but cannot be read as UTF-8 text.
+    pub fn load(home: &Path) -> Result<Self, ConfigError> {
+        let path = home.join(INIT_FILE);
+        match fs::read_to_string(&path) {
+            Ok(text) => Ok(Self::parse(&text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::parse("")),
+            Err(source) => Err(ConfigError { path, source }),
+        }
+    }
+
+    /// Settings from lua text. A lua error drops the whole file: half a config is worse than none.
+    fn parse(text: &str) -> Self {
+        let mut warnings = Vec::new();
+        let sections = match eval::run(text, |env| sections::read(env, &mut warnings)) {
+            Ok(sections) => sections,
+            Err(warning) => {
+                warnings.push(warning);
+                Sections::default()
+            }
+        };
+        Self {
+            providers: sections.providers.into(),
+            defaults: sections.defaults,
+            warnings,
+        }
+    }
+
+    /// What a new session runs on.
+    #[must_use]
+    pub fn defaults(&self) -> &Defaults {
+        &self.defaults
+    }
+
+    /// What was wrong in the file, one line each. Names keys, never values, except a bad `model`.
+    #[must_use]
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+}
+
+impl Settings for Config {
+    fn providers(&self) -> Arc<[ProviderRecord]> {
+        Arc::clone(&self.providers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_file_is_empty_and_a_binary_one_fails() {
+        let home = tempfile::tempdir().unwrap();
+        let config = Config::load(home.path()).unwrap();
+        assert!(config.providers().is_empty());
+        assert_eq!(*config.defaults(), Defaults::Unset);
+        assert!(config.warnings().is_empty(), "{:?}", config.warnings());
+
+        fs::write(home.path().join(INIT_FILE), b"\xff\xfe").unwrap();
+        assert!(Config::load(home.path()).is_err());
+    }
+
+    #[test]
+    fn a_lua_error_drops_the_file_and_names_the_line() {
+        let good = "providers.p = { dialect = 'chat-completions', base_url = 'https://x.test' }\n";
+        for (bad, want) in [
+            ("model = = 1", "init.lua:2: "),
+            ("model = nope.x", "init.lua:2: "),
+            ("while true do end", "init.lua: runs too long"),
+            (
+                "local s = ('x'):rep(1 << 30)",
+                "init.lua: not enough memory",
+            ),
+        ] {
+            let config = Config::parse(&format!("{good}{bad}"));
+            assert!(config.providers().is_empty(), "{bad}");
+            let [warning] = config.warnings() else {
+                panic!("{bad}: {:?}", config.warnings());
+            };
+            assert!(warning.starts_with(want), "{bad}: {warning}");
+            assert_eq!(warning.lines().count(), 1, "{warning}");
+        }
+    }
+}

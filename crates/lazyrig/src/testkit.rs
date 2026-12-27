@@ -7,11 +7,8 @@ use lazyrig_core::{
     id::ConvId,
     ledger::{NewMessage, Role},
     prompt::{Frame, Msg, Part, Step, StopReason, UsageDelta},
-    provider::{Dialect, ProviderName, ProviderRecord},
 };
-use lazyrig_ports::{
-    Context, ContextError, FrameStream, Ledger, LedgerError, ModelCall, Models, Settings,
-};
+use lazyrig_ports::{Context, ContextError, FrameStream, Ledger, LedgerError, ModelCall, Models};
 
 /// Ledger lines kept in memory. Clones share the lines, so the context reads what the ledger wrote.
 #[derive(Clone, Default)]
@@ -71,7 +68,7 @@ impl Context for MemoryContext {
     }
 }
 
-/// A model that replies with the last user line.
+/// A model that replies with the last user line, whatever provider is set.
 pub(crate) struct EchoModels;
 
 impl Models for EchoModels {
@@ -93,22 +90,4 @@ impl Models for EchoModels {
             Ok(Frame::Done(StopReason::End)),
         ]))
     }
-}
-
-/// Settings with the echo provider enabled.
-pub(crate) struct FixedSettings;
-
-impl Settings for FixedSettings {
-    fn providers(&self) -> Arc<[ProviderRecord]> {
-        Arc::new([ProviderRecord {
-            name: echo_provider(),
-            dialect: Dialect::ChatCompletions,
-            base_url: "https://example.invalid".into(),
-        }])
-    }
-}
-
-/// Name of the stand-in provider the echo model serves.
-pub(crate) fn echo_provider() -> ProviderName {
-    "echo".parse().expect("echo is a valid provider name")
 }

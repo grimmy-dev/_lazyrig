@@ -36,7 +36,14 @@ async fn main() -> ExitCode {
         agent,
         events,
         header,
-    } = boot::boot(&root);
+    } = match boot::boot(&root) {
+        Ok(booted) => booted,
+        Err(e) => {
+            // `:#` prints the cause too, on the same line.
+            eprintln!("lazyrig: {e:#}");
+            return ExitCode::from(2);
+        }
+    };
     let (commands, commands_rx) = mpsc::channel(COMMANDS);
     let control = tokio::spawn(control::run(agent, commands_rx));
 
