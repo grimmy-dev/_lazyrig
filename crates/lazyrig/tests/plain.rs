@@ -3,6 +3,7 @@
 use std::{
     fs,
     io::Write,
+    os::unix::fs::PermissionsExt,
     path::Path,
     process::{Command, Output, Stdio},
 };
@@ -23,7 +24,8 @@ fn lazyrig(home: &Path, args: &[&str]) -> Command {
     command
         .args(args)
         .env("LAZYRIG_HOME", home)
-        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent");
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+        .env_remove("LAZYRIG_LOG");
     command
 }
 
@@ -59,18 +61,42 @@ fn a_broken_config_exits_2_and_names_the_line() {
 // Only Linux finds its keyring through the environment, so only there can a test cut it off.
 #[cfg(target_os = "linux")]
 #[test]
-fn without_a_keyring_the_turn_fails_and_stdout_stays_empty() {
+fn without_a_keyring_the_turn_fails_and_only_the_log_has_details() {
     let init = r#"
         providers.p = { dialect = "chat-completions", base_url = "https://p.invalid" }
         model = "p/m1"
     "#;
 
-    let out = run(lazyrig(home(init).path(), &["--plain"]), b"hi\n");
+    let home = home(init);
+    let out = run(lazyrig(home.path(), &["--plain"]), b"my question\n");
 
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(out.stdout.is_empty(), "{out:?}");
     let stderr = stderr(&out);
     assert!(stderr.contains("credential, no keyring"), "{stderr}");
+    assert!(!stderr.contains("WARN"), "{stderr}");
+
+    let logs = home.path().join("logs");
+    assert_eq!(
+        fs::metadata(&logs).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let project = fs::read_dir(logs).unwrap().next().unwrap().unwrap().path();
+    let file = fs::read_dir(project)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let log = fs::read_to_string(file).unwrap();
+    for line in [
+        "start version=",
+        "turn failed why=\"credential\"",
+        "exit code=1",
+    ] {
+        assert!(log.contains(line), "{line}: {log}");
+    }
+    assert!(!log.contains("question"), "{log}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

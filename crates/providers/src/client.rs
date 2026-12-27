@@ -1,9 +1,16 @@
 //! The `Models` port over HTTP: request, key, then the transport.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use futures_util::{StreamExt, stream};
-use lazyrig_core::{prompt::Retry, provider::ProviderRecord, secret::Secret};
+use lazyrig_core::{
+    prompt::{Frame, Retry},
+    provider::{ProviderName, ProviderRecord},
+    secret::Secret,
+};
 use lazyrig_ports::{Credentials, FrameStream, ModelCall, ModelError, Models};
 
 use reqwest::header::HeaderMap;
@@ -73,6 +80,59 @@ impl Client {
     }
 }
 
+/// The log line of one request. Written on drop, so a request that is stopped halfway has one too.
+struct RequestLog {
+    provider: ProviderName,
+    model: Box<str>,
+    started: Instant,
+    /// Time to get the key.
+    key: Option<Duration>,
+    /// Time to the first text, key and retries included.
+    first_text: Option<Duration>,
+    retries: u8,
+    outcome: &'static str,
+}
+
+impl RequestLog {
+    fn see(&mut self, item: &Result<Frame, ModelError>) {
+        match item {
+            Ok(Frame::Text(_)) if self.first_text.is_none() => {
+                self.first_text = Some(self.started.elapsed());
+            }
+            Ok(Frame::Retrying { .. }) => self.retries += 1,
+            Ok(Frame::Done(_)) => self.outcome = "done",
+            Ok(_) => {}
+            Err(e) => self.outcome = kind(e),
+        }
+    }
+}
+
+impl Drop for RequestLog {
+    fn drop(&mut self) {
+        tracing::info!(
+            provider = %self.provider,
+            model = &*self.model,
+            outcome = self.outcome,
+            key = ?self.key.unwrap_or_default(),
+            first_text = ?self.first_text.unwrap_or_default(),
+            took = ?self.started.elapsed(),
+            retries = self.retries,
+            "model request"
+        );
+    }
+}
+
+/// One word for an error. Its detail stays out: a provider can echo the prompt in it.
+fn kind(err: &ModelError) -> &'static str {
+    match err {
+        ModelError::Auth { .. } => "auth",
+        ModelError::Credential { .. } => "credential",
+        ModelError::Http { .. } => "http",
+        ModelError::Truncated { .. } => "truncated",
+        ModelError::Decode(_) => "decode",
+    }
+}
+
 impl Models for Client {
     fn send(&self, call: ModelCall<'_>) -> FrameStream<'_> {
         let mut req = match dialect::encode(&call) {
@@ -81,15 +141,28 @@ impl Models for Client {
         };
         let source = self.creds.source(&call.provider.name);
         let (http, dialect, retry) = (self.http.clone(), call.provider.dialect, self.retry);
+        let model = call.model.into();
         Box::pin(async_stream::stream! {
+            let mut log = RequestLog {
+                provider: req.provider.clone(),
+                model,
+                started: Instant::now(),
+                key: None,
+                first_text: None,
+                retries: 0,
+                outcome: "stopped",
+            };
             let key = match source.value().await {
                 Ok(key) => key,
                 Err(kind) => {
+                    log.outcome = "credential";
                     yield Err(ModelError::Credential { provider: req.provider.clone(), kind });
                     return;
                 }
             };
+            log.key = Some(log.started.elapsed());
             if let Err(err) = dialect::authorize(dialect, &req.provider, &mut req.headers, key.expose()) {
+                log.outcome = kind(&err);
                 yield Err(err);
                 return;
             }
@@ -97,6 +170,7 @@ impl Models for Client {
             drop(key);
             let mut frames = send::run(http, dialect, req, retry);
             while let Some(item) = frames.next().await {
+                log.see(&item);
                 yield item;
             }
         })
@@ -107,8 +181,8 @@ impl Models for Client {
 mod tests {
     use lazyrig_core::{
         event::CredError,
-        prompt::{Frame, StopReason},
-        provider::{Dialect, Generation, ProviderName},
+        prompt::StopReason,
+        provider::{Dialect, Generation},
     };
     use lazyrig_ports::{CredentialSource, KeyFuture};
     use wiremock::{

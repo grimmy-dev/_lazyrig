@@ -127,21 +127,27 @@ pub enum Failure {
 impl Failure {
     /// Appends `[stream truncated]` or `[failed: <word>]` to an assistant line.
     pub fn push_marker(&self, content: &mut String) {
-        let word = match self {
-            Self::Truncated { .. } => {
-                content.push_str(MARK_TRUNCATED);
-                return;
-            }
+        if let Self::Truncated { .. } = self {
+            content.push_str(MARK_TRUNCATED);
+            return;
+        }
+        content.push_str(MARK_FAILED);
+        content.push_str(self.kind());
+        content.push(']');
+    }
+
+    /// One word for the kind of failure. Safe to log: it holds nothing from the provider.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Truncated { .. } => "truncated",
             Self::NoProvider { .. } => "no provider",
             Self::Credential { .. } => "credential",
             Self::Auth { .. } => "auth",
             Self::Provider { .. } => "provider",
             Self::Context { .. } => "context",
             Self::Ledger { .. } => "ledger",
-        };
-        content.push_str(MARK_FAILED);
-        content.push_str(word);
-        content.push(']');
+        }
     }
 }
 

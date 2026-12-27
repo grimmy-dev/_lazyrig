@@ -14,6 +14,10 @@ pub(crate) struct Cli {
     #[arg(short, long, requires = "plain")]
     pub usage: bool,
 
+    /// Write more detail to the log.
+    #[arg(long, global = true)]
+    pub debug: bool,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }

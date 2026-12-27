@@ -4,81 +4,115 @@ mod boot;
 mod cli;
 mod control;
 mod keys;
+mod logging;
 mod provider;
 
-use std::process::ExitCode;
+use std::{env, path::Path, process::ExitCode, time::Instant};
 
+use anyhow::Context;
 use clap::Parser;
-use cli::{Command, KeyCommand, ProviderCommand};
+use cli::{Cli, Command, KeyCommand, ProviderCommand};
+use lazyrig_disk::paths::{self, Project};
 use lazyrig_tui::plain;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tracing_subscriber::EnvFilter;
 
 /// Command slots between the frontend and the control task.
 const COMMANDS: usize = 64;
+/// Exit code when a task of lazyrig itself broke.
+const CRASHED: u8 = 101;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = cli::Cli::parse();
-    // Logs go to stderr, so stdout stays model text only.
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(filter)
-        .init();
-
-    if let Some(command) = cli.command {
-        let done = match command {
-            Command::Key(KeyCommand::Set { provider }) => keys::set(&provider).await,
-            Command::Provider(ProviderCommand::Add { provider }) => provider::add(&provider).await,
-        };
-        return match done {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("lazyrig: {e:#}");
-                ExitCode::from(1)
-            }
-        };
-    }
-    if !cli.plain {
-        eprintln!("only --plain is built yet");
-        return ExitCode::from(2);
+    let started = Instant::now();
+    let cli = Cli::parse();
+    let home = match paths::ensure_home() {
+        Ok(home) => home,
+        Err(e) => return ExitCode::from(refuse(&e.into(), 2)),
+    };
+    let project = project();
+    let logged = match &project {
+        Ok(project) => logging::init(project, cli.debug),
+        Err(_) => Ok(()),
+    };
+    if let Err(e) = logged {
+        eprintln!("lazyrig: no log for this run: {e:#}");
     }
 
+    let code = match (cli.command, &project) {
+        // Needs home only, so it works in a folder that is gone.
+        (Some(command), _) => run_command(command, &home).await,
+        (None, _) if !cli.plain => {
+            eprintln!("only --plain is built yet");
+            2
+        }
+        (None, Ok(project)) => chat(project, cli.usage, started).await,
+        (None, Err(e)) => refuse(e, 2),
+    };
+
+    tracing::info!(code, uptime = ?started.elapsed(), "exit");
+    if let (CRASHED, Ok(project)) = (code, &project) {
+        let logs = logging::dir(project);
+        eprintln!("lazyrig crashed · log: {}", logs.display());
+    }
+    ExitCode::from(code)
+}
+
+/// The project of the current folder.
+fn project() -> anyhow::Result<Project> {
+    let cwd = env::current_dir().context("cannot read the current folder")?;
+    Ok(paths::project(&cwd)?)
+}
+
+/// Tells the user why lazyrig stops, and gives `code` back.
+fn refuse(err: &anyhow::Error, code: u8) -> u8 {
+    // `:#` prints the cause too, on the same line.
+    eprintln!("lazyrig: {err:#}");
+    code
+}
+
+/// A one-shot job. Gives the exit code.
+async fn run_command(command: Command, home: &Path) -> u8 {
+    let done = match command {
+        Command::Key(KeyCommand::Set { provider }) => keys::set(home, &provider).await,
+        Command::Provider(ProviderCommand::Add { provider }) => {
+            provider::add(home, &provider).await
+        }
+    };
+    match done {
+        Ok(()) => 0,
+        Err(e) => refuse(&e, 1),
+    }
+}
+
+/// A plain session, from boot to close. Gives the exit code.
+async fn chat(project: &Project, usage: bool, started: Instant) -> u8 {
     let root = CancellationToken::new();
     let boot::Booted {
         agent,
         events,
         header,
         session,
-    } = match boot::boot(&root) {
+    } = match boot::boot(project, &root, started) {
         Ok(booted) => booted,
-        Err(e) => {
-            // `:#` prints the cause too, on the same line.
-            eprintln!("lazyrig: {e:#}");
-            return ExitCode::from(2);
-        }
+        Err(e) => return refuse(&e, 2),
     };
     let (commands, commands_rx) = mpsc::channel(COMMANDS);
     let control = tokio::spawn(control::run(agent, commands_rx));
 
     // `commands` moves in; its drop on return is what ends the control loop.
-    let options = plain::Options {
-        header,
-        usage: cli.usage,
-    };
+    let options = plain::Options { header, usage };
     let end = plain::run(&options, commands, events).await;
 
     match control.await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
             tracing::error!(%e, "agent failed");
-            return ExitCode::from(101);
+            return CRASHED;
         }
         Err(e) => {
             tracing::error!(%e, "control task failed");
-            return ExitCode::from(101);
+            return CRASHED;
         }
     }
 
@@ -88,10 +122,8 @@ async fn main() -> ExitCode {
     }
 
     if end.interrupted {
-        ExitCode::from(130)
-    } else if end.last_failed {
-        ExitCode::from(1)
+        130
     } else {
-        ExitCode::SUCCESS
+        u8::from(end.last_failed)
     }
 }

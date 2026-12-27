@@ -7,6 +7,7 @@ session ended into an exit code. It is the only crate that names a concrete adap
 | --- | --- |
 | `main.rs` | flags, tracing, tasks, exit code |
 | `boot.rs` | read the config, open the project's store and start the session agent |
+| `logging.rs` | the log file and the panic line |
 | `keys.rs` | `key set`: read a key, check it, save it |
 | `provider.rs` | `provider add`: a registry record into `init.lua`, then its key |
 | `control.rs` | turn frontend commands into agent calls |
@@ -45,4 +46,22 @@ With no answer, such as offline, it says so and saves the key.
 | 101 | the agent task panicked |
 | 130 | Ctrl-C |
 
-Logs go to stderr; set `RUST_LOG=debug` for more.
+## Log
+
+Each project has one log file a day in `~/.lazyrig/logs/<project>/`, and the last three stay. Times are UTC.
+Nothing is logged to the terminal, so a frontend owns the whole screen.
+
+| Line | Tells |
+| --- | --- |
+| `start` | version, session, model, and how long the config, the client and the store took |
+| `model request` | how long the key took, the first text and the whole reply, the retries, and how it ended |
+| `turn ended`, `turn failed` | how long the turn ran and its tokens, or one word for why it failed |
+| `panic` | the place in the code, without the panic text |
+| `exit` | exit code and uptime |
+
+Every line written inside a turn starts with `turn{scope=... conv=...}`, so one `grep` follows a turn through
+every crate.
+
+`--debug` adds each reply head and the source line. `LAZYRIG_LOG` sets any filter, such as
+`LAZYRIG_LOG=lazyrig_store=trace`. At `lazyrig` levels no message text, key or provider error text is logged;
+a test checks the text and the key. A filter that opens other crates has no such promise.

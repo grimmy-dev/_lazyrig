@@ -1,8 +1,8 @@
 //! Wire the adapters into a running agent. The one place that names concrete types.
 
-use std::{env, path::Path, sync::Arc};
+use std::{path::Path, process, sync::Arc, time::Instant};
 
-use anyhow::{Context as _, bail};
+use anyhow::bail;
 use lazyrig_agent::{Adapters, Agent, Rig, Setup};
 use lazyrig_auth::Auth;
 use lazyrig_config::{Config, Defaults, INIT_FILE};
@@ -10,7 +10,7 @@ use lazyrig_context::SessionContext;
 use lazyrig_core::{
     event::Event, prompt::Retry, provider::EntityParams, scope::Scope, time::Timeouts,
 };
-use lazyrig_disk::paths;
+use lazyrig_disk::paths::Project;
 use lazyrig_providers::Client;
 use lazyrig_store::{Session, Store};
 use lazyrig_ticker::Ticker;
@@ -41,25 +41,44 @@ pub(crate) fn config(home: &Path) -> anyhow::Result<Config> {
     Ok(config)
 }
 
-/// Start one session on the model set in the config.
+/// Start one session of `project` on the model set in the config. `started` is when the process began.
 ///
 /// # Errors
-/// Fails when home, the config or the project's data cannot be used, or when no usable model is set.
-pub(crate) fn boot(root: &CancellationToken) -> anyhow::Result<Booted> {
-    let home = paths::ensure_home()?;
-    let config = config(&home)?;
+/// Fails when the config or the project's data cannot be used, or when no usable model is set.
+pub(crate) fn boot(
+    project: &Project,
+    root: &CancellationToken,
+    started: Instant,
+) -> anyhow::Result<Booted> {
+    let before = started.elapsed();
+    let config = config(&project.home)?;
     let Defaults::Ready(params) = config.defaults().clone() else {
         bail!(
             "no model is set. Declare a provider and a model in {}:\n\n  \
              providers.<name> = {{ dialect = \"chat-completions\", base_url = \"https://...\" }}\n  \
              model = \"<name>/<model id>\"",
-            home.join(INIT_FILE).display()
+            project.home.join(INIT_FILE).display()
         );
     };
 
+    let config_done = started.elapsed();
     let client = Client::new(Arc::new(Auth::new()), Retry::default())?;
-    let cwd = env::current_dir().context("cannot read the current folder")?;
-    let session = Store::open(&paths::project(&cwd)?)?.new_session(&params)?;
+    let client_done = started.elapsed();
+    let session = Store::open(project)?.new_session(&params)?;
+    let ready = started.elapsed();
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        pid = process::id(),
+        session = %session.id(),
+        provider = %params.provider,
+        model = &*params.model,
+        ?before,
+        config = ?config_done.saturating_sub(before),
+        client = ?client_done.saturating_sub(config_done),
+        store = ?ready.saturating_sub(client_done),
+        ?ready,
+        "start"
+    );
     Ok(start(
         Adapters {
             models: Arc::new(client),
@@ -107,6 +126,8 @@ fn start(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use lazyrig_core::{ledger::Role, provider::ProviderName, secret::Secret};
     use lazyrig_disk::paths::Project;
     use lazyrig_ports::{CredentialSource, Credentials, KeyFuture};
@@ -119,7 +140,7 @@ mod tests {
     use super::*;
     use crate::control;
 
-    /// Gives every provider the key `k`.
+    /// Gives every provider the same key.
     #[derive(Clone, Copy)]
     struct OneKey;
 
@@ -131,7 +152,7 @@ mod tests {
 
     impl CredentialSource for OneKey {
         fn value(&self) -> KeyFuture<'_> {
-            Box::pin(async { Ok(Arc::new(Secret::new("k".to_owned()))) })
+            Box::pin(async { Ok(Arc::new(Secret::new("key-4417".to_owned()))) })
         }
     }
 
@@ -142,10 +163,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_chat_runs_from_typed_lines_to_the_screen_and_the_store() {
+    async fn a_chat_reaches_the_screen_and_the_store_and_its_text_stays_out_of_the_log() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(header("authorization", "Bearer k"))
+            .and(header("authorization", "Bearer key-4417"))
             .and(body_string_contains("first answer"))
             .respond_with(reply("second answer"))
             .with_priority(1)
@@ -157,11 +178,18 @@ mod tests {
             .mount(&server)
             .await;
         let home = tempfile::tempdir().unwrap();
+        let log_path = home.path().join("log");
+        let log = tracing_subscriber::fmt()
+            .with_env_filter("warn,lazyrig=trace")
+            .with_writer(Arc::new(fs::File::create(&log_path).unwrap()))
+            .with_ansi(false)
+            .finish();
+        let _log = tracing::subscriber::set_default(log);
         let init = format!(
             "providers.p = {{ dialect = 'chat-completions', base_url = '{}' }}\nmodel = 'p/m1'",
             server.uri()
         );
-        std::fs::write(home.path().join(INIT_FILE), init).unwrap();
+        fs::write(home.path().join(INIT_FILE), init).unwrap();
         let config = Config::load(home.path()).unwrap();
         let Defaults::Ready(params) = config.defaults().clone() else {
             panic!("{:?}", config.warnings());
@@ -194,7 +222,14 @@ mod tests {
         let control = tokio::spawn(control::run(agent, commands_rx));
         let mut out = Vec::new();
 
-        let end = plain::run_on(&options, commands, events, &b"hi\nmore\n"[..], &mut out).await;
+        let end = plain::run_on(
+            &options,
+            commands,
+            events,
+            &b"first question\nsecond question\n"[..],
+            &mut out,
+        )
+        .await;
 
         control.await.unwrap().unwrap();
         assert!(!end.last_failed);
@@ -207,11 +242,21 @@ mod tests {
         assert_eq!(
             stored,
             [
-                (Role::User, "hi"),
+                (Role::User, "first question"),
                 (Role::Assistant, "first answer"),
-                (Role::User, "more"),
+                (Role::User, "second question"),
                 (Role::Assistant, "second answer"),
             ]
         );
+
+        let log = fs::read_to_string(&log_path).unwrap();
+        let conv = "turn{scope=session conv=c0000001}";
+        for line in ["model request provider=p", "turn ended status=Closed"] {
+            let found = log.lines().any(|l| l.contains(conv) && l.contains(line));
+            assert!(found, "{line}: {log}");
+        }
+        for private in ["question", "answer", "key-4417"] {
+            assert!(!log.contains(private), "{private}: {log}");
+        }
     }
 }

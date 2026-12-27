@@ -2,6 +2,7 @@
 
 use std::{
     io::{self, IsTerminal},
+    path::Path,
     sync::Arc,
 };
 
@@ -9,18 +10,17 @@ use anyhow::{Context, bail};
 use lazyrig_auth::{Auth, parse_key};
 use lazyrig_config::INIT_FILE;
 use lazyrig_core::{prompt::Retry, provider::ProviderName};
-use lazyrig_disk::paths;
 use lazyrig_ports::{ModelError, Settings};
 use lazyrig_providers::Client;
 
 use crate::boot;
 
-/// Read a key for `name`, check it with the provider and save it.
+/// Read a key for `name`, which the config in `home` declares, check it with the provider and save it.
 ///
 /// # Errors
 /// Fails when `name` is not declared, the key is refused or the keyring does not take it.
-pub(crate) async fn set(name: &ProviderName) -> anyhow::Result<()> {
-    let providers = boot::config(&paths::ensure_home()?)?.providers();
+pub(crate) async fn set(home: &Path, name: &ProviderName) -> anyhow::Result<()> {
+    let providers = boot::config(home)?.providers();
     let Some(provider) = providers.iter().find(|record| record.name == *name) else {
         bail!("{name} is not declared in {INIT_FILE}");
     };

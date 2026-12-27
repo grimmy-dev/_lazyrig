@@ -10,6 +10,7 @@ use lazyrig_core::{
 use lazyrig_ports::{Context, Ledger};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use tracing::{Instrument, field::Empty};
 
 use crate::{
     agent::{Setup, TurnStop},
@@ -81,7 +82,9 @@ impl Worker {
         let cancel = self.token.child_token();
         // Each lock is one statement, so no guard lives across an await.
         *self.turn_stop.lock() = Some(cancel.clone());
-        turn::run(self, text, &cancel).await;
+        // Every line logged inside a turn carries these, whatever crate it comes from.
+        let span = tracing::info_span!("turn", scope = %self.scope, conv = Empty);
+        turn::run(self, text, &cancel).instrument(span).await;
         *self.turn_stop.lock() = None;
     }
 

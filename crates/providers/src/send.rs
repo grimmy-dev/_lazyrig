@@ -92,10 +92,11 @@ async fn open(
         }
         Ok(Ok(resp)) => resp,
     };
+    let status = resp.status().as_u16();
+    tracing::debug!(status, version = ?resp.version(), after = ?started.elapsed(), "reply head");
     if resp.status().is_success() {
         return Ok(resp);
     }
-    let status = resp.status().as_u16();
     // Read the headers first: `capped` takes the response.
     let headers = resp.headers().clone();
     let body = timeout(retry.idle, capped(resp, ERROR_BODY_MAX))
@@ -196,7 +197,7 @@ pub(crate) fn run(
                 yield Err(err);
                 return;
             }
-            tracing::debug!(attempt, ?reason, wait_ms = wait.as_millis(), "model attempt failed, retrying");
+            tracing::warn!(attempt, ?reason, ?wait, "model attempt failed, retrying");
             yield Ok(Frame::Retrying { attempt, after: wait, reason });
             sleep(wait).await;
         }

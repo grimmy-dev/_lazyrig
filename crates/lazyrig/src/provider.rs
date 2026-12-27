@@ -1,11 +1,10 @@
 //! `lazyrig provider`: providers from the registry into `init.lua`.
 
-use std::env;
+use std::{env, path::Path};
 
 use anyhow::Context;
 use lazyrig_config::{INIT_FILE, NewProvider, add_provider};
 use lazyrig_core::provider::ProviderName;
-use lazyrig_disk::paths;
 use lazyrig_providers::registry;
 
 use crate::keys;
@@ -13,11 +12,11 @@ use crate::keys;
 /// Holds the registry's root URL. There is no public registry yet, so it must be set.
 const REGISTRY_VAR: &str = "LAZYRIG_REGISTRY";
 
-/// Fetch `name` from the registry, declare it in `init.lua` and ask for its key.
+/// Fetch `name` from the registry, declare it in the `init.lua` in `home` and ask for its key.
 ///
 /// # Errors
 /// Fails when the registry has no usable record, `init.lua` cannot take the block, or the key step fails.
-pub(crate) async fn add(name: &ProviderName) -> anyhow::Result<()> {
+pub(crate) async fn add(home: &Path, name: &ProviderName) -> anyhow::Result<()> {
     let base = env::var(REGISTRY_VAR)
         .with_context(|| format!("set {REGISTRY_VAR} to the root URL of a provider registry"))?;
     let record = registry::fetch(&base, name).await?;
@@ -27,10 +26,10 @@ pub(crate) async fn add(name: &ProviderName) -> anyhow::Result<()> {
         base_url: &record.base_url,
         default_model: &record.default_model,
     };
-    add_provider(&paths::ensure_home()?, &new)?;
+    add_provider(home, &new)?;
     // Shown before the key prompt: this is where the key will go.
     eprintln!("{name} added to {INIT_FILE}: {}", record.base_url);
-    keys::set(name)
+    keys::set(home, name)
         .await
         .with_context(|| format!("{name} has no key yet, run `lazyrig key set {name}`"))
 }

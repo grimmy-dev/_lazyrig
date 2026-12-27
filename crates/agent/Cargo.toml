@@ -16,6 +16,7 @@ parking_lot.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 tokio-util.workspace = true
 futures-util.workspace = true
+tracing.workspace = true
 
 [lints]
 workspace = true

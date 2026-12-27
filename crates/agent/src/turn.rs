@@ -34,6 +34,7 @@ pub(crate) async fn run(w: &mut Worker, text: String, cancel: &CancellationToken
             return fail(w, Failure::Ledger { detail }, tick).await;
         }
     };
+    tracing::Span::current().record("conv", tracing::field::display(conv));
     w.emit(EventKind::TurnStart { conv }).await;
     w.emit(EventKind::Accepted(Accepted::Message)).await;
 
@@ -45,6 +46,7 @@ pub(crate) async fn run(w: &mut Worker, text: String, cancel: &CancellationToken
 /// End a turn whose user line never reached the ledger. There is no conv to reply into.
 async fn fail(w: &mut Worker, failure: Failure, tick: TickId) {
     let took = stop(w, tick);
+    log_end(Status::Error, took, UsageDelta::default(), Some(&failure));
     w.emit(EventKind::Failed(Box::new(failure))).await;
     w.emit(EventKind::TurnEnd {
         status: Status::Error,
@@ -56,6 +58,21 @@ async fn fail(w: &mut Worker, failure: Failure, tick: TickId) {
 /// End the turn's tick and say how long it ran.
 fn stop(w: &Worker, tick: TickId) -> Duration {
     w.rig.adapters.clock.stop(tick).unwrap_or_default()
+}
+
+/// One log line per turn. The provider's own text stays out: it can echo the prompt.
+fn log_end(status: Status, took: Duration, used: UsageDelta, failure: Option<&Failure>) {
+    let (input, output) = (used.input, used.output);
+    match failure {
+        None => tracing::info!(?status, ?took, input, output, "turn ended"),
+        Some(Failure::Context { detail } | Failure::Ledger { detail }) => {
+            tracing::error!(?took, %detail, "turn failed on session data");
+        }
+        Some(failure) => {
+            let why = failure.kind();
+            tracing::warn!(why, ?took, input, output, "turn failed");
+        }
+    }
 }
 
 /// How the model part of a turn ended.
@@ -237,6 +254,11 @@ async fn finish(w: &mut Worker, outcome: Outcome, step: Step, tick: TickId) {
 
     // Read the status first: the `if let` below moves the failure out.
     let status = outcome.status();
+    let failure = match &outcome {
+        Outcome::Failed(failure) => Some(failure),
+        _ => None,
+    };
+    log_end(status, took, step.usage, failure);
     if let Outcome::Failed(failure) = outcome {
         w.emit(EventKind::Failed(Box::new(failure))).await;
     }
