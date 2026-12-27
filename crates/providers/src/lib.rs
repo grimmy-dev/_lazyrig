@@ -1,9 +1,11 @@
-//! Model providers. The transport sends a ready request, retries before the first text and cuts the SSE
-//! stream into frames; a wire format encodes the call and decodes its events.
+//! Model providers. A provider is data; a dialect is the code for one wire format. The transport sends a
+//! ready request, retries before the first text and cuts the SSE stream into frames.
 
-#![expect(dead_code, reason = "no client calls the transport yet")]
-
-mod api;
 mod backoff;
+mod client;
+mod dialect;
+mod error;
 mod send;
 mod sse;
+
+pub use client::Client;

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::{prompt::UsageDelta, provider::Provider};
+use crate::{prompt::UsageDelta, provider::ProviderName};
 
 /// Who wrote a ledger line.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -26,7 +26,7 @@ pub enum Turn {
 #[derive(Clone, PartialEq, Debug)]
 pub struct Usage {
     /// Provider of the model.
-    pub provider: Provider,
+    pub provider: ProviderName,
     /// Bare model id, shared with the turn.
     pub model: Arc<str>,
     /// Counts summed over the turn.

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use crate::{
-    id::ConvId, ledger::Usage, prompt::RetryReason, provider::Provider, scope::Scope,
+    id::ConvId, ledger::Usage, prompt::RetryReason, provider::ProviderName, scope::Scope,
     status::Status,
 };
 
@@ -76,26 +76,26 @@ pub enum Failure {
     /// The entity's provider is not declared.
     NoProvider {
         /// Undeclared provider.
-        provider: Provider,
+        provider: ProviderName,
     },
     /// Key unusable.
     Credential {
         /// Failing provider.
-        provider: Provider,
+        provider: ProviderName,
         /// Key problem.
         kind: CredError,
     },
     /// Provider rejected auth.
     Auth {
         /// Failing provider.
-        provider: Provider,
+        provider: ProviderName,
         /// HTTP status, 401 or 403.
         status: u16,
     },
     /// Provider error after retries.
     Provider {
         /// Failing provider.
-        provider: Provider,
+        provider: ProviderName,
         /// HTTP status; `None` on network failure.
         status: Option<u16>,
         /// Provider message, truncated.
@@ -167,7 +167,7 @@ mod tests {
     fn push_marker_names_the_failure() {
         let mut line = String::from("partial ");
         Failure::Credential {
-            provider: Provider::Gemini,
+            provider: "gemini".parse().unwrap(),
             kind: CredError::Missing,
         }
         .push_marker(&mut line);

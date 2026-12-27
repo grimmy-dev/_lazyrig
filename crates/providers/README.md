@@ -1,10 +1,21 @@
 # lazyrig-providers
 
-The model providers. Today it holds only the shared HTTP transport.
+The model providers. From outside it is one block: messages go in, frames come out.
 
-The transport takes a ready request, sends it and turns the server-sent events into frames. A wire
-format plugs in through `ProviderApi`: it encodes the call once, decodes each event, and maps an error
-reply to a `ModelError`.
+No provider is compiled in. A provider is a lua record: a name, a dialect and a base URL. A dialect is the
+code for one wire format that many providers speak, so a new provider on a known dialect needs no code.
+
+| Dialect | lua | Endpoint | Spoken by |
+| --- | --- | --- | --- |
+| `ChatCompletions` | `"chat-completions"` | `POST {base_url}/chat/completions` | OpenRouter, Groq, DeepSeek, Ollama, Gemini compat |
+
+A dialect builds the request, decodes each SSE event into frames and reads the provider's error text. The
+transport sends the request and owns the retry rule and the bounds. Dispatch is a `match` on `Dialect`, so a
+new dialect does not compile until every arm handles it.
+
+`Client` implements the `Models` port over these parts. It builds the request from the record in the
+call, reads the key through the `Credentials` port and runs the transport. It never reads the settings, so a
+config reload does not change a running turn. No usable key means no request is sent.
 
 ## Retry rule
 
@@ -14,7 +25,8 @@ twice, so a later failure ends the step as `Truncated`.
 | Failure | Result |
 | --- | --- |
 | no connection | retry |
-| 429, 5xx, or a status the provider marks retryable | retry, after `retry-after` when the server sends it |
+| 408, 429 or 5xx | retry, after `retry-after` when the server sends it |
+| 401 or 403 | `Auth`, no retry |
 | any other status | fail at once |
 | stall or read error before text | retry |
 | stall or read error after text | `Truncated` |
@@ -34,10 +46,13 @@ attempt. A wait that does not fit in the request budget fails the call instead.
 | error body read | 64 KiB |
 | error text kept | 512 bytes |
 
+No key, header value or full body goes into an error. The key header is marked sensitive.
+
 ## Test
 
 ```sh
 cargo test -p lazyrig-providers
 ```
 
-The tests run against a local mock server, with no real network.
+The dialect tests run on fixture payloads. The transport and client tests run against a local mock server, with no
+real network.

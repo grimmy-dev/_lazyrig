@@ -2,7 +2,7 @@
 
 use std::{error::Error, fmt, time::Duration};
 
-use lazyrig_core::{event::CredError, provider::Provider};
+use lazyrig_core::{event::CredError, provider::ProviderName};
 
 /// Why the ledger refused a line. `Io`, `Corrupt` and `ReadOnly` end the turn; `TooLarge` and
 /// `Invalid` are reported and the turn goes on.
@@ -38,21 +38,21 @@ pub enum ModelError {
     /// The provider refused the key.
     Auth {
         /// Provider that refused.
-        provider: Provider,
+        provider: ProviderName,
         /// HTTP status, 401 or 403.
         status: u16,
     },
     /// No key could be read.
     Credential {
         /// Provider whose key failed.
-        provider: Provider,
+        provider: ProviderName,
         /// What went wrong with the key.
         kind: CredError,
     },
     /// The request failed: an HTTP error or no connection.
     Http {
         /// Provider that failed.
-        provider: Provider,
+        provider: ProviderName,
         /// HTTP status; `None` when the provider was unreachable.
         status: Option<u16>,
         /// The provider's message, cut short.
@@ -135,7 +135,7 @@ mod tests {
     #[test]
     fn http_error_says_when_to_retry() {
         let err = ModelError::Http {
-            provider: Provider::Gemini,
+            provider: "gemini".parse().unwrap(),
             status: Some(429),
             detail: "rate limited".into(),
             retryable: true,

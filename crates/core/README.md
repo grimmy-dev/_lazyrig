@@ -12,11 +12,11 @@ It grows only when another crate needs a new type.
 | `id` | `ConvId`, `ToolId`, `SubSessionId`, `SubagentId` |
 | `scope` | `Scope`: who owns a call, record, tick or tab |
 | `status` | `Status`: lifecycle state |
-| `models` | `models`: model ids per provider, default first |
-| `provider` | `Provider`, `UnknownProvider`, `Effort`, `Generation`, `EntityParams`, `ProviderProfile`, `Providers` |
-| `prompt` | `Part`, `Msg`, `Step`, `Frame`, `StopReason`, `UsageDelta` |
+| `provider` | `ProviderName`, `Dialect`, `ProviderRecord`, `Effort`, `Generation`, `EntityParams` |
+| `prompt` | `Part`, `Msg`, `Step`, `Frame`, `StopReason`, `UsageDelta`, `Retry`, `RetryReason` |
 | `ledger` | `Role`, `Turn`, `Usage`, `NewMessage` |
 | `event` | `Event`, `EventKind`, `Failure`, `CredError`, `Accepted`, `MARK_*` |
+| `secret` | `Secret`: a key that never prints and is wiped on drop |
 | `time` | `TickId`, `TickKind`, `WatchKind`, `Tick`, `Budget`, `Timeouts`, `Expiry` |
 | `pulse` | `Pulse`, `Hold`: activity signal of a running task |
 
@@ -24,9 +24,10 @@ It grows only when another crate needs a new type.
 
 - Ids come from strings only through `FromStr`, which checks prefix, length and alphabet.
 - Ids are fixed-size arrays: `Copy`, no allocation.
-- Provider names parse once into `Provider`, a 1-byte `Copy` enum. A new variant does not compile until
-  `name`, `profile` and `models` handle it; add it to `Provider::ALL` too.
-- To add a model, edit `models.rs`. The first id per provider is the default.
+- No provider is compiled in. A provider is a `ProviderRecord` from lua; its name parses once into
+  `ProviderName` (`[a-z0-9-]+`, 1-32 bytes).
+- `Dialect` names a wire format. A new variant does not compile until every `match` handles it; add it to
+  `Dialect::ALL` too.
 - `Event` stays at 48 bytes or less. A test checks it.
 - A new `Failure` arm does not compile until `push_marker` gives it a word.
 

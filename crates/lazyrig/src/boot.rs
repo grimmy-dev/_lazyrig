@@ -3,11 +3,15 @@
 use std::sync::Arc;
 
 use lazyrig_agent::{Adapters, Agent, Rig, Setup};
-use lazyrig_core::{event::Event, provider::Provider, scope::Scope};
+use lazyrig_core::{
+    event::Event,
+    provider::{EntityParams, Generation},
+    scope::Scope,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::testkit::{EchoModels, FixedSettings, Memory, MemoryContext};
+use crate::testkit::{EchoModels, FixedSettings, Memory, MemoryContext, echo_provider};
 
 /// Event slots between the agents and the frontend.
 const EVENTS: usize = 256;
@@ -28,7 +32,11 @@ pub(crate) fn boot(root: &CancellationToken) -> Booted {
     };
     let rig = Rig::new(adapters, events_tx);
 
-    let params = Provider::Gemini.default_params();
+    let params = EntityParams {
+        provider: echo_provider(),
+        model: "echo".into(),
+        generation: Generation::default(),
+    };
     let header = format!(
         "lazyrig {} · {}/{}",
         env!("CARGO_PKG_VERSION"),

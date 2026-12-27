@@ -7,7 +7,7 @@ use lazyrig_core::{
     event::{Accepted, EventKind, Failure, MARK_CANCELLED, MARK_OUTPUT_LIMIT, MARK_REFUSED},
     ledger::{NewMessage, Role, Turn, Usage},
     prompt::{Frame, Part, Step, StopReason, UsageDelta},
-    provider::Provider,
+    provider::ProviderName,
     status::Status,
 };
 use lazyrig_ports::{ModelCall, ModelError};
@@ -98,7 +98,7 @@ fn new_line(content: &mut String) {
 }
 
 /// Map a port error to the failure the frontend shows. `provider` fills in for `Decode`.
-fn model_failure(err: ModelError, provider: Provider) -> Failure {
+fn model_failure(err: ModelError, provider: ProviderName) -> Failure {
     match err {
         ModelError::Auth { provider, status } => Failure::Auth { provider, status },
         ModelError::Credential { provider, kind } => Failure::Credential { provider, kind },
@@ -133,16 +133,17 @@ async fn call_model(w: &mut Worker, cancel: &CancellationToken, step: &mut Step)
         let detail = err.to_string().into();
         return Outcome::Failed(Failure::Context { detail });
     }
-    let provider = w.params.provider;
-    if !w.rig.adapters.settings.providers().contains(provider) {
+    let provider = w.params.provider.clone();
+    let enabled = w.rig.adapters.settings.providers();
+    let Some(record) = enabled.iter().find(|record| record.name == provider) else {
         return Outcome::Failed(Failure::NoProvider { provider });
-    }
+    };
 
     // A local Arc, so the stream borrows it and not `w`: `emit` below needs `&mut w`.
     let models = Arc::clone(&w.rig.adapters.models);
     let model: Arc<str> = Arc::from(&*w.params.model);
     let call = ModelCall {
-        provider,
+        provider: record,
         model: &w.params.model,
         messages: w.ctx.messages(),
         generation: w.params.generation,
@@ -162,7 +163,7 @@ async fn call_model(w: &mut Worker, cancel: &CancellationToken, step: &mut Step)
                 }
                 Some(Ok(Frame::Usage(counts))) => {
                     step.usage = counts;
-                    let usage = Usage { provider, model: Arc::clone(&model), counts };
+                    let usage = Usage { provider: provider.clone(), model: Arc::clone(&model), counts };
                     w.emit(EventKind::Usage(Box::new(usage))).await;
                 }
                 // Not content: the step keeps nothing, the frontend shows the wait.
@@ -203,7 +204,7 @@ async fn finish(w: &mut Worker, outcome: Outcome, step: Step) {
 
     // All-zero counts mean the model never answered: nothing worth storing.
     let usage = (step.usage != UsageDelta::default()).then(|| Usage {
-        provider: w.params.provider,
+        provider: w.params.provider.clone(),
         model: Arc::from(&*w.params.model),
         counts: step.usage,
     });

@@ -1,77 +1,116 @@
-//! Providers as data: names, fixed facts and the knobs a call sends.
+//! Providers as data: names, dialects, records and the knobs a call sends.
 
-use std::{error::Error, fmt, str::FromStr};
+use std::{error::Error, fmt, str::FromStr, sync::Arc};
 
-use crate::models::models;
+/// Longest provider name, in bytes.
+pub const PROVIDER_NAME_MAX: usize = 32;
 
-/// A supported provider. Parse a name once with `FromStr`, then pass this.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Provider {
-    /// Google Gemini.
-    Gemini,
+/// A provider's name as declared in lua: `[a-z0-9-]+`, 1 to 32 bytes. Cheap to clone.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ProviderName(Arc<str>);
+
+impl ProviderName {
+    /// The name as text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
-impl Provider {
-    /// Every provider. Add a new variant here too.
-    pub const ALL: [Self; 1] = [Self::Gemini];
+impl fmt::Display for ProviderName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
-    /// Name as written in config and model ids.
+impl FromStr for ProviderName {
+    type Err = InvalidProviderName;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let valid = (1..=PROVIDER_NAME_MAX).contains(&s.len())
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if valid {
+            Ok(Self(s.into()))
+        } else {
+            Err(InvalidProviderName)
+        }
+    }
+}
+
+/// A name that breaks the provider name rule. Never carries the input.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct InvalidProviderName;
+
+impl fmt::Display for InvalidProviderName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("provider name must be 1-32 of a-z, 0-9 and -")
+    }
+}
+
+impl Error for InvalidProviderName {}
+
+/// A wire format many providers speak. Named after its endpoint, not a company.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Dialect {
+    /// `POST {base_url}/chat/completions`.
+    ChatCompletions,
+}
+
+impl Dialect {
+    /// Every dialect. Add a new variant here too.
+    pub const ALL: [Self; 1] = [Self::ChatCompletions];
+
+    /// Name as written in lua.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Gemini => "gemini",
-        }
-    }
-
-    /// Fixed facts.
-    #[must_use]
-    pub const fn profile(self) -> &'static ProviderProfile {
-        match self {
-            Self::Gemini => &GEMINI,
-        }
-    }
-
-    /// Params for a new entity: the default model and knobs.
-    #[must_use]
-    pub fn default_params(self) -> EntityParams {
-        EntityParams {
-            provider: self,
-            model: models(self)[0].into(),
-            generation: self.profile().generation,
+            Self::ChatCompletions => "chat-completions",
         }
     }
 }
 
-impl fmt::Display for Provider {
+impl fmt::Display for Dialect {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
     }
 }
 
-impl FromStr for Provider {
-    type Err = UnknownProvider;
+impl FromStr for Dialect {
+    type Err = UnknownDialect;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::ALL
             .into_iter()
-            .find(|p| p.name() == s)
-            .ok_or(UnknownProvider)
+            .find(|d| d.name() == s)
+            .ok_or(UnknownDialect)
     }
 }
 
-/// A name that is no supported provider. Never carries the input.
+/// A name that is no known dialect. Never carries the input.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct UnknownProvider;
+pub struct UnknownDialect;
 
-impl fmt::Display for UnknownProvider {
+impl fmt::Display for UnknownDialect {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("unknown provider")
+        f.write_str("unknown dialect")
     }
 }
 
-impl Error for UnknownProvider {}
+impl Error for UnknownDialect {}
 
-/// Reasoning effort. Each provider maps it to its own scale.
+/// One enabled provider: what a call needs to reach it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ProviderRecord {
+    /// Name from lua.
+    pub name: ProviderName,
+    /// Wire format it speaks.
+    pub dialect: Dialect,
+    /// API root URL, without the endpoint path.
+    pub base_url: Box<str>,
+}
+
+/// Reasoning effort. Each dialect maps it to its own scale.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Effort {
     /// Least thinking.
@@ -97,57 +136,25 @@ pub struct Generation {
     pub temperature: Option<f32>,
 }
 
+impl Default for Generation {
+    fn default() -> Self {
+        Self {
+            effort: Effort::Medium,
+            max_output: 8192,
+            temperature: None,
+        }
+    }
+}
+
 /// The model and knobs one session, tab or subagent runs on.
 #[derive(Clone, PartialEq, Debug)]
 pub struct EntityParams {
     /// Provider serving the model.
-    pub provider: Provider,
-    /// Bare model id, e.g. `gemini-3.8-flash`.
+    pub provider: ProviderName,
+    /// Model id without the provider prefix.
     pub model: Box<str>,
     /// Knobs for each call.
     pub generation: Generation,
-}
-
-/// Fixed facts about one provider.
-#[derive(Debug)]
-pub struct ProviderProfile {
-    /// API root URL.
-    pub base_url: &'static str,
-    /// Default knobs for a new entity.
-    pub generation: Generation,
-}
-
-const GEMINI: ProviderProfile = ProviderProfile {
-    base_url: "https://generativelanguage.googleapis.com/v1beta",
-    generation: Generation {
-        effort: Effort::Medium,
-        max_output: 8192,
-        temperature: None,
-    },
-};
-
-/// Providers the user declared. A bit set: `Copy`, no heap, up to 8 providers.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub struct Providers(u8);
-
-const _: () = assert!(Provider::ALL.len() <= 8);
-
-impl Providers {
-    /// This set plus `provider`.
-    #[must_use]
-    pub const fn with(self, provider: Provider) -> Self {
-        Self(self.0 | bit(provider))
-    }
-
-    /// Whether `provider` is declared.
-    #[must_use]
-    pub const fn contains(self, provider: Provider) -> bool {
-        self.0 & bit(provider) != 0
-    }
-}
-
-const fn bit(provider: Provider) -> u8 {
-    1 << provider as u8
 }
 
 #[cfg(test)]
@@ -155,24 +162,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_round_trip() {
-        for p in Provider::ALL {
-            assert_eq!(p.name().parse(), Ok(p));
+    fn provider_names_follow_the_rule() {
+        assert_eq!(
+            "open-router2".parse::<ProviderName>().unwrap().as_str(),
+            "open-router2"
+        );
+        for bad in [
+            "",
+            "Gemini",
+            "a b",
+            "a/b",
+            &"a".repeat(PROVIDER_NAME_MAX + 1),
+        ] {
+            assert_eq!(
+                bad.parse::<ProviderName>(),
+                Err(InvalidProviderName),
+                "{bad:?}"
+            );
         }
-        assert_eq!("nope".parse::<Provider>(), Err(UnknownProvider));
     }
 
     #[test]
-    fn default_params_use_the_first_model() {
-        let params = Provider::Gemini.default_params();
-        assert_eq!(params.provider, Provider::Gemini);
-        assert_eq!(&*params.model, "gemini-3.8-flash");
-    }
-
-    #[test]
-    fn providers_hold_only_what_was_added() {
-        let declared = Providers::default().with(Provider::Gemini);
-        assert!(declared.contains(Provider::Gemini));
-        assert!(!Providers::default().contains(Provider::Gemini));
+    fn dialect_names_round_trip() {
+        for d in Dialect::ALL {
+            assert_eq!(d.name().parse(), Ok(d));
+        }
+        assert_eq!("nope".parse::<Dialect>(), Err(UnknownDialect));
     }
 }

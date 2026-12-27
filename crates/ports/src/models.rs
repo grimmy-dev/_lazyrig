@@ -5,7 +5,7 @@ use std::pin::Pin;
 use futures_core::Stream;
 use lazyrig_core::{
     prompt::{Frame, Msg},
-    provider::{Generation, Provider},
+    provider::{Generation, ProviderRecord},
 };
 
 use crate::ModelError;
@@ -16,8 +16,8 @@ pub type FrameStream<'a> = Pin<Box<dyn Stream<Item = Result<Frame, ModelError>> 
 
 /// Everything one step needs, borrowed from the turn.
 pub struct ModelCall<'a> {
-    /// Provider to call.
-    pub provider: Provider,
+    /// Provider to call, as the turn read it at its start.
+    pub provider: &'a ProviderRecord,
     /// Bare model id.
     pub model: &'a str,
     /// The conversation so far.

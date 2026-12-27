@@ -6,7 +6,6 @@ use lazyrig_agent::Agent;
 use lazyrig_core::{
     event::{Event, EventKind, Failure},
     prompt::{Frame, StopReason, UsageDelta},
-    provider::Provider,
     status::Status,
 };
 use lazyrig_ports::ModelError;
@@ -96,7 +95,7 @@ async fn stop_keeps_the_text() {
 #[tokio::test]
 async fn provider_error_fails_the_turn() {
     let script = vec![Err(ModelError::Http {
-        provider: Provider::Gemini,
+        provider: "gemini".parse().unwrap(),
         status: Some(429),
         detail: "slow down".into(),
         retryable: true,

@@ -9,7 +9,7 @@ use lazyrig_core::{
     id::ConvId,
     ledger::NewMessage,
     prompt::{Frame, Msg, Step},
-    provider::{Provider, Providers},
+    provider::{Dialect, EntityParams, Generation, ProviderRecord},
     scope::Scope,
 };
 use lazyrig_ports::{
@@ -76,8 +76,12 @@ impl Models for FakeModels {
 struct FakeSettings;
 
 impl Settings for FakeSettings {
-    fn providers(&self) -> Providers {
-        Providers::default().with(Provider::Gemini)
+    fn providers(&self) -> Arc<[ProviderRecord]> {
+        Arc::new([ProviderRecord {
+            name: "gemini".parse().unwrap(),
+            dialect: Dialect::ChatCompletions,
+            base_url: "https://example.invalid".into(),
+        }])
     }
 }
 
@@ -100,7 +104,11 @@ pub fn setup(
     let ledger = Arc::new(FakeLedger::default());
     let setup = Setup {
         scope: Scope::Session,
-        params: Provider::Gemini.default_params(),
+        params: EntityParams {
+            provider: "gemini".parse().unwrap(),
+            model: "gemini-test".into(),
+            generation: Generation::default(),
+        },
         ledger: Arc::clone(&ledger) as Arc<dyn Ledger>,
         ctx: Box::new(FakeContext(Vec::new())),
     };

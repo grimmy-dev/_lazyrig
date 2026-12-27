@@ -1,37 +1,37 @@
 //! One model call over HTTP: attempts, timeouts and the frame stream. A retry happens only before the
 //! first text frame, so no text reaches the screen twice.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use bytes::Bytes;
 use futures_util::StreamExt;
 use lazyrig_core::{
     prompt::{Frame, Retry, RetryReason},
-    provider::Provider,
+    provider::{Dialect, ProviderName},
 };
 use lazyrig_ports::{FrameStream, ModelError};
-use reqwest::{
-    Response,
-    header::{HeaderMap, RETRY_AFTER},
-};
+use reqwest::{Response, header::HeaderMap};
 use tokio::time::{sleep, timeout};
 
-use crate::{api::ProviderApi, backoff, sse::SseFramer};
+use crate::{
+    backoff,
+    dialect::{self, Decoder},
+    error::http_error,
+    sse::SseFramer,
+};
 
 /// Most bytes read from an error body.
 pub(crate) const ERROR_BODY_MAX: usize = 64 << 10;
-/// Most bytes of provider text kept in an error: it can echo the prompt into a log.
-pub(crate) const DETAIL_MAX: usize = 512;
 
 /// A ready request, built once per call.
 pub(crate) struct Request {
     /// Provider that serves it.
-    pub provider: Provider,
+    pub provider: ProviderName,
     /// Full endpoint URL.
     pub url: String,
     /// Headers sent on each attempt.
     pub headers: HeaderMap,
-    /// Body sent on each attempt.
+    /// Body sent on each attempt. A clone is a refcount bump.
     pub body: Bytes,
 }
 
@@ -41,46 +41,6 @@ enum Failed {
     Retry(ModelError, RetryReason),
     /// Stop now.
     Fatal(ModelError),
-}
-
-/// An `Http` error with `detail` cut to `DETAIL_MAX` bytes.
-pub(crate) fn http_error(
-    provider: Provider,
-    status: Option<u16>,
-    detail: &str,
-    retryable: bool,
-) -> ModelError {
-    ModelError::Http {
-        provider,
-        status,
-        detail: cut(detail, DETAIL_MAX).into(),
-        retryable,
-        retry_after: None,
-    }
-}
-
-/// `text` cut to at most `max` bytes, on a char boundary.
-pub(crate) fn cut(text: &str, max: usize) -> &str {
-    if text.len() <= max {
-        return text;
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
-
-/// The `retry-after` header in seconds. The HTTP-date form is ignored.
-pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
-    let secs = headers
-        .get(RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()?;
-    Some(Duration::from_secs(secs))
 }
 
 /// Why a retryable status is retried.
@@ -108,7 +68,7 @@ async fn capped(mut resp: Response, max: usize) -> Vec<u8> {
 /// Sends one attempt and waits for a 2xx head within the time left of `retry.request`.
 async fn open(
     http: &reqwest::Client,
-    api: &dyn ProviderApi,
+    dialect: Dialect,
     req: &Request,
     retry: &Retry,
     started: Instant,
@@ -121,12 +81,13 @@ async fn open(
         .send();
     let resp = match timeout(left, send).await {
         Err(_) => {
-            let err = http_error(req.provider, None, "no reply in time", false);
+            let err = http_error(&req.provider, None, "no reply in time", false, None);
             return Err(Failed::Fatal(err));
         }
         // `without_url`: the URL can hold a key.
         Ok(Err(e)) => {
-            let err = http_error(req.provider, None, &e.without_url().to_string(), true);
+            let detail = e.without_url().to_string();
+            let err = http_error(&req.provider, None, &detail, true, None);
             return Err(Failed::Retry(err, RetryReason::Network));
         }
         Ok(Ok(resp)) => resp,
@@ -140,7 +101,7 @@ async fn open(
     let body = timeout(retry.idle, capped(resp, ERROR_BODY_MAX))
         .await
         .unwrap_or_default();
-    match api.decode_error(status, &headers, &body) {
+    match dialect::decode_error(dialect, &req.provider, status, &headers, &body) {
         err @ ModelError::Http {
             retryable: true, ..
         } => Err(Failed::Retry(err, reason_for(status))),
@@ -151,7 +112,7 @@ async fn open(
 /// Runs a call: attempts with backoff until the first text, then streams frames to the end.
 pub(crate) fn run(
     http: reqwest::Client,
-    api: &'static dyn ProviderApi,
+    dialect: Dialect,
     req: Request,
     retry: Retry,
 ) -> FrameStream<'static> {
@@ -159,11 +120,11 @@ pub(crate) fn run(
         let started = Instant::now();
         let attempts = retry.attempts.max(1);
         for attempt in 1..=attempts {
-            let failed = match open(&http, api, &req, &retry, started).await {
+            let failed = match open(&http, dialect, &req, &retry, started).await {
                 Err(failed) => failed,
                 Ok(resp) => {
                     let mut sse = SseFramer::default();
-                    let mut decoder = api.decoder();
+                    let mut decoder = Decoder::new(dialect, req.provider.clone());
                     let mut body = resp.bytes_stream();
                     let mut payloads = Vec::new();
                     let mut frames = Vec::new();
@@ -213,8 +174,8 @@ pub(crate) fn run(
                             yield Err(ModelError::Truncated { bytes });
                             return;
                         }
-                        let err = http_error(req.provider, None, "stream stalled before any text", true);
-                        break Failed::Retry(err, stalled);
+                        let detail = "stream stalled before any text";
+                        break Failed::Retry(http_error(&req.provider, None, detail, true, None), stalled);
                     }
                 }
             };
@@ -244,63 +205,19 @@ pub(crate) fn run(
 
 #[cfg(test)]
 mod tests {
-    use lazyrig_core::prompt::{StopReason, UsageDelta};
-    use lazyrig_ports::ModelCall;
+    use std::time::Duration;
+
+    use lazyrig_core::prompt::StopReason;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
     use super::*;
-    use crate::api::{Decoder, Encoded};
 
-    /// Payload `t:<text>` is a text delta, `done` ends the step.
-    struct TestApi;
-
-    struct TestDecoder {
-        done: bool,
-    }
-
-    impl ProviderApi for TestApi {
-        fn encode(&self, _: &ModelCall<'_>) -> Result<Encoded, ModelError> {
-            unreachable!("run takes an encoded request")
-        }
-
-        fn decoder(&self) -> Box<dyn Decoder> {
-            Box::new(TestDecoder { done: false })
-        }
-
-        fn decode_error(&self, status: u16, headers: &HeaderMap, _: &[u8]) -> ModelError {
-            let retryable = status == 429 || status >= 500;
-            let mut err = http_error(Provider::Gemini, Some(status), "test", retryable);
-            if let ModelError::Http {
-                retry_after: slot, ..
-            } = &mut err
-            {
-                *slot = retry_after(headers);
-            }
-            err
-        }
-    }
-
-    impl Decoder for TestDecoder {
-        fn event(&mut self, data: &[u8], out: &mut Vec<Frame>) -> Result<(), ModelError> {
-            if data == b"done" {
-                self.done = true;
-                out.push(Frame::Usage(UsageDelta::default()));
-                out.push(Frame::Done(StopReason::End));
-            } else {
-                let text = data.strip_prefix(b"t:").unwrap_or(data);
-                out.push(Frame::Text(String::from_utf8_lossy(text).into()));
-            }
-            Ok(())
-        }
-
-        fn end(&mut self, _: &mut Vec<Frame>) -> Result<(), ModelError> {
-            if self.done {
-                Ok(())
-            } else {
-                Err(ModelError::Truncated { bytes: 0 })
-            }
-        }
-    }
+    const REPLY: &str = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],",
+        "\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n",
+        "data: [DONE]\n\n",
+    );
 
     fn fast() -> Retry {
         Retry {
@@ -312,14 +229,19 @@ mod tests {
 
     async fn collect(server: &MockServer) -> Vec<Result<Frame, ModelError>> {
         let req = Request {
-            provider: Provider::Gemini,
+            provider: "test".parse().unwrap(),
             url: server.uri(),
             headers: HeaderMap::new(),
             body: Bytes::new(),
         };
-        run(reqwest::Client::new(), &TestApi, req, fast())
-            .collect()
-            .await
+        run(
+            reqwest::Client::new(),
+            Dialect::ChatCompletions,
+            req,
+            fast(),
+        )
+        .collect()
+        .await
     }
 
     #[tokio::test]
@@ -332,9 +254,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("POST"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_string("data: t:hi\n\ndata: done\n\n"),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_string(REPLY))
             .mount(&server)
             .await;
 
@@ -344,7 +264,11 @@ mod tests {
             matches!(
                 items.as_slice(),
                 [
-                    Ok(Frame::Retrying { attempt: 1, reason: RetryReason::Overloaded, .. }),
+                    Ok(Frame::Retrying {
+                        attempt: 1,
+                        reason: RetryReason::Overloaded,
+                        ..
+                    }),
                     Ok(Frame::Text(text)),
                     Ok(Frame::Usage(_)),
                     Ok(Frame::Done(StopReason::End)),
@@ -357,8 +281,9 @@ mod tests {
     #[tokio::test]
     async fn a_stream_without_done_is_truncated() {
         let server = MockServer::start().await;
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
         Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("data: t:hi\n\n"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
             .mount(&server)
             .await;
 
