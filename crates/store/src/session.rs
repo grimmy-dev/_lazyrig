@@ -21,11 +21,11 @@ const LOCK_FILE: &str = ".lock";
 /// A session this process holds, until it is dropped. Close it first: a drop closes too, but can only log
 /// a failure.
 pub struct Session {
-    db: Arc<Db>,
-    id: SessionId,
+    pub(crate) db: Arc<Db>,
+    pub(crate) id: SessionId,
     dir: PathBuf,
     /// Set only when a close went all the way through.
-    closed: Mutex<bool>,
+    pub(crate) closed: Mutex<bool>,
     /// The kernel frees the lock when this closes, however the process ends.
     _lock: File,
 }
@@ -140,14 +140,14 @@ fn remove_empty(dir: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use lazyrig_core::provider::Generation;
     use lazyrig_disk::paths::Project;
 
     use super::*;
     use crate::Store;
 
-    fn store(home: &Path) -> Store {
+    pub(crate) fn store(home: &Path) -> Store {
         Store::open(&Project {
             home: home.to_path_buf(),
             dir: home.to_path_buf(),
@@ -156,7 +156,7 @@ mod tests {
         .unwrap()
     }
 
-    fn start(store: &Store) -> Session {
+    pub(crate) fn start(store: &Store) -> Session {
         store
             .new_session(&EntityParams {
                 provider: "p".parse().unwrap(),

@@ -35,5 +35,6 @@ CREATE TABLE messages (
   tools       TEXT,                                            -- JSON
   content     TEXT NOT NULL
 ) STRICT;
-CREATE INDEX messages_conv    ON messages(session, conv);
+-- Holds the row id too, so it gives one session's lines in order, from any line on.
+CREATE INDEX messages_session ON messages(session);
 CREATE INDEX messages_handoff ON messages(handoff) WHERE handoff IS NOT NULL;

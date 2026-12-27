@@ -19,6 +19,9 @@ pub enum StoreError {
     /// `SQLite` refused a call.
     #[error("the session database failed")]
     Db(#[from] rusqlite::Error),
+    /// A row holds a value lazyrig never writes.
+    #[error("the session database holds an unknown {0}")]
+    Corrupt(&'static str),
     /// A newer lazyrig wrote the file. This one does not touch it.
     #[error(
         "the session database has version {found}, this lazyrig reads up to {known}; update lazyrig"

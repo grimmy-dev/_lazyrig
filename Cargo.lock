@@ -1556,6 +1556,7 @@ version = "0.0.0"
 dependencies = [
  "lazyrig-core",
  "lazyrig-disk",
+ "lazyrig-ports",
  "parking_lot 0.13.0",
  "rusqlite",
  "tempfile",

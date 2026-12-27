@@ -12,6 +12,7 @@ publish.workspace = true
 [dependencies]
 lazyrig-core.workspace = true
 lazyrig-disk.workspace = true
+lazyrig-ports.workspace = true
 parking_lot.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true

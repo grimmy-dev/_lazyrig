@@ -4,6 +4,7 @@
 mod db;
 mod error;
 mod id;
+mod messages;
 mod session;
 
 use std::{
@@ -18,6 +19,7 @@ use lazyrig_disk::paths::Project;
 use db::Db;
 pub use error::StoreError;
 pub use id::SessionId;
+pub use messages::Line;
 pub use session::Session;
 
 /// The sessions of one project.

@@ -3,7 +3,8 @@
 Session data on disk. One SQLite file per project, and one locked folder per open session. SQL and paths stay
 inside; a caller sees typed values only.
 
-It can open the data and start or end a session. It does not write messages yet, so the binary does not use it.
+`Session` implements the `Ledger` port, so the agent writes lines and never sees SQL. The binary does not use it
+yet: the context still reads its lines from memory.
 
 ```
 $ROOT/projects/<project key>/
@@ -16,6 +17,8 @@ $ROOT/projects/<project key>/
 | --- | --- |
 | `Store::open` | opens the project's data, creates it on first use |
 | `Store::new_session` | makes the folder, takes the lock, writes the row |
+| `Ledger::append` | saves one line in one transaction; `Turn::New` starts a conv, `Turn::Same` joins the last one |
+| `Session::lines_after` | the lines after a given one, so a turn reads only what is new |
 | `Session::close` | marks the session closed; one with no message leaves nothing on disk |
 
 ## Rules
@@ -27,7 +30,10 @@ $ROOT/projects/<project key>/
 - The schema only grows. `user_version` counts the steps a file has. A file from a newer lazyrig is refused
   and not changed.
 - A crash of lazyrig loses no saved message. A power cut can lose the last seconds, never the file.
-- The calls block. A caller on the runtime wraps `Store::open` in `spawn_blocking`.
+- A user line has no usage and no duration, and no line is over 1 MiB. A closed session takes no line.
+- `Store::open` blocks, so a caller on the runtime wraps it in `spawn_blocking`. `append` runs inline: about
+  70 µs for a 2 KiB line, the same at 15,000 lines. About one in a hundred takes 4 ms, when SQLite moves its
+  log into the main file.
 
 SQLite is built in, so the version comes from `Cargo.lock` and not from the machine.
 
