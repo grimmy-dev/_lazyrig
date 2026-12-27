@@ -14,6 +14,7 @@ publish = false
 
 [workspace.dependencies]
 anyhow = "1"
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
 async-stream = "0.3"
 bytes = "1"
 clap = {version = "4", features= ['derive'] }
@@ -23,7 +24,9 @@ futures-util = "0.3"
 grep-regex = "0.1"
 grep-searcher = "0.1"
 ignore = "0.4"
+keyring-core = "1"
 lazyrig-agent = { path = "crates/agent" }
+lazyrig-auth = { path = "crates/auth" }
 lazyrig-config = { path = "crates/config" }
 lazyrig-core = { path = "crates/core" }
 lazyrig-disk = { path = "crates/disk" }
@@ -34,6 +37,7 @@ memchr = "2"
 mlua = { version = "0.12", features = ["lua54", "vendored"] }
 parking_lot = "0.13"
 reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls", "stream", "system-proxy"] }
+rpassword = "8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -46,6 +50,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 trash = "5"
 url = "2"
 wiremock = "0.6"
+# Not the tokio runtime: its store panics when it is dropped on a tokio thread.
+zbus-secret-service-keyring-store = { version = "1", features = ["rt-async-io-crypto-rust"] }
 zeroize = "1"
 
 [workspace.lints.rust]

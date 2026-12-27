@@ -2,13 +2,12 @@
 
 use std::sync::{Arc, Mutex};
 
-use futures_util::stream;
 use lazyrig_core::{
     id::ConvId,
     ledger::{NewMessage, Role},
-    prompt::{Frame, Msg, Part, Step, StopReason, UsageDelta},
+    prompt::{Msg, Part, Step},
 };
-use lazyrig_ports::{Context, ContextError, FrameStream, Ledger, LedgerError, ModelCall, Models};
+use lazyrig_ports::{Context, ContextError, Ledger, LedgerError};
 
 /// Ledger lines kept in memory. Clones share the lines, so the context reads what the ledger wrote.
 #[derive(Clone, Default)]
@@ -65,29 +64,5 @@ impl Context for MemoryContext {
 
     fn messages(&self) -> &[Msg] {
         &self.messages
-    }
-}
-
-/// A model that replies with the last user line, whatever provider is set.
-pub(crate) struct EchoModels;
-
-impl Models for EchoModels {
-    fn send(&self, call: ModelCall<'_>) -> FrameStream<'_> {
-        // Copied now, so the stream does not borrow the call.
-        let text = call
-            .messages
-            .iter()
-            .rev()
-            .find_map(|msg| match msg {
-                Msg::User(parts) => parts.first(),
-                Msg::Assistant(_) => None,
-            })
-            .map(|Part::Text { text }| text.clone())
-            .unwrap_or_default();
-        Box::pin(stream::iter([
-            Ok(Frame::Text(text.into())),
-            Ok(Frame::Usage(UsageDelta::default())),
-            Ok(Frame::Done(StopReason::End)),
-        ]))
     }
 }

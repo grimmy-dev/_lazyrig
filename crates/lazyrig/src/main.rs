@@ -3,6 +3,7 @@
 mod boot;
 mod cli;
 mod control;
+mod keys;
 mod testkit;
 
 use std::process::ExitCode;
@@ -19,17 +20,26 @@ const COMMANDS: usize = 64;
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = cli::Cli::parse();
-    if !cli.plain {
-        eprintln!("only --plain is built yet");
-        return ExitCode::from(2);
-    }
-
     // Logs go to stderr, so stdout stays model text only.
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(filter)
         .init();
+
+    if let Some(cli::Command::Key(cli::KeyCommand::Set { provider })) = cli.command {
+        return match keys::set(&provider).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("lazyrig: {e:#}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    if !cli.plain {
+        eprintln!("only --plain is built yet");
+        return ExitCode::from(2);
+    }
 
     let root = CancellationToken::new();
     let boot::Booted {

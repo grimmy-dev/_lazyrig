@@ -1,12 +1,17 @@
 //! The `Models` port over HTTP: request, key, then the transport.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use futures_util::{StreamExt, stream};
-use lazyrig_core::prompt::Retry;
+use lazyrig_core::{prompt::Retry, provider::ProviderRecord, secret::Secret};
 use lazyrig_ports::{Credentials, FrameStream, ModelCall, ModelError, Models};
 
-use crate::{dialect, send};
+use reqwest::header::HeaderMap;
+
+use crate::{dialect, error::http_error, send};
+
+/// Longest wait for a key check.
+const CHECK_MAX: Duration = Duration::from_secs(15);
 
 /// Calls any provider over one shared connection pool.
 pub struct Client {
@@ -23,6 +28,48 @@ impl Client {
     pub fn new(creds: Arc<dyn Credentials>, retry: Retry) -> Result<Self, reqwest::Error> {
         let http = reqwest::Client::builder().build()?;
         Ok(Self { http, creds, retry })
+    }
+
+    /// Asks `provider` for its model list with `key`. A provider with a public list accepts any key.
+    ///
+    /// # Errors
+    /// [`ModelError::Auth`] when the provider refuses the key; `Http` when the check got no answer.
+    pub async fn check_key(
+        &self,
+        provider: &ProviderRecord,
+        key: &Secret,
+    ) -> Result<(), ModelError> {
+        let mut headers = HeaderMap::with_capacity(1);
+        dialect::authorize(provider.dialect, &provider.name, &mut headers, key.expose())?;
+        let sent = self
+            .http
+            .get(dialect::models_url(provider))
+            .headers(headers)
+            .timeout(CHECK_MAX)
+            .send()
+            .await;
+        let resp = sent.map_err(|e| {
+            let detail = e.without_url().to_string();
+            http_error(&provider.name, None, &detail, true, None)
+        })?;
+        match resp.status().as_u16() {
+            200..=299 => Ok(()),
+            // Gemini answers a bad key with 400. A 403 is no refusal: a restricted key can lack only this list.
+            status @ (400 | 401) => Err(ModelError::Auth {
+                provider: provider.name.clone(),
+                status,
+            }),
+            status => {
+                let detail = "no model list";
+                Err(http_error(
+                    &provider.name,
+                    Some(status),
+                    detail,
+                    false,
+                    None,
+                ))
+            }
+        }
     }
 }
 
@@ -61,8 +108,7 @@ mod tests {
     use lazyrig_core::{
         event::CredError,
         prompt::{Frame, StopReason},
-        provider::{Dialect, Generation, ProviderName, ProviderRecord},
-        secret::Secret,
+        provider::{Dialect, Generation, ProviderName},
     };
     use lazyrig_ports::{CredentialSource, KeyFuture};
     use wiremock::{
@@ -96,13 +142,17 @@ mod tests {
         }
     }
 
-    /// Calls a provider at `server` with an empty conversation.
-    async fn call(server: &MockServer, keys: Keys) -> Vec<Result<Frame, ModelError>> {
-        let record = ProviderRecord {
+    fn record(server: &MockServer) -> ProviderRecord {
+        ProviderRecord {
             name: "test".parse().unwrap(),
             dialect: Dialect::ChatCompletions,
             base_url: server.uri().into(),
-        };
+        }
+    }
+
+    /// Calls a provider at `server` with an empty conversation.
+    async fn call(server: &MockServer, keys: Keys) -> Vec<Result<Frame, ModelError>> {
+        let record = record(server);
         let client = Client::new(Arc::new(keys), Retry::default()).unwrap();
         let call = ModelCall {
             provider: &record,
@@ -155,5 +205,31 @@ mod tests {
             ),
             "{items:?}"
         );
+    }
+    #[tokio::test]
+    async fn a_key_check_tells_refused_from_unanswered() {
+        let server = MockServer::start().await;
+        for (key, status) in [("good", 200), ("bad", 400), ("limited", 403), ("lost", 404)] {
+            Mock::given(method("GET"))
+                .and(path("/models"))
+                .and(header("authorization", format!("Bearer {key}")))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+        }
+        let client = Client::new(Arc::new(Keys(None)), Retry::default()).unwrap();
+        let record = record(&server);
+        let check = async |key: &str| {
+            client
+                .check_key(&record, &Secret::new(key.to_owned()))
+                .await
+        };
+
+        assert!(check("good").await.is_ok());
+        assert!(matches!(check("bad").await, Err(ModelError::Auth { .. })));
+        for unanswered in ["limited", "lost"] {
+            let result = check(unanswered).await;
+            assert!(matches!(result, Err(ModelError::Http { .. })), "{result:?}");
+        }
     }
 }

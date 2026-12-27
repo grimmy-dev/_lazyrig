@@ -6,7 +6,7 @@ use bytes::Bytes;
 use lazyrig_core::{
     event::CredError,
     prompt::{Frame, Msg, Part, StopReason, UsageDelta},
-    provider::{Effort, ProviderName},
+    provider::{Effort, ProviderName, ProviderRecord},
 };
 use lazyrig_ports::{ModelCall, ModelError};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
@@ -16,6 +16,8 @@ use crate::{error::http_error, send::Request};
 
 /// Endpoint path under `base_url`.
 const PATH: &str = "/chat/completions";
+/// Model list path under `base_url`.
+const MODELS_PATH: &str = "/models";
 /// The payload that ends the stream.
 const DONE: &[u8] = b"[DONE]";
 
@@ -65,10 +67,19 @@ pub(super) fn encode(call: &ModelCall<'_>) -> Result<Request, ModelError> {
 
     Ok(Request {
         provider: call.provider.name.clone(),
-        url: format!("{}{PATH}", call.provider.base_url.trim_end_matches('/')),
+        url: endpoint(call.provider, PATH),
         headers,
         body: Bytes::from(body),
     })
+}
+
+pub(super) fn models_url(record: &ProviderRecord) -> String {
+    endpoint(record, MODELS_PATH)
+}
+
+/// `path` under the provider's `base_url`.
+fn endpoint(record: &ProviderRecord, path: &str) -> String {
+    format!("{}{path}", record.base_url.trim_end_matches('/'))
 }
 
 /// Adds `Authorization: Bearer <key>`, marked sensitive so no debug print shows it.
@@ -284,7 +295,7 @@ pub(super) fn error_message(body: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use lazyrig_core::provider::{Dialect, Generation, ProviderRecord};
+    use lazyrig_core::provider::{Dialect, Generation};
 
     use super::*;
 

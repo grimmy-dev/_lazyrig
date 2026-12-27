@@ -17,6 +17,10 @@ new dialect does not compile until every arm handles it.
 call, reads the key through the `Credentials` port and runs the transport. It never reads the settings, so a
 config reload does not change a running turn. No usable key means no request is sent.
 
+`Client::check_key` asks for `{base_url}/models` with a new key. 400 and 401 mean the key is refused; 403
+does not, because a restricted key can work for chat and still not list models. A provider with a public
+model list, such as OpenRouter, accepts any key here.
+
 ## Retry rule
 
 An attempt is retried only before the first text frame. Once text is on screen, a retry would show it

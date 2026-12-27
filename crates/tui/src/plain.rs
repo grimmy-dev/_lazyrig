@@ -1,9 +1,9 @@
 //! The line frontend: lines in on stdin, model text out on stdout, everything else on stderr.
 
-use std::io::IsTerminal;
+use std::{borrow::Cow, io::IsTerminal};
 
 use lazyrig_core::{
-    event::{Event, EventKind, Failure},
+    event::{CredError, Event, EventKind, Failure},
     status::Status,
 };
 use tokio::{
@@ -136,18 +136,26 @@ fn footer(status: Status, failure: Option<&Failure>) -> String {
     }
 }
 
-/// A short reason for a failed turn.
-fn reason(failure: Option<&Failure>) -> &str {
+/// A short reason for a failed turn, with the fix when it is a key.
+fn reason(failure: Option<&Failure>) -> Cow<'_, str> {
     match failure {
-        Some(Failure::NoProvider { .. }) => "no provider",
-        Some(Failure::Credential { .. }) => "credential",
-        Some(Failure::Auth { .. }) => "auth",
-        Some(Failure::Truncated { .. }) => "stream cut",
+        Some(Failure::NoProvider { .. }) => "no provider".into(),
+        Some(Failure::Credential { provider, kind }) => match kind {
+            CredError::Locked => "credential, the keyring is locked".into(),
+            CredError::Unavailable => "credential, no keyring service".into(),
+            CredError::Missing | CredError::Rejected | CredError::Unreadable => {
+                format!("credential, run `lazyrig key set {provider}`").into()
+            }
+        },
+        Some(Failure::Auth { provider, status }) => {
+            format!("{provider} refused the key (HTTP {status})").into()
+        }
+        Some(Failure::Truncated { .. }) => "stream cut".into(),
         Some(
             Failure::Provider { detail, .. }
             | Failure::Context { detail }
             | Failure::Ledger { detail },
-        ) => detail,
-        None => "unknown",
+        ) => (&**detail).into(),
+        None => "unknown".into(),
     }
 }

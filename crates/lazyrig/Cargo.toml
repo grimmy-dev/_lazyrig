@@ -11,14 +11,16 @@ publish.workspace = true
 
 [dependencies]
 lazyrig-agent.workspace = true
+lazyrig-auth.workspace = true
 lazyrig-config.workspace = true
 lazyrig-core.workspace = true
 lazyrig-disk.workspace = true
 lazyrig-tui.workspace = true
 lazyrig-ports.workspace = true
+lazyrig-providers.workspace = true
 anyhow.workspace = true
 clap.workspace = true
-futures-util.workspace = true
+rpassword.workspace = true
 tokio= { workspace = true, features = ["macros","rt-multi-thread", "sync"] }
 tokio-util.workspace = true
 tracing.workspace = true
@@ -26,6 +28,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+wiremock.workspace = true
 
 [lints]
 workspace = true

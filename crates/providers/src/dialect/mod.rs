@@ -5,7 +5,7 @@ mod chat_completions;
 
 use lazyrig_core::{
     prompt::Frame,
-    provider::{Dialect, ProviderName},
+    provider::{Dialect, ProviderName, ProviderRecord},
 };
 use lazyrig_ports::{ModelCall, ModelError};
 use reqwest::header::HeaderMap;
@@ -28,6 +28,13 @@ pub(crate) fn authorize(
 ) -> Result<(), ModelError> {
     match dialect {
         Dialect::ChatCompletions => chat_completions::authorize(provider, headers, key),
+    }
+}
+
+/// The URL that lists the provider's models: a GET that costs nothing and needs the key.
+pub(crate) fn models_url(record: &ProviderRecord) -> String {
+    match record.dialect {
+        Dialect::ChatCompletions => chat_completions::models_url(record),
     }
 }
 
