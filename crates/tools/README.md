@@ -11,10 +11,11 @@ what a tool does.
 | `edit_file` | `path`, `old`, `new`, `all?` | an exact piece of a file replaced, and the changed lines |
 | `write_file` | `path`, `content` | a new file, or the whole new content of an old one |
 | `delete` | `path` | a file or a folder moved to the OS trash |
-| `recall` | `id`, `offset?` | an old turn of this session in full, or the whole output of a `shell` or `fetch_url` call |
+| `recall` | `id`, `offset?` | an old turn of this session, the whole output of a `shell` or `fetch_url` call, or a kept fact |
 | `shell` | `cmd`, `timeout?` | the output of a command, errors in place, and how it ended |
 | `fetch_url` | `url` | a web page as markdown, or a text file, and how to read on |
 | `write_todos` | `items` | the plan for the work: done steps stay, the rest is replaced |
+| `save_memory` | `title`, `digest`, `body` | a fact kept for later sessions of this project |
 | `complete_todos` | `ids` | the plan with those steps done |
 
 ## Rules
@@ -76,6 +77,15 @@ what a tool does.
 - A page is read again from the session for 15 minutes. It still asks.
 - What a page says goes to the model as data. A page can still try to talk it into something, so read the next question
   with care.
+
+## Memory
+
+- `save_memory` writes `$ROOT/projects/<project>/memory/<name>.md`, and one line for it in `MEMORY.md` there. The lines
+  go out with the system prompt from the next turn on, and `recall m:<name>` gives the whole fact.
+- It never asks, so you see all of the text that it saves. Read it: a web page can talk the model into keeping
+  something false, and each later session would then believe it. Delete the file and its line to forget a fact.
+- Known secrets are masked first.
+- `$ROOT/memory/` is the same for every project, and yours alone: lazyrig reads it and never writes there.
 
 ## Bounds
 

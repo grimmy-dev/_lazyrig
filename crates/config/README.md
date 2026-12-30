@@ -56,6 +56,9 @@ The system prompt is built once at start: `src/system.md`, the name of the proje
 - An `@other.md` line is not followed.
 - The model can write the file like any other. It counts from the next start.
 
+After that come the kept facts: `$ROOT/memory/MEMORY.md`, yours for every project, then the one of the project. They are
+read on each turn. [`tools`](../tools/README.md) says how the model saves one.
+
 ## Adding a provider
 
 `add_provider` puts one block at the end of the file and changes no line of yours. It sets `model` only when

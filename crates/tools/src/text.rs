@@ -83,3 +83,10 @@ fn pieces(line: &str) -> impl Iterator<Item = &str> {
         Some(&line[..end])
     })
 }
+
+/// `text` on one line and without control characters: the user sees it too.
+pub(crate) fn one_line(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let line = words.join(" ");
+    line.chars().filter(|c| !c.is_control()).collect()
+}

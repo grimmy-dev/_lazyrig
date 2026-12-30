@@ -49,6 +49,15 @@ static PATTERNS: LazyLock<AhoCorasick> = LazyLock::new(|| {
         .expect("the patterns are few and fixed")
 });
 
+/// `text` with its secrets masked.
+#[must_use]
+pub fn redact(text: &str) -> String {
+    let (mut redactor, mut out) = (Redactor::default(), Vec::with_capacity(text.len()));
+    redactor.write(text.as_bytes(), &mut out);
+    redactor.flush(&mut out);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Masks a stream of chunks. It works on whole lines, so a token split between two chunks is found too.
 #[derive(Default)]
 pub(crate) struct Redactor {

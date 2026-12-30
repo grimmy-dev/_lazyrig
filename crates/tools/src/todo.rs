@@ -11,7 +11,7 @@ use lazyrig_ports::PreparedCall;
 use lazyrig_store::Session;
 use serde::{Deserialize, de::DeserializeOwned};
 
-use crate::{Done, blocking, error::ToolError, failed, output};
+use crate::{Done, blocking, error::ToolError, failed, output, text::one_line};
 
 /// Most steps of a list. It goes out with each turn.
 const STEPS_MAX: usize = 20;
@@ -99,7 +99,8 @@ impl Change for Write {
             list.clear();
         }
         list.retain(|item| item.done);
-        let items = self.items.iter().map(|text| one_line(text));
+        let items = self.items.iter();
+        let items = items.map(|text| one_line(text).chars().take(STEP_MAX).collect::<String>());
         list.extend(items.filter(|text| !text.is_empty()).map(|text| TodoItem {
             text: text.into(),
             done: false,
@@ -120,14 +121,6 @@ impl Change for Complete {
         }
         Ok(())
     }
-}
-
-/// `text` on one line, cut short and without control characters: the user sees it too.
-fn one_line(text: &str) -> String {
-    let words: Vec<&str> = text.split_whitespace().collect();
-    let line = words.join(" ");
-    let clean = line.chars().filter(|c| !c.is_control());
-    clean.take(STEP_MAX).collect()
 }
 
 #[cfg(test)]

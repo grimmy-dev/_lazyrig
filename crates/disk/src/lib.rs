@@ -5,6 +5,7 @@
 
 pub mod edit;
 mod error;
+pub mod lock;
 pub mod paths;
 pub mod read;
 pub mod search;

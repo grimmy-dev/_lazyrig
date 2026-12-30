@@ -7,7 +7,7 @@ use lazyrig_core::{
 use lazyrig_ports::{Ledger, LedgerError};
 use rusqlite::{ErrorCode, OptionalExtension, params};
 
-use crate::{Session, StoreError, id::numbered, now_ms};
+use crate::{Session, StoreError, id::numbered, now_ms, redact::redact};
 
 /// Largest line, in bytes. Above any model's context window.
 const LINE_MAX: usize = 1 << 20;
@@ -125,7 +125,7 @@ impl Ledger for Session {
 
     fn record_tool(&self, tool: ToolRecord<'_>) -> Result<(), LedgerError> {
         let status = if tool.failed { "error" } else { "success" };
-        let args = &tool.args[..tool.args.floor_char_boundary(ARGS_MAX)];
+        let args = redact(&tool.args[..tool.args.floor_char_boundary(ARGS_MAX)]);
         let closed = self.closed.lock();
         if *closed {
             return Err(LedgerError::Invalid("the session is closed".into()));
@@ -335,7 +335,7 @@ mod tests {
         }
         let tool = ToolRecord {
             name: "look",
-            args: &"x".repeat(300),
+            args: &format!("token=abcdefgh1 {}", "x".repeat(300)),
             failed: false,
             duration: 1,
             bytes: 1,
@@ -352,7 +352,7 @@ mod tests {
         assert_eq!(turn.lines[1].digest.as_deref(), Some("q → a"));
         let call = StoredCall {
             name: "look".to_owned(),
-            args: "x".repeat(200),
+            args: format!("token=[redacted] {}", "x".repeat(183)),
             output: tool.output,
         };
         assert_eq!(turn.tools, [call]);

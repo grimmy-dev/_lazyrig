@@ -1,6 +1,6 @@
-//! `recall`: an old turn of this session, or the output of a tool call, in full.
+//! `recall`: an old turn of this session, the output of a tool call or a kept fact, in full.
 
-use std::{fmt::Write, sync::Arc};
+use std::{fmt::Write, path::PathBuf, sync::Arc};
 
 use lazyrig_core::{
     id::{ConvId, ToolId},
@@ -11,14 +11,23 @@ use lazyrig_ports::PreparedCall;
 use lazyrig_store::{Session, StoredTurn};
 use serde::Deserialize;
 
-use crate::{blocking, error::ToolError, failed, output, output::clean, printable, text::window};
+use crate::{
+    blocking,
+    error::ToolError,
+    failed,
+    memory::{self, Slug},
+    output,
+    output::clean,
+    printable,
+    text::window,
+};
 
 /// What the model sees.
 pub(crate) const DEF: ToolDef = ToolDef {
     name: "recall",
     description: "Get something back in full by its id. An id from ARCHIVE gives that turn: what the user said, \
                   what you replied and which tools you called. An id from a tool result, such as t0000002, \
-                  gives the whole output of that call. Says how to continue when there is more.",
+                  gives the whole output of that call. An id from Memory, such as m:some-name, gives that fact. Says how to continue when there is more.",
     params: r#"{"type":"object","properties":{"id":{"type":"string","description":"The id, such as c0000004"},"offset":{"type":"integer","description":"First line to read, from 1"}},"required":["id"]}"#,
 };
 
@@ -33,22 +42,28 @@ struct Args {
 enum Id {
     Turn(ConvId),
     Output(ToolId),
+    Fact(Slug),
 }
 
 /// Checks a call. It needs no yes: the talk is what the model saw already.
-pub(crate) fn prepare<'a>(session: &Arc<Session>, args: &str) -> PreparedCall<'a> {
+pub(crate) fn prepare<'a>(
+    session: &Arc<Session>,
+    memory: &Arc<[PathBuf; 2]>,
+    args: &str,
+) -> PreparedCall<'a> {
     let args: Args = match serde_json::from_str(args) {
         Ok(args) => args,
         Err(err) => return failed("", err.into()),
     };
     let label = printable(&args.id);
     let id = args.id.trim();
-    let id = match (id.parse(), id.parse()) {
-        (Ok(turn), _) => Id::Turn(turn),
-        (_, Ok(output)) => Id::Output(output),
+    let id = match (id.parse(), id.parse(), Slug::from_id(id)) {
+        (Ok(turn), ..) => Id::Turn(turn),
+        (_, Ok(output), _) => Id::Output(output),
+        (.., Some(fact)) => Id::Fact(fact),
         _ => return failed(id, ToolError::NoSuchId),
     };
-    let session = Arc::clone(session);
+    let (session, memory) = (Arc::clone(session), Arc::clone(memory));
     PreparedCall {
         label,
         ask: None,
@@ -59,6 +74,7 @@ pub(crate) fn prepare<'a>(session: &Arc<Session>, args: &str) -> PreparedCall<'a
                     Id::Output(id) => session
                         .output(id)?
                         .map(|bytes| clean(&String::from_utf8_lossy(&bytes))),
+                    Id::Fact(slug) => memory::recall(&memory, &slug)?,
                 };
                 let text = text.ok_or(ToolError::NoSuchId)?;
                 Ok(part(&text, args.offset.unwrap_or(1).max(1)).into())

@@ -347,9 +347,8 @@ fn question(request: &ApprovalRequest) -> String {
 fn tool_line(tool: &ToolDone) -> String {
     let how = if tool.failed { "failed" } else { "done" };
     format!(
-        "  {} {}{} · {how} in {}",
-        tool.name,
-        tool.label,
+        "  {}{} · {how} in {}",
+        format!("{} {}", tool.name, tool.label).trim_end(),
         tool.change.as_ref().map(counts).unwrap_or_default(),
         span(tool.took)
     )

@@ -3,15 +3,12 @@
 use std::{
     collections::BTreeMap,
     fmt::Write,
-    fs::{self, File, TryLockError},
-    io,
+    fs, io,
     path::{Path, PathBuf},
-    thread,
-    time::Duration,
 };
 
 use lazyrig_core::event::ALWAYS_MAX;
-use lazyrig_disk::write;
+use lazyrig_disk::{lock, write};
 use lazyrig_ports::NotSaved;
 use mlua::{Error, Value};
 use parking_lot::RwLock;
@@ -24,9 +21,6 @@ const FILE: &str = "permissions.lua";
 const PATTERNS_MAX: usize = 256;
 /// What a `*` never stands for. They join, nest or redirect commands, so `git *` must not allow `git log; rm x`.
 const STOP: [char; 10] = [';', '&', '|', '`', '$', '(', ')', '<', '>', '\n'];
-/// How often a save tries to get its turn, and the pause between two tries: 1 s in all.
-const LOCK_TRIES: u32 = 50;
-const LOCK_PAUSE: Duration = Duration::from_millis(20);
 const HEADER: &str = "\
 -- What runs in this project without a question. lazyrig adds a line when you answer \"always\".
 -- Edit it freely, but other comments are lost at the next one. A * stands for any text without
@@ -90,12 +84,9 @@ impl Permissions {
 
     /// Adds `arg` to the file as it is on disk now, so an edit or another lazyrig loses nothing.
     fn save(&self, tool: &str, arg: &str) -> Result<Rules, String> {
-        let failed = |e: io::Error| format!("{FILE}: {}", e.kind());
         let dir = self.file.parent().unwrap_or(Path::new("."));
-        fs::create_dir_all(dir).map_err(failed)?;
-        // One writer at a time, across processes. Freed when this function returns.
-        let turn = File::open(dir).map_err(failed)?;
-        wait_for(&turn).map_err(failed)?;
+        // Freed when this function returns.
+        let _turn = lock::folder(dir).map_err(|e| e.to_string())?;
 
         let mut problems = Vec::new();
         let mut rules = read(&self.file, &mut problems)?;
@@ -114,18 +105,6 @@ impl Permissions {
         write::atomic(&self.file, render(&rules).as_bytes()).map_err(|e| e.to_string())?;
         Ok(rules)
     }
-}
-
-/// Locks `turn`. Another lazyrig holds it for one small write, so a long wait means that it hangs.
-fn wait_for(turn: &File) -> io::Result<()> {
-    for _ in 0..LOCK_TRIES {
-        match turn.try_lock() {
-            Err(TryLockError::WouldBlock) => thread::sleep(LOCK_PAUSE),
-            Err(TryLockError::Error(e)) => return Err(e),
-            Ok(()) => return Ok(()),
-        }
-    }
-    Err(io::ErrorKind::TimedOut.into())
 }
 
 fn covers(rules: &Rules, tool: &str, arg: &str) -> bool {

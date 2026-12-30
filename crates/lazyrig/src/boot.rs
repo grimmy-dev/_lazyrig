@@ -110,7 +110,7 @@ pub(crate) async fn boot(
             models: Arc::new(client),
             settings: Arc::new(config),
             tools: Arc::new(Tools::new(
-                project.dir.clone(),
+                project,
                 Arc::clone(&clock),
                 Arc::clone(&session),
             )),
@@ -248,7 +248,7 @@ mod tests {
         fs::write(home.path().join(INIT_FILE), init).unwrap();
         let project = Project {
             home: home.path().to_path_buf(),
-            dir: home.path().to_path_buf(),
+            dir: home.path().canonicalize().unwrap(),
             key: "p-1".into(),
         };
         let config = Config::load(home.path(), Some(&project)).unwrap();
@@ -264,7 +264,7 @@ mod tests {
             models: Arc::new(client),
             settings: Arc::new(config),
             tools: Arc::new(Tools::new(
-                home.path().canonicalize().unwrap(),
+                &project,
                 Arc::clone(&clock),
                 Arc::clone(&session),
             )),

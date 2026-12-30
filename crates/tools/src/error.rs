@@ -45,7 +45,7 @@ pub(crate) enum ToolError {
     LongCommand(usize),
     #[error("cannot run it: {0}")]
     Spawn(io::ErrorKind),
-    #[error("there is no such id here, take one from ARCHIVE or from a tool result")]
+    #[error("there is no such id here, take one from ARCHIVE, from Memory or from a tool result")]
     NoSuchId,
     #[error("the URL is refused: {0}")]
     Refused(#[from] crate::fetch_url::Refused),
@@ -55,6 +55,8 @@ pub(crate) enum ToolError {
     Slow(u64),
     #[error("the page cannot be read")]
     Unreadable,
+    #[error("choose another title, with a few plain words in a-z")]
+    BadTitle,
     #[error("a list has at most {0} steps")]
     ManySteps(usize),
     #[error("there is no step {id}, the list has {steps}")]

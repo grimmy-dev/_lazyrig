@@ -9,6 +9,7 @@ mod error;
 mod fetch_url;
 mod harmless;
 mod list_dir;
+mod memory;
 mod output;
 mod page;
 mod project;
@@ -30,6 +31,7 @@ use lazyrig_core::{
     event::{ALWAYS_MAX, ApprovalRequest, FileChange},
     prompt::{ToolCall, ToolDef},
 };
+use lazyrig_disk::paths::Project;
 use lazyrig_ports::{Clock, PrepareFuture, PreparedCall, ToolOutput, ToolRunner};
 use lazyrig_store::Session;
 use serde::de::DeserializeOwned;
@@ -41,7 +43,7 @@ use project::Place;
 use seen::Seen;
 
 /// Every tool, in the order the model sees them.
-const DEFS: [ToolDef; 11] = [
+const DEFS: [ToolDef; 12] = [
     read_file::DEF,
     list_dir::DEF,
     search_files::DEF,
@@ -53,6 +55,7 @@ const DEFS: [ToolDef; 11] = [
     recall::DEF,
     todo::WRITE,
     todo::COMPLETE,
+    memory::DEF,
 ];
 /// Longest label, in chars.
 const LABEL_MAX: usize = 80;
@@ -67,14 +70,17 @@ pub struct Tools {
     session: Arc<Session>,
     seen: Arc<Seen>,
     pages: Arc<Pages>,
+    /// The folders of kept facts.
+    memory: Arc<[PathBuf; 2]>,
 }
 
 impl Tools {
-    /// The tools of `session` for the project in `root`, a canonical path.
+    /// The tools of `session` for `project`.
     #[must_use]
-    pub fn new(root: PathBuf, clock: Arc<dyn Clock>, session: Arc<Session>) -> Self {
+    pub fn new(project: &Project, clock: Arc<dyn Clock>, session: Arc<Session>) -> Self {
         Self {
-            root,
+            root: project.dir.clone(),
+            memory: Arc::new(project.memory()),
             clock,
             session,
             seen: Arc::default(),
@@ -115,7 +121,8 @@ impl ToolRunner for Tools {
                 "delete" => self.prepare_as::<delete::Args>("delete", args, stop).await,
                 "shell" => shell::prepare(&self.root, &self.clock, &self.session, args, stop).await,
                 "fetch_url" => fetch_url::prepare(&self.session, &self.pages, args, stop),
-                "recall" => recall::prepare(&self.session, args),
+                "recall" => recall::prepare(&self.session, &self.memory, args),
+                "save_memory" => memory::prepare(&self.memory[0], args),
                 "write_todos" => todo::prepare_write(&self.session, args),
                 "complete_todos" => todo::prepare_complete(&self.session, args),
                 _ => failed("", ToolError::UnknownTool),
@@ -311,7 +318,6 @@ pub(crate) mod tests {
         provider::{EntityParams, Generation},
         time::Timeouts,
     };
-    use lazyrig_disk::paths::Project;
     use lazyrig_ports::Ledger;
     use lazyrig_store::Store;
     use lazyrig_ticker::Ticker;
@@ -328,9 +334,21 @@ pub(crate) mod tests {
         }
     }
 
+    fn project_in(dir: PathBuf) -> Project {
+        Project {
+            home: dir.join("home"),
+            dir,
+            key: "p-1".into(),
+        }
+    }
+
     fn tools_in(root: PathBuf) -> Tools {
         let (_home, session) = session();
-        Tools::new(root, Arc::new(Ticker::new(Timeouts::default)), session)
+        Tools::new(
+            &project_in(root),
+            Arc::new(Ticker::new(Timeouts::default)),
+            session,
+        )
     }
 
     /// A new session, in a folder that is there as long as the first value.
@@ -625,7 +643,7 @@ pub(crate) mod tests {
             }
         }
         let clock = Arc::new(Ticker::new(Timeouts::default));
-        let tools = Tools::new("/".into(), clock, session);
+        let tools = Tools::new(&project_in("/".into()), clock, session);
 
         let got = run(&tools, "recall", &json!({"id": "c0000000"})).await;
         let want = "[c0000000]\nuser: fix the bug\nassistant: fixed in lexer.rs\ntools_used(1):\n\

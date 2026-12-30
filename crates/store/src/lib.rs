@@ -26,6 +26,7 @@ pub use error::StoreError;
 pub use id::{InvalidSessionId, SessionId};
 pub use list::Listed;
 pub use messages::{Line, StoredCall, StoredTurn};
+pub use redact::redact;
 pub use session::Session;
 pub use spool::Spool;
 

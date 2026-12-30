@@ -41,6 +41,8 @@ pub struct Config {
     defaults: Defaults,
     limits: Limits,
     system: Arc<str>,
+    /// The folders of kept facts. `None` without a project.
+    memory: Option<[PathBuf; 2]>,
     /// `None` without a project.
     permissions: Option<Permissions>,
     warnings: Vec<String>,
@@ -56,6 +58,7 @@ impl Config {
         let mut config = Self::parse(&read_init(home)?);
         if let Some(project) = project {
             config.system = instructions::system(&project.dir, &mut config.warnings).into();
+            config.memory = Some(project.memory());
             config.permissions = Some(Permissions::load(&project.data(), &mut config.warnings));
         }
         Ok(config)
@@ -76,6 +79,7 @@ impl Config {
             defaults: sections.defaults,
             limits: sections.limits,
             system: Arc::default(),
+            memory: None,
             permissions: None,
             warnings,
         }
@@ -106,7 +110,12 @@ impl Settings for Config {
     }
 
     fn system(&self) -> Arc<str> {
-        Arc::clone(&self.system)
+        // Read each time, so a fact counts from the turn after its save.
+        let memory = self.memory.as_ref().and_then(instructions::memory);
+        match memory {
+            Some(memory) => format!("{}{memory}", self.system).into(),
+            None => Arc::clone(&self.system),
+        }
     }
 
     fn is_allowed(&self, tool: &str, arg: &str) -> bool {

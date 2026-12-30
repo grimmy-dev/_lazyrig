@@ -17,6 +17,8 @@ pub use name::Name;
 
 /// Dir under `$HOME` when `$LAZYRIG_HOME` is not set.
 const DOT_DIR: &str = ".lazyrig";
+/// The list of kept facts in a memory folder.
+pub const MEMORY_INDEX: &str = "MEMORY.md";
 /// Mode for `$ROOT`: owner only.
 const PRIVATE_MODE: u32 = 0o700;
 /// Group and other permission bits.
@@ -45,6 +47,12 @@ impl Project {
     #[must_use]
     pub fn data(&self) -> PathBuf {
         self.home.join("projects").join(&*self.key)
+    }
+
+    /// The folders of kept facts: the model's for this project, then the user's own for every project.
+    #[must_use]
+    pub fn memory(&self) -> [PathBuf; 2] {
+        [self.data().join("memory"), self.home.join("memory")]
     }
 }
 

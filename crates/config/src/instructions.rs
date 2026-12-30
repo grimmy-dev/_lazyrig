@@ -1,14 +1,25 @@
 //! The system prompt: how lazyrig works, then what the project wants.
 
 use std::{
-    env, fs,
+    env,
+    fmt::Write,
+    fs,
     io::{self, Read},
     os::unix::fs::MetadataExt,
-    path::Path,
+    path::{Path, PathBuf},
 };
+
+use lazyrig_disk::paths::MEMORY_INDEX;
 
 /// How lazyrig works, for every session.
 const BASE: &str = include_str!("system.md");
+/// Stands before the kept facts.
+const MEMORY: &str = "
+# Memory
+
+Facts from earlier sessions, one line each. Get the whole of one with recall and its id, such as m:some-name.
+They can be old: check before you rely on one.
+";
 /// The project's file: the first one that is there. Other tools read the same names.
 const FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 /// Most bytes taken from it. Each turn sends all of it.
@@ -50,6 +61,31 @@ pub(crate) fn system(dir: &Path, warnings: &mut Vec<String>) -> String {
     }
 }
 
+/// The kept facts, one line each. `None` when there are none. An index that cannot be read says so to the model
+/// too, so it does not take it for an empty one.
+pub(crate) fn memory([project, user]: &[PathBuf; 2]) -> Option<String> {
+    let mut text = String::new();
+    for (dir, title) in [
+        (user, "From the user, for every project"),
+        (project, "Saved by you, for this project"),
+    ] {
+        let path = dir.join(MEMORY_INDEX);
+        // A pipe would wait for a writer forever.
+        if fs::metadata(&path).is_ok_and(|meta| !meta.is_file()) {
+            continue;
+        }
+        let index = match fs::read(path) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => format!("(cannot be read: {})", e.kind()),
+        };
+        if !index.trim().is_empty() {
+            let _ = write!(text, "\n## {title}\n\n{}\n", index.trim());
+        }
+    }
+    (!text.is_empty()).then(|| format!("{MEMORY}{text}"))
+}
+
 /// Reads one file of the project. `None` when it is not there or has no text.
 fn read(dir: &Path, name: &str) -> Result<Option<String>, Unusable> {
     let path = dir.join(name);
@@ -87,7 +123,7 @@ fn is_own(file: &fs::File, dir: &Path, path: &Path) -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use std::{os::unix::fs::symlink, path::PathBuf};
+    use std::os::unix::fs::symlink;
 
     use tempfile::TempDir;
 
@@ -129,6 +165,21 @@ mod tests {
             prompt.contains("use spaces") && !prompt.contains("use tabs"),
             "{prompt}"
         );
+    }
+
+    #[test]
+    fn facts_are_read_fresh_and_the_users_come_first() {
+        let (tmp, _) = project();
+        let dirs = [tmp.path().join("p"), tmp.path().join("u")];
+        assert_eq!(memory(&dirs), None);
+        for (dir, line) in dirs.iter().zip(["- [m:a] A: one", "- [m:b] B: two"]) {
+            fs::create_dir(dir).unwrap();
+            fs::write(dir.join(MEMORY_INDEX), format!("{line}\n")).unwrap();
+        }
+        let got = memory(&dirs).unwrap();
+        let want = "## From the user, for every project\n\n- [m:b] B: two\n\n\
+                    ## Saved by you, for this project\n\n- [m:a] A: one\n";
+        assert!(got.starts_with(MEMORY) && got.ends_with(want), "{got}");
     }
 
     #[test]
