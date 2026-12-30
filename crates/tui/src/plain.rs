@@ -3,12 +3,12 @@
 use std::{borrow::Cow, io::IsTerminal, time::Duration};
 
 use lazyrig_core::{
-    event::{CredError, Cut, Event, EventKind, Failure, ToolDone},
+    event::{ApprovalRequest, CredError, Cut, Event, EventKind, Failure, ToolDone},
     prompt::UsageDelta,
     status::Status,
 };
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, Lines},
     select,
     signal::ctrl_c,
     sync::mpsc,
@@ -41,19 +41,21 @@ pub async fn run(
     events: mpsc::Receiver<Event>,
 ) -> PlainEnd {
     let input = BufReader::new(tokio::io::stdin());
-    run_on(options, commands, events, input, tokio::io::stdout()).await
+    let tty = std::io::stdin().is_terminal();
+    run_on(options, commands, events, input, tty, tokio::io::stdout()).await
 }
 
-/// [`run`] on any input and output, so a test needs no process.
+/// [`run`] on any input and output, so a test needs no process. `tty` says that a user types the input:
+/// only then it shows prompts and takes answers from it.
 pub async fn run_on(
     options: &Options,
     commands: mpsc::Sender<Command>,
     mut events: mpsc::Receiver<Event>,
     input: impl AsyncBufRead + Unpin,
+    tty: bool,
     mut out: impl AsyncWrite + Unpin,
 ) -> PlainEnd {
     eprintln!("{}", options.header);
-    let tty = std::io::stdin().is_terminal();
     let mut lines = input.lines();
     let mut end = PlainEnd::default();
 
@@ -82,7 +84,8 @@ pub async fn run_on(
             Ok(None) | Err(_) => break,
         }
 
-        match wait_turn(options, &commands, &mut events, &mut out).await {
+        let answers = tty.then_some(&mut lines);
+        match wait_turn(options, &commands, &mut events, answers, &mut out).await {
             None => break,
             Some(turn) => {
                 end.last_failed = turn.failed;
@@ -103,11 +106,13 @@ struct TurnDone {
     interrupted: bool,
 }
 
-/// Print the turn's events until `TurnEnd`. `None` when the agent is gone.
+/// Print the turn's events until `TurnEnd`. `None` when the agent is gone. With no `answers` to read from,
+/// every question gets a no.
 async fn wait_turn(
     options: &Options,
     commands: &mpsc::Sender<Command>,
     events: &mut mpsc::Receiver<Event>,
+    mut answers: Option<&mut Lines<impl AsyncBufRead + Unpin>>,
     out: &mut (impl AsyncWrite + Unpin),
 ) -> Option<TurnDone> {
     let mut wrote = false;
@@ -138,12 +143,23 @@ async fn wait_turn(
                 ),
                 EventKind::Usage(step) => used.add(step.counts),
                 EventKind::Tool(tool) => {
-                    // On a terminal both streams share the screen, so the line must not follow half a text line.
-                    if mid_line && std::io::stdout().is_terminal() {
-                        eprintln!();
-                    }
-                    mid_line = false;
+                    end_line(&mut mid_line);
                     eprintln!("{}", tool_line(&tool));
+                }
+                // After a stop the agent has closed the question already.
+                EventKind::Approval(_) if interrupted => {}
+                EventKind::Approval(request) => {
+                    end_line(&mut mid_line);
+                    let command = select! {
+                        biased;
+                        _ = ctrl_c() => {
+                            eprintln!();
+                            interrupted = true;
+                            Command::Stop
+                        }
+                        allow = ask(&request, answers.as_deref_mut()) => Command::Answer { allow },
+                    };
+                    let _ = commands.send(command).await;
                 }
                 EventKind::Failed(f) => failure = Some(f),
                 EventKind::TurnEnd { status, took, cut } => {
@@ -159,6 +175,41 @@ async fn wait_turn(
             },
         }
     }
+}
+
+/// Close a half text line before a line on stderr: on a terminal both streams share the screen.
+fn end_line(mid_line: &mut bool) {
+    if *mid_line && std::io::stdout().is_terminal() {
+        eprintln!();
+    }
+    *mid_line = false;
+}
+
+/// Show what a call wants and read the answer. Only `y` or `yes` allows it.
+async fn ask(
+    request: &ApprovalRequest,
+    answers: Option<&mut Lines<impl AsyncBufRead + Unpin>>,
+) -> bool {
+    let ApprovalRequest { tool, target, why } = request;
+    eprintln!("  {tool} wants {target} · {why}");
+    let Some(answers) = answers else {
+        eprintln!("  not allowed: the input is not a terminal, so nobody can answer");
+        return false;
+    };
+    eprint!("  allow? [y/N] ");
+    let line = match answers.next_line().await {
+        Ok(line) => line,
+        Err(e) => {
+            eprintln!("\n  not allowed: cannot read the answer: {e}");
+            return false;
+        }
+    };
+    let Some(line) = line else {
+        // Ctrl-D leaves the cursor on the question's line.
+        eprintln!();
+        return false;
+    };
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 /// The stderr line of a tool call.
@@ -238,7 +289,86 @@ fn reason(failure: Option<&Failure>) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
+    use lazyrig_core::scope::Scope;
+
     use super::*;
+
+    /// The commands of one turn that asks one question, with `input` after the user line.
+    async fn commands_after(input: &str, tty: bool) -> Vec<Command> {
+        let (commands, mut sent) = mpsc::channel(8);
+        let (events_tx, events) = mpsc::channel(8);
+        let request = ApprovalRequest {
+            tool: "read_file".into(),
+            target: ".env".into(),
+            why: "secret".into(),
+        };
+        let took = Duration::ZERO;
+        for kind in [
+            EventKind::Approval(Box::new(request)),
+            EventKind::TurnEnd {
+                status: Status::Closed,
+                took,
+                cut: None,
+            },
+        ] {
+            let scope = Scope::Session;
+            events_tx.send(Event { scope, kind }).await.unwrap();
+        }
+        // No more events, so the session ends when a second turn waits for one.
+        drop(events_tx);
+        let options = Options {
+            header: String::new(),
+            usage: false,
+        };
+        let input = format!("hi\n{input}");
+        run_on(
+            &options,
+            commands,
+            events,
+            input.as_bytes(),
+            tty,
+            Vec::new(),
+        )
+        .await;
+
+        let mut got = Vec::new();
+        while let Some(command) = sent.recv().await {
+            got.push(command);
+        }
+        got
+    }
+
+    #[tokio::test]
+    async fn only_a_typed_yes_allows_a_call() {
+        for (input, allowed) in [
+            ("y\n", true),
+            (" YES \n", true),
+            ("\n", false),
+            ("n\n", false),
+            ("yep\n", false),
+            ("", false),
+        ] {
+            let got = commands_after(input, true).await;
+            let [Command::Send { .. }, Command::Answer { allow }] = &got[..] else {
+                panic!("{input:?}: {got:?}");
+            };
+            assert_eq!(*allow, allowed, "{input:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pipe_never_answers() {
+        let got = commands_after("y\n", false).await;
+        let [
+            Command::Send { .. },
+            Command::Answer { allow: false },
+            Command::Send { text },
+        ] = &got[..]
+        else {
+            panic!("{got:?}");
+        };
+        assert_eq!(text, "y");
+    }
 
     #[test]
     fn a_footer_tells_time_reason_and_tokens() {

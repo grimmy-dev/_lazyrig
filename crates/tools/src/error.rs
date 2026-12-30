@@ -11,10 +11,6 @@ pub(crate) enum ToolError {
     Args(#[from] serde_json::Error),
     #[error("no such file or folder")]
     NoSuchFile,
-    #[error("it is outside the project folder, and lazyrig cannot ask the user yet")]
-    Outside,
-    #[error("it is hidden or secret, and lazyrig cannot ask the user yet")]
-    Secret,
     #[error("it is not a file")]
     NotAFile,
     #[error("it is not a folder")]

@@ -7,7 +7,7 @@ use lazyrig_disk::walk::{self, Entry};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
-use crate::{error::ToolError, project::open_path, text::TEXT_MAX};
+use crate::{Tool, error::ToolError, text::TEXT_MAX};
 
 /// Levels shown when the model asks for none.
 const DEPTH: usize = 2;
@@ -19,8 +19,9 @@ pub(crate) const DEF: ToolDef = ToolDef {
     name: "list_dir",
     description: "List a folder of the user's project as an indented tree, sorted by name. A folder ends \
                   in /. At most 500 entries per call: with more, the deepest levels are left out. Hidden \
-                  and gitignored entries are not shown.",
-    params: r#"{"type":"object","properties":{"path":{"type":"string","description":"Path of the folder, from the project folder. The project folder itself when left out"},"depth":{"type":"integer","description":"Levels to show, 2 when left out"}}}"#,
+                  and gitignored entries are shown only when hidden is true. The user is asked first for a \
+                  folder that is hidden or outside the project.",
+    params: r#"{"type":"object","properties":{"path":{"type":"string","description":"Path of the folder, from the project folder. The project folder itself when left out"},"depth":{"type":"integer","description":"Levels to show, 2 when left out"},"hidden":{"type":"boolean","description":"Show hidden and gitignored entries too"}}}"#,
 };
 
 /// Arguments from the model.
@@ -28,22 +29,22 @@ pub(crate) const DEF: ToolDef = ToolDef {
 pub(crate) struct Args {
     path: Option<String>,
     depth: Option<usize>,
+    #[serde(default)]
+    hidden: bool,
 }
 
-impl Args {
-    /// The folder as asked.
-    pub(crate) fn path(&self) -> &str {
+impl Tool for Args {
+    fn path(&self) -> &str {
         self.path.as_deref().unwrap_or(".")
+    }
+
+    fn run(&self, _: &Path, dir: &Path, stop: &CancellationToken) -> Result<String, ToolError> {
+        list(dir, self, stop)
     }
 }
 
-/// The tree under the folder asked for.
-pub(crate) fn list(
-    root: &Path,
-    args: &Args,
-    stop: &CancellationToken,
-) -> Result<String, ToolError> {
-    let dir = open_path(root, args.path())?;
+/// The tree under `dir`.
+fn list(dir: &Path, args: &Args, stop: &CancellationToken) -> Result<String, ToolError> {
     if !dir.is_dir() {
         return Err(ToolError::NotAFolder);
     }
@@ -53,7 +54,7 @@ pub(crate) fn list(
         level: depth,
         more: 0,
     };
-    walk::tree(&dir, depth, false, |entry| {
+    walk::tree(dir, depth, args.hidden, |entry| {
         if stop.is_cancelled() {
             return ControlFlow::Break(());
         }
@@ -110,7 +111,9 @@ impl Kept {
             let _ = writeln!(out, "{:indent$}{name}{end}", "");
         }
         if self.entries.is_empty() {
-            out.push_str("(nothing to show; hidden and gitignored entries are left out)");
+            out.push_str(
+                "(nothing to show; hidden and gitignored entries show only with hidden=true)",
+            );
         } else if more > 0 {
             let _ = write!(out, "({more} more entries are not shown)");
         } else if self.level < depth {
@@ -148,9 +151,13 @@ mod tests {
     }
 
     fn run(home: &TempDir, path: Option<&str>, depth: Option<usize>) -> Result<String, ToolError> {
-        let root = home.path().canonicalize().unwrap();
-        let path = path.map(str::to_owned);
-        list(&root, &Args { path, depth }, &CancellationToken::new())
+        let args = Args {
+            path: None,
+            depth,
+            hidden: false,
+        };
+        let dir = home.path().join(path.unwrap_or("."));
+        list(&dir, &args, &CancellationToken::new())
     }
 
     #[test]
@@ -170,14 +177,12 @@ mod tests {
                 .unwrap()
                 .starts_with("(nothing to show")
         );
-        for (path, why) in [
-            ("a.md", "not a folder"),
-            ("..", "outside"),
-            ("nope", "no such"),
-        ] {
-            let got = run(&home, Some(path), None).unwrap_err().to_string();
-            assert!(got.contains(why), "{path}: {got}");
-        }
+        let got = run(&home, Some("a.md"), None).unwrap_err().to_string();
+        assert!(got.contains("not a folder"), "{got}");
+
+        let args: Args = serde_json::from_str(r#"{"depth":1,"hidden":true}"#).unwrap();
+        let got = list(home.path(), &args, &CancellationToken::new()).unwrap();
+        assert_eq!(got, ".env\na.md\nempty/\nsrc/\n");
     }
 
     #[test]

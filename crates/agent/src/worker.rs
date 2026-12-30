@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, field::Empty};
 
 use crate::{
-    agent::{Setup, TurnStop},
+    agent::{OpenQuestion, Setup, TurnStop},
     rig::Rig,
     turn,
 };
@@ -32,6 +32,7 @@ pub(crate) struct Worker {
     pub(crate) params: EntityParams,
     pub(crate) ledger: Arc<dyn Ledger>,
     pub(crate) ctx: Box<dyn Context>,
+    pub(crate) question: OpenQuestion,
     inbox: mpsc::Receiver<Input>,
     token: CancellationToken,
     turn_stop: TurnStop,
@@ -43,7 +44,7 @@ impl Worker {
         setup: Setup,
         inbox: mpsc::Receiver<Input>,
         token: CancellationToken,
-        turn_stop: TurnStop,
+        (turn_stop, question): (TurnStop, OpenQuestion),
     ) -> Self {
         let Setup {
             scope,
@@ -57,6 +58,7 @@ impl Worker {
             params,
             ledger,
             ctx,
+            question,
             inbox,
             token,
             turn_stop,

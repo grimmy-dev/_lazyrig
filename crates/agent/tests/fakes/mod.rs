@@ -10,7 +10,7 @@ use std::{
 use futures_util::{StreamExt, stream};
 use lazyrig_agent::{Adapters, Rig, Setup};
 use lazyrig_core::{
-    event::Event,
+    event::{ApprovalRequest, Event},
     id::{ConvId, ToolId},
     ledger::{NewMessage, ToolRecord},
     prompt::{Frame, Msg, Part, Step, StopReason, ToolCall, ToolDef, ToolResult},
@@ -20,7 +20,7 @@ use lazyrig_core::{
 };
 use lazyrig_ports::{
     Clock, Context, ContextError, FrameStream, Ledger, LedgerError, ModelCall, ModelError, Models,
-    Settings, ToolFuture, ToolOutput, ToolRunner, Watch,
+    PrepareFuture, PreparedCall, Settings, ToolOutput, ToolRunner, Watch,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -116,26 +116,42 @@ impl Settings for FakeSettings {
     }
 }
 
-/// One tool, `look`, that says what it was asked.
+/// `look` says what it was asked. `peek` does the same, once the user allows it.
 struct FakeTools;
 
 impl ToolRunner for FakeTools {
     fn defs(&self) -> &[ToolDef] {
         const {
-            &[ToolDef {
-                name: "look",
-                description: "",
-                params: "{}",
-            }]
+            &[
+                ToolDef {
+                    name: "look",
+                    description: "",
+                    params: "{}",
+                },
+                ToolDef {
+                    name: "peek",
+                    description: "",
+                    params: "{}",
+                },
+            ]
         }
     }
 
-    fn run<'a>(&'a self, call: &'a ToolCall) -> ToolFuture<'a> {
+    fn prepare<'a>(&'a self, call: &'a ToolCall) -> PrepareFuture<'a> {
         Box::pin(async {
-            ToolOutput {
+            PreparedCall {
                 label: "here".into(),
-                text: format!("saw {}", call.args),
-                failed: false,
+                ask: (&*call.name == "peek").then(|| ApprovalRequest {
+                    tool: "peek".into(),
+                    target: ".env".into(),
+                    why: "secret".into(),
+                }),
+                run: Box::pin(async {
+                    ToolOutput {
+                        text: format!("saw {}", call.args),
+                        failed: false,
+                    }
+                }),
             }
         })
     }

@@ -6,7 +6,10 @@ use lazyrig_core::{provider::EntityParams, scope::Scope};
 use lazyrig_ports::{Context, Ledger};
 use parking_lot::Mutex;
 use tokio::{
-    sync::mpsc::{self, error::TrySendError},
+    sync::{
+        mpsc::{self, error::TrySendError},
+        oneshot,
+    },
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -70,12 +73,16 @@ impl Error for AgentError {}
 /// The running turn's token, shared by the handle and the worker. `None` while idle.
 pub(crate) type TurnStop = Arc<Mutex<Option<CancellationToken>>>;
 
+/// Where the answer to the open question goes, shared like [`TurnStop`]. `None` with no question open.
+pub(crate) type OpenQuestion = Arc<Mutex<Option<oneshot::Sender<bool>>>>;
+
 /// Handle to one running scope. End it with `close`; dropping it aborts the worker.
 pub struct Agent {
     scope: Scope,
     inbox: mpsc::Sender<Input>,
     token: CancellationToken,
     turn_stop: TurnStop,
+    question: OpenQuestion,
     task: Option<JoinHandle<()>>,
 }
 
@@ -87,14 +94,17 @@ impl Agent {
         let (inbox, rx) = mpsc::channel(INBOX);
         let token = root.child_token();
         let turn_stop = TurnStop::default();
+        let question = OpenQuestion::default();
         let scope = setup.scope;
-        let worker = Worker::new(rig, setup, rx, token.clone(), Arc::clone(&turn_stop));
+        let shared = (Arc::clone(&turn_stop), Arc::clone(&question));
+        let worker = Worker::new(rig, setup, rx, token.clone(), shared);
         let task = tokio::spawn(worker.run());
         Self {
             scope,
             inbox,
             token,
             turn_stop,
+            question,
             task: Some(task),
         }
     }
@@ -117,6 +127,14 @@ impl Agent {
     pub fn stop_turn(&self) {
         if let Some(turn) = self.turn_stop.lock().as_ref() {
             turn.cancel();
+        }
+    }
+
+    /// Answer the open `Approval`. With none open it does nothing, so a late yes allows nothing.
+    pub fn answer(&self, allow: bool) {
+        if let Some(question) = self.question.lock().take() {
+            // The turn may have stopped just now: then nobody waits for it.
+            let _ = question.send(allow);
         }
     }
 

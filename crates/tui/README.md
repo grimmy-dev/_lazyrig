@@ -13,6 +13,8 @@ The screens of lazyrig. Today that is `plain`, the line frontend; the full-scree
   logs go to stderr.
 - The `›` prompt shows only when stdin is a terminal.
 - Each tool call shows one line on stderr: `  read_file src/main.rs · done in 0.0s`.
+- A tool call that needs permission shows what it really wants and asks `allow? [y/N]`. Only `y` or `yes` allows
+  it. A piped stdin cannot answer, so the call is refused and the turn goes on.
 - Each turn ends with a footer: `* done in 3.2s`, or why it failed. `Options::usage` adds its tokens, with
   cached ones apart: `* done in 3.2s · 24 in, 7 out, 5 cached`.
 - Ctrl-C during a turn stops it; Ctrl-C at the prompt ends the session.

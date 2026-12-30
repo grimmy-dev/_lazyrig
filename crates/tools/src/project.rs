@@ -1,4 +1,4 @@
-//! Which files a tool may open without asking the user: the project's own, except hidden and secret ones.
+//! Which files a tool opens without asking the user: the project's own, except hidden and secret ones.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -9,23 +9,29 @@ const KEY_TYPES: [&str; 6] = ["pem", "key", "p12", "pfx", "keystore", "kdbx"];
 /// Extensions of files that hold data, not code. `None` counts as one too.
 const DATA_TYPES: [&str; 8] = ["json", "toml", "yaml", "yml", "ini", "csv", "xml", "txt"];
 
-/// The real path of `asked`, or why it may not be opened. `root` is canonical.
-pub(crate) fn open_path(root: &Path, asked: &str) -> Result<PathBuf, ToolError> {
-    // Links are followed first, so the checks see the file that would be opened.
-    let real = root.join(asked).canonicalize()?;
-    check(root, &real)?;
-    Ok(real)
+/// Where a path from the model really leads.
+#[derive(Debug)]
+pub(crate) struct Place {
+    /// The path with every link followed.
+    pub(crate) real: PathBuf,
+    /// Why the user must allow it. `None` for a plain project file.
+    pub(crate) why: Option<&'static str>,
 }
 
-/// Why the file at `real`, a path with no links, may not be opened.
-pub(crate) fn check(root: &Path, real: &Path) -> Result<(), ToolError> {
-    let Ok(inside) = real.strip_prefix(root) else {
-        return Err(ToolError::Outside);
+/// Finds what `asked` leads to. `root` is canonical.
+pub(crate) fn find(root: &Path, asked: &str) -> Result<Place, ToolError> {
+    // Links are followed first, so the user is asked about the file that would be opened.
+    let real = root.join(asked).canonicalize()?;
+    let why = match real.strip_prefix(root) {
+        Err(_) => Some("outside the project"),
+        Ok(inside) => is_private(inside).then_some("hidden or secret"),
     };
-    if is_hidden(inside) || is_secret(inside) {
-        return Err(ToolError::Secret);
-    }
-    Ok(())
+    Ok(Place { real, why })
+}
+
+/// The path is hidden, or its name looks like it holds a key or a password.
+pub(crate) fn is_private(path: &Path) -> bool {
+    is_hidden(path) || is_secret(path)
 }
 
 /// Any part of the path starts with a dot.
@@ -63,7 +69,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_plain_project_files_open() {
+    fn only_plain_project_files_need_no_question() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path().canonicalize().unwrap();
         let root = home.join("proj");
@@ -96,7 +102,7 @@ mod tests {
             "src/credentials.rs",
             absolute.to_str().unwrap(),
         ] {
-            assert!(open_path(&root, asked).is_ok(), "{asked}");
+            assert_eq!(find(&root, asked).unwrap().why, None, "{asked}");
         }
         for (asked, why) in [
             ("../outside.txt", "outside"),
@@ -109,11 +115,15 @@ mod tests {
             ("server.pem", "secret"),
             ("credentials.json", "secret"),
             ("id_rsa", "secret"),
-            ("nope", "no such file"),
-            ("a\0b", "cannot read it"),
         ] {
-            let got = open_path(&root, asked).unwrap_err().to_string();
+            let got = find(&root, asked).unwrap().why.unwrap();
             assert!(got.contains(why), "{asked}: {got}");
         }
+        for (asked, why) in [("nope", "no such file"), ("a\0b", "cannot read it")] {
+            let got = find(&root, asked).unwrap_err().to_string();
+            assert!(got.contains(why), "{asked}: {got}");
+        }
+        // The question names the target, not the link.
+        assert_eq!(find(&root, "env").unwrap().real, root.join(".env"));
     }
 }

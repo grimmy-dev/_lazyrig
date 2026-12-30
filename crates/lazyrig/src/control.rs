@@ -16,6 +16,7 @@ pub(crate) async fn run(
                     tracing::warn!(%e, "line dropped");
                 }
             }
+            Command::Answer { allow } => agent.answer(allow),
             Command::Stop => agent.stop_turn(),
         }
     }

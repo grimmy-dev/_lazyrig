@@ -35,6 +35,8 @@ pub enum EventKind {
         /// Why the attempt failed.
         reason: RetryReason,
     },
+    /// A tool call waits for the user's yes or no.
+    Approval(Box<ApprovalRequest>),
     /// A tool call ended.
     Tool(Box<ToolDone>),
     /// One step's tokens.
@@ -75,6 +77,17 @@ impl Cut {
             Self::StepLimit => MARK_STEP_LIMIT,
         }
     }
+}
+
+/// What the user must allow before a tool call runs. Safe to print: no control characters.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ApprovalRequest {
+    /// Tool name.
+    pub tool: Box<str>,
+    /// What it would really open, not what the model wrote. Quoted, with odd characters escaped.
+    pub target: Box<str>,
+    /// Why it needs a yes.
+    pub why: Box<str>,
 }
 
 /// A finished tool call, as the user sees it.

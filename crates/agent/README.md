@@ -11,6 +11,7 @@ handle and talks to the worker through its inbox.
 | `Rig::new` | shares the ports and the event channel across a session's agents |
 | `Agent::start_session` | spawns the worker under a child of the root token |
 | `send` | queues a user line, never waits; a full inbox gives the text back |
+| `answer` | gives the user's yes or no to the open question; with none open it does nothing |
 | `stop_turn` | cancels the running turn, the agent stays up |
 | `close` | stops the worker and waits; `Crashed` if it panicked |
 
@@ -23,6 +24,9 @@ reply with how long the turn ran. Stop, a model error or a dropped stream still 
 When the model calls tools, the turn runs them in order, records each in the ledger, gives the results back and
 calls the model again. It ends when a step has no calls, or after 50 steps. A tool that fails is an answer to
 the model, not the end of the turn.
+
+A call that needs permission waits: the turn sends an `Approval` event, and the call runs only after a yes. A no
+goes back to the model as an answer. A stop closes the question, so a late yes allows nothing.
 
 ## Test
 

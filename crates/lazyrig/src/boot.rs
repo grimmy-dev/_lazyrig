@@ -245,6 +245,7 @@ mod tests {
             commands,
             events,
             &b"first question\nsecond question\n"[..],
+            false,
             &mut out,
         )
         .await;

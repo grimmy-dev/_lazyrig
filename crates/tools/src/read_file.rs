@@ -5,10 +5,11 @@ use std::{fmt::Write, fs, ops::ControlFlow, path::Path};
 use lazyrig_core::prompt::ToolDef;
 use lazyrig_disk::read::{self, Sniff};
 use serde::Deserialize;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
+    Tool,
     error::ToolError,
-    project::open_path,
     text::{TEXT_MAX, push_line},
 };
 
@@ -21,23 +22,32 @@ const FILE_MAX: u64 = 64 << 20;
 pub(crate) const DEF: ToolDef = ToolDef {
     name: "read_file",
     description: "Read a text file of the user's project. Gives numbered lines, at most 2000 per call, \
-                  and says how to continue when there are more. Hidden files, secret files and files \
-                  outside the project are refused.",
+                  and says how to continue when there are more. The user is asked first for a hidden \
+                  file, a secret file or one outside the project.",
     params: r#"{"type":"object","properties":{"path":{"type":"string","description":"Path of the file, from the project folder"},"offset":{"type":"integer","description":"First line to read, from 1"},"limit":{"type":"integer","description":"Most lines to read"}},"required":["path"]}"#,
 };
 
 /// Arguments from the model.
 #[derive(Deserialize)]
 pub(crate) struct Args {
-    pub(crate) path: String,
+    path: String,
     offset: Option<u64>,
     limit: Option<u64>,
 }
 
+impl Tool for Args {
+    fn path(&self) -> &str {
+        &self.path
+    }
+
+    fn run(&self, _: &Path, path: &Path, _: &CancellationToken) -> Result<String, ToolError> {
+        window(path, self)
+    }
+}
+
 /// The lines asked for, each as `number<tab>text`.
-pub(crate) fn window(root: &Path, args: &Args) -> Result<String, ToolError> {
-    let path = open_path(root, &args.path)?;
-    let meta = fs::metadata(&path)?;
+fn window(path: &Path, args: &Args) -> Result<String, ToolError> {
+    let meta = fs::metadata(path)?;
     // Also keeps out a pipe, which would block the read forever.
     if !meta.is_file() {
         return Err(ToolError::NotAFile);
@@ -45,7 +55,7 @@ pub(crate) fn window(root: &Path, args: &Args) -> Result<String, ToolError> {
     if meta.len() > FILE_MAX {
         return Err(ToolError::TooLarge(FILE_MAX >> 20));
     }
-    match read::sniff(&path)? {
+    match read::sniff(path)? {
         Sniff::Text => {}
         Sniff::Image(_) | Sniff::Pdf => return Err(ToolError::Unsupported),
         Sniff::Binary => return Err(ToolError::Binary),
@@ -55,7 +65,7 @@ pub(crate) fn window(root: &Path, args: &Args) -> Result<String, ToolError> {
     let end = first.saturating_add(args.limit.unwrap_or(LINES_MAX).clamp(1, LINES_MAX));
     let mut out = String::new();
     let mut next = None;
-    read::lines(&path, first, |n, line| {
+    read::lines(path, first, |n, line| {
         if n >= end || out.len() >= TEXT_MAX {
             next = Some(n);
             return ControlFlow::Break(());
@@ -82,11 +92,11 @@ mod tests {
 
     fn read(file: &[u8], offset: Option<u64>, limit: Option<u64>) -> Result<String, ToolError> {
         let home = tempfile::tempdir().unwrap();
-        let root = home.path().canonicalize().unwrap();
-        fs::write(root.join("f"), file).unwrap();
+        let file_path = home.path().join("f");
+        fs::write(&file_path, file).unwrap();
         let path = "f".to_owned();
         window(
-            &root,
+            &file_path,
             &Args {
                 path,
                 offset,
@@ -141,11 +151,9 @@ mod tests {
                 .contains("binary")
         );
         let home = tempfile::tempdir().unwrap();
-        let root = home.path().canonicalize().unwrap();
-        fs::create_dir(root.join("d")).unwrap();
         assert!(
             window(
-                &root,
+                home.path(),
                 &Args {
                     path: "d".to_owned(),
                     offset: None,

@@ -2,16 +2,30 @@
 
 use std::{future::Future, pin::Pin};
 
-use lazyrig_core::prompt::{ToolCall, ToolDef};
+use lazyrig_core::{
+    event::ApprovalRequest,
+    prompt::{ToolCall, ToolDef},
+};
 
 /// A running tool call. Boxed so `ToolRunner` stays object safe.
 pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>>;
 
+/// A call being checked. Boxed like [`ToolFuture`].
+pub type PrepareFuture<'a> = Pin<Box<dyn Future<Output = PreparedCall<'a>> + Send + 'a>>;
+
+/// A checked call that has not started.
+pub struct PreparedCall<'a> {
+    /// What the call works on, for the user's screen. No control characters.
+    pub label: Box<str>,
+    /// What the user must allow first. With `None` it may run at once.
+    pub ask: Option<ApprovalRequest>,
+    /// The work. It starts at the first poll and touches exactly what `ask` names.
+    pub run: ToolFuture<'a>,
+}
+
 /// What a call gave back. A failure is text for the model too, so it can try another way.
 #[derive(Debug)]
 pub struct ToolOutput {
-    /// What the call worked on, for the user's screen. No control characters.
-    pub label: Box<str>,
     /// Text for the model, bounded by the tool.
     pub text: String,
     /// `text` says what went wrong.
@@ -23,6 +37,7 @@ pub trait ToolRunner: Send + Sync {
     /// The tools to offer. The same list for the whole run, so providers can cache it.
     fn defs(&self) -> &[ToolDef];
 
-    /// Run one call. The name and arguments come from the model: nothing in them is checked yet.
-    fn run<'a>(&'a self, call: &'a ToolCall) -> ToolFuture<'a>;
+    /// Check one call and get it ready. The name and arguments come from the model: nothing in them is
+    /// checked yet. A bad call gives work that only says what is wrong.
+    fn prepare<'a>(&'a self, call: &'a ToolCall) -> PrepareFuture<'a>;
 }

@@ -4,14 +4,15 @@ use std::{sync::Arc, time::Duration};
 
 use futures_util::StreamExt;
 use lazyrig_core::{
-    event::{Accepted, Cut, EventKind, Failure, MARK_CANCELLED, ToolDone},
+    event::{Accepted, ApprovalRequest, Cut, EventKind, Failure, MARK_CANCELLED, ToolDone},
     ledger::{NewMessage, Role, ToolRecord, Turn, Usage},
     prompt::{Frame, Part, Step, StopReason, ToolResult, UsageDelta},
     provider::{ProviderName, ProviderRecord},
     status::Status,
     time::{TickId, TickKind},
 };
-use lazyrig_ports::{ModelCall, ModelError, ToolOutput, ToolRunner};
+use lazyrig_ports::{ModelCall, ModelError, PreparedCall, ToolOutput, ToolRunner};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::worker::Worker;
@@ -20,6 +21,9 @@ use crate::worker::Worker;
 const STEPS_MAX: usize = 50;
 /// Between the texts of two steps, on the screen and in the ledger.
 const STEP_GAP: &str = "\n\n";
+/// What the model reads when the user says no.
+const REFUSED: &str =
+    "error: the user did not allow this call. Do not try to get the same thing another way.";
 
 /// Run one turn for `text`: record the line, call the model, record the reply.
 pub(crate) async fn run(w: &mut Worker, text: String, cancel: &CancellationToken) {
@@ -273,31 +277,32 @@ async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Re
     let clock = Arc::clone(&w.rig.adapters.clock);
     let mut results = Vec::new();
     for call in step.calls() {
+        let name = known(&*tools, &call.name);
+        let prepared = or_stop(cancel, tools.prepare(call)).await?;
+        let PreparedCall { label, ask, run } = prepared;
+        let allowed = match ask {
+            None => true,
+            Some(request) => {
+                let allowed = ask_user(w, cancel, request).await?;
+                tracing::info!(tool = name, allowed, "user asked");
+                allowed
+            }
+        };
+
+        // Starts after the answer: the user's thinking is not the tool's time.
         let tick = clock.start(TickKind::Tools, w.scope, None, None);
-        let done = tokio::select! {
-            biased;
-            () = cancel.cancelled() => None,
-            done = tools.run(call) => Some(done),
+        let done = if allowed {
+            or_stop(cancel, run).await
+        } else {
+            let text = REFUSED.to_owned();
+            Ok(ToolOutput { text, failed: true })
         };
         let took = clock.stop(tick).unwrap_or_default();
-        let Some(ToolOutput {
-            label,
-            text,
-            failed,
-        }) = done
-        else {
-            return Err(Outcome::Cancelled);
-        };
+        let ToolOutput { text, failed } = done?;
 
         let bytes = text.len();
         // No arguments and no label: they come from the model and can quote the user.
-        tracing::info!(
-            tool = known(&*tools, &call.name),
-            failed,
-            ?took,
-            bytes,
-            "tool call"
-        );
+        tracing::info!(tool = name, failed, ?took, bytes, "tool call");
         let record = ToolRecord {
             name: &call.name,
             args: &call.args,
@@ -310,7 +315,7 @@ async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Re
             return Err(Outcome::Failed(Failure::Ledger { detail }));
         }
         w.emit(EventKind::Tool(Box::new(ToolDone {
-            name: known(&*tools, &call.name).into(),
+            name: name.into(),
             label,
             failed,
             took,
@@ -324,6 +329,35 @@ async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Re
     w.ctx.step(step);
     w.ctx.feed(results);
     Ok(())
+}
+
+/// Ask the user and wait for the answer.
+async fn ask_user(
+    w: &mut Worker,
+    cancel: &CancellationToken,
+    request: ApprovalRequest,
+) -> Result<bool, Outcome> {
+    let (answer, answered) = oneshot::channel();
+    // Open before the event goes out, so no answer comes too early.
+    *w.question.lock() = Some(answer);
+    w.emit(EventKind::Approval(Box::new(request))).await;
+    let allowed = or_stop(cancel, answered).await;
+    // Closed on every way out, so a late yes finds no question.
+    *w.question.lock() = None;
+    // No answer at all is a no.
+    Ok(allowed?.unwrap_or(false))
+}
+
+/// Wait for `work`, unless the turn stops first.
+async fn or_stop<T>(
+    cancel: &CancellationToken,
+    work: impl Future<Output = T>,
+) -> Result<T, Outcome> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(Outcome::Cancelled),
+        done = work => Ok(done),
+    }
 }
 
 /// The tool's name when it exists. A made-up name is the model's text, so it is not shown or logged.

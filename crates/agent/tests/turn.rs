@@ -4,7 +4,7 @@ mod fakes;
 
 use lazyrig_agent::Agent;
 use lazyrig_core::{
-    event::{Cut, Event, EventKind, Failure},
+    event::{ApprovalRequest, Cut, Event, EventKind, Failure},
     prompt::{Frame, StopReason, ToolCall, UsageDelta},
     status::Status,
 };
@@ -137,9 +137,14 @@ async fn provider_error_fails_the_turn() {
 
 /// A step that says `text` and calls `look`.
 fn tool_step(text: &str) -> fakes::Script {
+    call_step(text, "look")
+}
+
+/// A step that says `text` and calls `tool`.
+fn call_step(text: &str, tool: &str) -> fakes::Script {
     let call = ToolCall {
         id: "1".into(),
-        name: "look".into(),
+        name: tool.into(),
         args: "{}".into(),
         extra: None,
     };
@@ -153,6 +158,18 @@ fn tool_step(text: &str) -> fakes::Script {
         Ok(Frame::Usage(usage)),
         Ok(Frame::Done(StopReason::ToolUse)),
     ]
+}
+
+/// Events up to the question.
+async fn question(events: &mut mpsc::Receiver<Event>) -> Box<ApprovalRequest> {
+    loop {
+        match events.recv().await.unwrap().kind {
+            EventKind::Approval(request) => return request,
+            EventKind::Tool(tool) => panic!("ran before the answer: {tool:?}"),
+            EventKind::TurnEnd { .. } => panic!("no question"),
+            _ => {}
+        }
+    }
 }
 
 /// Events up to the end of the turn.
@@ -193,6 +210,61 @@ async fn a_tool_result_reaches_the_next_step() {
     assert_eq!(ledger.contents(), ["hi", "one\n\ntwo\n\nsaw {}"]);
     let usage = ledger.lines.lock().unwrap()[1].usage.clone().unwrap();
     assert_eq!(usage.counts.input, 6);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_call_that_needs_permission_runs_only_on_a_yes() {
+    for (allow, answer) in [(true, "saw {}"), (false, "error: the user did not allow")] {
+        let (rig, mut events, setup, ledger) = fakes::setup(vec![call_step("", "peek")], false);
+        let agent = Agent::start_session(rig, setup, &CancellationToken::new());
+        agent.send("hi".to_owned()).unwrap();
+
+        assert_eq!(&*question(&mut events).await.target, ".env");
+        agent.answer(allow);
+
+        let kinds = turn(&mut events).await;
+        let shown = kinds.iter().find_map(|kind| match kind {
+            EventKind::Tool(tool) => Some(tool.failed),
+            _ => None,
+        });
+        assert_eq!(shown, Some(!allow));
+        // The fake model replies with the last result, so a refusal reaches it and the turn goes on.
+        let reply = &ledger.contents()[1];
+        assert!(reply.trim_start().starts_with(answer), "{reply}");
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_stop_ends_the_question_and_a_late_yes_opens_nothing() {
+    let scripts = vec![call_step("", "peek"), call_step("", "peek")];
+    let (rig, mut events, setup, ledger) = fakes::setup(scripts, false);
+    let agent = Agent::start_session(rig, setup, &CancellationToken::new());
+
+    agent.send("one".to_owned()).unwrap();
+    question(&mut events).await;
+    agent.stop_turn();
+    let kinds = turn(&mut events).await;
+    let end = kinds.last().unwrap();
+    assert!(
+        matches!(
+            end,
+            EventKind::TurnEnd {
+                status: Status::Cancelled,
+                ..
+            }
+        ),
+        "{end:?}"
+    );
+    agent.answer(true);
+
+    agent.send("two".to_owned()).unwrap();
+    question(&mut events).await;
+    agent.answer(false);
+    turn(&mut events).await;
+    let reply = &ledger.contents()[3];
+    assert!(reply.contains("did not allow"), "{reply}");
     agent.close().await.unwrap();
 }
 

@@ -8,8 +8,9 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    Tool,
     error::ToolError,
-    project::{check, open_path},
+    project::is_private,
     text::{TEXT_MAX, push_line},
 };
 
@@ -21,34 +22,55 @@ pub(crate) const DEF: ToolDef = ToolDef {
     name: "search_files",
     description: "Search the text files of the user's project with a regex, line by line. Gives each file \
                   with its matching lines as `number: text`, at most 200 per call. An all-lowercase \
-                  pattern matches any case. Hidden and secret files are not searched, and a \
-                  gitignored one only when path names it.",
-    params: r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Regex in Rust syntax, such as fn \\w+_path"},"path":{"type":"string","description":"File or folder to search, from the project folder. The whole project when left out"},"glob":{"type":"string","description":"Only search files that match, such as *.rs or src/**/*.rs, from path. A ! in front leaves them out"}},"required":["pattern"]}"#,
+                  pattern matches any case. Hidden, gitignored and secret files are \
+                  searched only when path names one or hidden is true. The user is asked first for those, \
+                  and for a path outside the project.",
+    params: r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Regex in Rust syntax, such as fn \\w+_path"},"path":{"type":"string","description":"File or folder to search, from the project folder. The whole project when left out"},"glob":{"type":"string","description":"Only search files that match, such as *.rs or src/**/*.rs, from path. A ! in front leaves them out"},"hidden":{"type":"boolean","description":"Search hidden, gitignored and secret files too"}},"required":["pattern"]}"#,
 };
 
 /// Arguments from the model.
 #[derive(Deserialize)]
 pub(crate) struct Args {
-    pub(crate) pattern: String,
+    pattern: String,
     path: Option<String>,
     glob: Option<String>,
+    #[serde(default)]
+    hidden: bool,
 }
 
-/// The matching lines, by file.
-pub(crate) fn search(
+impl Tool for Args {
+    fn path(&self) -> &str {
+        self.path.as_deref().unwrap_or(".")
+    }
+
+    fn label(&self) -> &str {
+        &self.pattern
+    }
+
+    fn opens_private(&self) -> bool {
+        self.hidden
+    }
+
+    fn run(&self, root: &Path, path: &Path, stop: &CancellationToken) -> Result<String, ToolError> {
+        search(root, path, self, stop)
+    }
+}
+
+/// The matching lines under `path`, by file. File names count from `root`.
+fn search(
     root: &Path,
+    path: &Path,
     args: &Args,
     stop: &CancellationToken,
 ) -> Result<String, ToolError> {
-    let path = open_path(root, args.path.as_deref().unwrap_or("."))?;
     let found = grep(
-        &path,
+        path,
         &Grep {
             pattern: &args.pattern,
             glob: args.glob.as_deref(),
-            // `read_file` refuses these files, so a search must not print their lines.
-            keep: &|file| check(root, file).is_ok(),
-            hidden: false,
+            // The user allowed `path`, not the private files inside it. `hidden` asks for those too.
+            keep: &|file| args.hidden || !is_private(file.strip_prefix(path).unwrap_or(file)),
+            hidden: args.hidden,
             context: 0,
             max: MATCHES_MAX,
             stop: &|| stop.is_cancelled(),
@@ -79,7 +101,7 @@ fn render(root: &Path, found: &Found) -> String {
     let _ = match matches {
         0 => write!(
             out,
-            "(no matches; hidden, gitignored and secret files are not searched)"
+            "(no matches; hidden, gitignored and secret files are searched only with hidden=true)"
         ),
         _ if shown < matches => write!(
             out,
@@ -123,11 +145,12 @@ mod tests {
     ) -> Result<String, ToolError> {
         let args = Args {
             pattern: pattern.to_owned(),
-            path: path.map(str::to_owned),
+            path: None,
             glob: glob.map(str::to_owned),
+            hidden: false,
         };
-        let root = home.path().canonicalize().unwrap();
-        search(&root, &args, &CancellationToken::new())
+        let path = path.map_or(home.path().to_owned(), |path| home.path().join(path));
+        search(home.path(), &path, &args, &CancellationToken::new())
     }
 
     #[test]
@@ -152,7 +175,7 @@ mod tests {
     }
 
     #[test]
-    fn a_search_never_shows_what_a_read_refuses() {
+    fn a_search_shows_private_files_only_when_asked_to() {
         let secret = "token=hit\n";
         let home = project(&[
             (".env", secret),
@@ -167,10 +190,27 @@ mod tests {
             let got = run(&home, "hit", None, glob).unwrap();
             assert!(got.starts_with("(no matches"), "{glob:?}: {got}");
         }
-        for (path, why) in [(".env", "secret"), ("..", "outside"), ("nope", "no such")] {
-            let got = run(&home, "hit", Some(path), None).unwrap_err().to_string();
-            assert!(got.contains(why), "{path}: {got}");
-        }
+        let got = run(&home, "hit", Some(".env"), None).unwrap();
+        assert!(got.starts_with(".env\n1: token=hit\n"), "{got}");
+
+        // A yes to a folder outside the project does not cover the private files in it.
+        let project = home.path().join("elsewhere");
+        let args = |hidden| Args {
+            pattern: "hit".into(),
+            path: None,
+            glob: None,
+            hidden,
+        };
+        let from = |hidden| {
+            let stop = CancellationToken::new();
+            search(&project, home.path(), &args(hidden), &stop).unwrap()
+        };
+        assert!(from(false).starts_with("(no matches"));
+        assert!(
+            from(true).ends_with("(4 matches in 4 files)"),
+            "{}",
+            from(true)
+        );
     }
 
     #[test]
