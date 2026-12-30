@@ -3,7 +3,7 @@
 use std::{borrow::Cow, io::IsTerminal, time::Duration};
 
 use lazyrig_core::{
-    event::{ApprovalRequest, CredError, Cut, Event, EventKind, Failure, ToolDone},
+    event::{ApprovalRequest, CredError, Cut, Event, EventKind, Failure, FileChange, ToolDone},
     prompt::UsageDelta,
     status::Status,
 };
@@ -120,6 +120,8 @@ async fn wait_turn(
     let mut failure = None;
     let mut used = UsageDelta::default();
     let mut interrupted = false;
+    // The question showed the change already.
+    let mut change_shown = false;
 
     loop {
         select! {
@@ -145,11 +147,16 @@ async fn wait_turn(
                 EventKind::Tool(tool) => {
                     end_line(&mut mid_line);
                     eprintln!("{}", tool_line(&tool));
+                    if let Some(change) = tool.change.as_ref().filter(|_| !change_shown) {
+                        eprint!("{}", indented(&change.lines));
+                    }
+                    change_shown = false;
                 }
                 // After a stop the agent has closed the question already.
                 EventKind::Approval(_) if interrupted => {}
                 EventKind::Approval(request) => {
                     end_line(&mut mid_line);
+                    change_shown = request.change.is_some();
                     let command = select! {
                         biased;
                         _ = ctrl_c() => {
@@ -190,8 +197,7 @@ async fn ask(
     request: &ApprovalRequest,
     answers: Option<&mut Lines<impl AsyncBufRead + Unpin>>,
 ) -> bool {
-    let ApprovalRequest { tool, target, why } = request;
-    eprintln!("  {tool} wants {target} · {why}");
+    eprint!("{}", question(request));
     let Some(answers) = answers else {
         eprintln!("  not allowed: the input is not a terminal, so nobody can answer");
         return false;
@@ -212,15 +218,42 @@ async fn ask(
     matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
+/// What a call wants, and the lines it would change.
+fn question(request: &ApprovalRequest) -> String {
+    let ApprovalRequest {
+        tool,
+        target,
+        why,
+        change,
+    } = request;
+    let (counts, lines) = match change {
+        Some(change) => (counts(change), indented(&change.lines)),
+        None => Default::default(),
+    };
+    format!("  {tool} wants {target} · {why}{counts}\n{lines}")
+}
+
 /// The stderr line of a tool call.
 fn tool_line(tool: &ToolDone) -> String {
     let how = if tool.failed { "failed" } else { "done" };
     format!(
-        "  {} {} · {how} in {}",
+        "  {} {}{} · {how} in {}",
         tool.name,
         tool.label,
+        tool.change.as_ref().map(counts).unwrap_or_default(),
         span(tool.took)
     )
+}
+
+/// How many lines a change adds and removes.
+fn counts(change: &FileChange) -> String {
+    format!(" · +{} -{}", change.added, change.removed)
+}
+
+/// Each line four columns in, under its tool line.
+fn indented(lines: &str) -> String {
+    let lines = lines.split_inclusive('\n');
+    lines.flat_map(|line| ["    ", line]).collect()
 }
 
 /// The stderr line that closes a turn.
@@ -301,6 +334,7 @@ mod tests {
             tool: "read_file".into(),
             target: ".env".into(),
             why: "secret".into(),
+            change: None,
         };
         let took = Duration::ZERO;
         for kind in [
@@ -368,6 +402,33 @@ mod tests {
             panic!("{got:?}");
         };
         assert_eq!(text, "y");
+    }
+
+    #[test]
+    fn a_write_shows_its_change_in_the_question_and_in_its_line() {
+        let change = Some(FileChange {
+            added: 1,
+            removed: 2,
+            lines: "   1 + a\n".into(),
+        });
+        let request = ApprovalRequest {
+            tool: "write_file".into(),
+            target: "\".env\"".into(),
+            why: "secret".into(),
+            change: change.clone(),
+        };
+        assert_eq!(
+            question(&request),
+            "  write_file wants \".env\" · secret · +1 -2\n       1 + a\n"
+        );
+        let done = ToolDone {
+            name: "write_file".into(),
+            label: ".env".into(),
+            failed: false,
+            took: Duration::ZERO,
+            change,
+        };
+        assert_eq!(tool_line(&done), "  write_file .env · +1 -2 · done in 0.0s");
     }
 
     #[test]

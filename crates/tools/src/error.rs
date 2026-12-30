@@ -21,12 +21,38 @@ pub(crate) enum ToolError {
     Unsupported,
     #[error("it is a binary file")]
     Binary,
+    #[error("read the file first, then change it")]
+    NotRead,
+    #[error("the file changed since you last read it, read it again")]
+    Changed,
+    #[error(
+        "old is not in the file. It must match exactly, spaces too, and without the line numbers"
+    )]
+    NoMatch,
+    #[error("old is not in the file. The file ends its lines with \\r\\n, so old and new must too")]
+    NoMatchCrlf,
+    #[error("old matches {0} places. Add more lines around it, or set all to replace every one")]
+    ManyMatches(usize),
+    #[error("name one file or folder that does not hold the project itself, without .. at the end")]
+    HoldsProject,
     #[error("the {kind} is not valid: {got:?}")]
     Invalid { kind: &'static str, got: Box<str> },
     #[error("cannot read it: {0}")]
     Read(io::ErrorKind),
+    #[error("cannot write it: {0}")]
+    Write(io::ErrorKind),
     #[error("the tool crashed")]
     Crashed,
+}
+
+impl ToolError {
+    /// A failed write.
+    pub(crate) fn write(err: lazyrig_disk::Error) -> Self {
+        match err {
+            lazyrig_disk::Error::Io { source, .. } => Self::Write(source.kind()),
+            other => other.into(),
+        }
+    }
 }
 
 impl From<io::Error> for ToolError {

@@ -27,6 +27,7 @@ the model, not the end of the turn.
 
 A call that needs permission waits: the turn sends an `Approval` event, and the call runs only after a yes. A no
 goes back to the model as an answer. A stop closes the question, so a late yes allows nothing.
+A write that has started is the one thing a stop does not cut: it finishes and is reported.
 
 ## Test
 

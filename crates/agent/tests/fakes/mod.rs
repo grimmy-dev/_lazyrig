@@ -22,7 +22,7 @@ use lazyrig_ports::{
     Clock, Context, ContextError, FrameStream, Ledger, LedgerError, ModelCall, ModelError, Models,
     PrepareFuture, PreparedCall, Settings, ToolOutput, ToolRunner, Watch,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 /// What every turn takes on the fake clock.
@@ -116,7 +116,12 @@ impl Settings for FakeSettings {
     }
 }
 
-/// `look` says what it was asked. `peek` does the same, once the user allows it.
+/// `save` has started.
+pub static SAVING: Notify = Notify::const_new();
+/// `save` may end.
+pub static SAVED: Notify = Notify::const_new();
+
+/// `look` says what it was asked. `peek` does the same, once the user allows it. `save` changes a file.
 struct FakeTools;
 
 impl ToolRunner for FakeTools {
@@ -133,6 +138,11 @@ impl ToolRunner for FakeTools {
                     description: "",
                     params: "{}",
                 },
+                ToolDef {
+                    name: "save",
+                    description: "",
+                    params: "{}",
+                },
             ]
         }
     }
@@ -145,11 +155,18 @@ impl ToolRunner for FakeTools {
                     tool: "peek".into(),
                     target: ".env".into(),
                     why: "secret".into(),
+                    change: None,
                 }),
+                must_finish: &*call.name == "save",
                 run: Box::pin(async {
+                    if &*call.name == "save" {
+                        SAVING.notify_one();
+                        SAVED.notified().await;
+                    }
                     ToolOutput {
                         text: format!("saw {}", call.args),
                         failed: false,
+                        change: None,
                     }
                 }),
             }

@@ -269,6 +269,34 @@ async fn a_stop_ends_the_question_and_a_late_yes_opens_nothing() {
 }
 
 #[tokio::test]
+async fn a_started_write_is_reported_even_when_the_turn_stops() {
+    // In the first step, and in the last one a turn may have.
+    for steps_before in [0, 49] {
+        let mut scripts: Vec<_> = (0..steps_before).map(|_| tool_step("")).collect();
+        scripts.push(call_step("", "save"));
+        let (rig, mut events, setup, _) = fakes::setup(scripts, false);
+        let agent = Agent::start_session(rig, setup, &CancellationToken::new());
+        agent.send("hi".to_owned()).unwrap();
+
+        fakes::SAVING.notified().await;
+        agent.stop_turn();
+        // Lets the worker see the stop before the write ends.
+        tokio::task::yield_now().await;
+        fakes::SAVED.notify_one();
+
+        let kinds = turn(&mut events).await;
+        let tools = kinds.iter().filter(|k| matches!(k, EventKind::Tool(_)));
+        assert_eq!(tools.count(), steps_before + 1);
+        let end = kinds.last().unwrap();
+        let EventKind::TurnEnd { status, .. } = end else {
+            panic!("{end:?}");
+        };
+        assert_eq!(*status, Status::Cancelled, "after {steps_before} steps");
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn a_model_that_loops_on_tools_is_stopped() {
     let scripts = (0..60).map(|_| tool_step("x")).collect();
     let (rig, mut events, setup, ledger) = fakes::setup(scripts, false);

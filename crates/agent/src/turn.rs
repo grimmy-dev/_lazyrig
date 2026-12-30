@@ -279,7 +279,12 @@ async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Re
     for call in step.calls() {
         let name = known(&*tools, &call.name);
         let prepared = or_stop(cancel, tools.prepare(call)).await?;
-        let PreparedCall { label, ask, run } = prepared;
+        let PreparedCall {
+            label,
+            ask,
+            must_finish,
+            run,
+        } = prepared;
         let allowed = match ask {
             None => true,
             Some(request) => {
@@ -291,14 +296,23 @@ async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Re
 
         // Starts after the answer: the user's thinking is not the tool's time.
         let tick = clock.start(TickKind::Tools, w.scope, None, None);
-        let done = if allowed {
-            or_stop(cancel, run).await
+        let done = if !allowed {
+            Ok(ToolOutput {
+                text: REFUSED.to_owned(),
+                failed: true,
+                change: None,
+            })
+        } else if must_finish {
+            Ok(run.await)
         } else {
-            let text = REFUSED.to_owned();
-            Ok(ToolOutput { text, failed: true })
+            or_stop(cancel, run).await
         };
         let took = clock.stop(tick).unwrap_or_default();
-        let ToolOutput { text, failed } = done?;
+        let ToolOutput {
+            text,
+            failed,
+            change,
+        } = done?;
 
         let bytes = text.len();
         // No arguments and no label: they come from the model and can quote the user.
@@ -319,6 +333,7 @@ async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Re
             label,
             failed,
             took,
+            change,
         })))
         .await;
         results.push(ToolResult {
@@ -328,6 +343,10 @@ async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Re
     }
     w.ctx.step(step);
     w.ctx.feed(results);
+    // A write finishes through a stop, and after the last step nothing else looks for one.
+    if cancel.is_cancelled() {
+        return Err(Outcome::Cancelled);
+    }
     Ok(())
 }
 

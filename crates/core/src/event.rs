@@ -88,6 +88,19 @@ pub struct ApprovalRequest {
     pub target: Box<str>,
     /// Why it needs a yes.
     pub why: Box<str>,
+    /// What it would change, when it writes.
+    pub change: Option<FileChange>,
+}
+
+/// What a call changes in one file.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FileChange {
+    /// Lines added.
+    pub added: usize,
+    /// Lines removed.
+    pub removed: usize,
+    /// The changed lines, numbered and cut when there are many. Safe to print.
+    pub lines: Box<str>,
 }
 
 /// A finished tool call, as the user sees it.
@@ -101,6 +114,8 @@ pub struct ToolDone {
     pub failed: bool,
     /// How long it ran.
     pub took: Duration,
+    /// What it changed, when it wrote.
+    pub change: Option<FileChange>,
 }
 
 /// What the ledger accepted. Sent in send order per scope.

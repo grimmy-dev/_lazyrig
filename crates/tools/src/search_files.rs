@@ -8,14 +8,16 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    Tool,
+    Done, Tool, Work,
     error::ToolError,
-    project::is_private,
+    project::{self, Place, is_private},
     text::{TEXT_MAX, push_line},
 };
 
 /// Most matching lines of one call.
 const MATCHES_MAX: usize = 200;
+/// Why a search with `hidden` needs a yes.
+const WITH_PRIVATE: &str = "with the hidden, ignored and secret files in it";
 
 /// What the model sees.
 pub(crate) const DEF: ToolDef = ToolDef {
@@ -47,12 +49,17 @@ impl Tool for Args {
         &self.pattern
     }
 
-    fn opens_private(&self) -> bool {
-        self.hidden
+    fn place(&self, root: &Path) -> Result<Place, ToolError> {
+        let place = project::find(root, self.path())?;
+        Ok(if self.hidden {
+            place.because(WITH_PRIVATE)
+        } else {
+            place
+        })
     }
 
-    fn run(&self, root: &Path, path: &Path, stop: &CancellationToken) -> Result<String, ToolError> {
-        search(root, path, self, stop)
+    fn run(&self, work: &Work, stop: &CancellationToken) -> Result<Done, ToolError> {
+        search(&work.root, &work.path, self, stop).map(Done::from)
     }
 }
 

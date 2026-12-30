@@ -47,7 +47,7 @@ pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 /// [`Error::Io`] when a step fails, with the temp file removed.
 pub fn create_new(path: &Path, bytes: &[u8]) -> Result<bool> {
     // Checked first so the common "already there" case costs one stat, not a temp write and fsync.
-    if found(path, fs::symlink_metadata(path))?.is_some() {
+    if is_there(path)? {
         return Ok(false);
     }
     let (dir, name) = split(path)?;
@@ -68,6 +68,14 @@ pub fn create_new(path: &Path, bytes: &[u8]) -> Result<bool> {
     }
     sync_dir(dir).map_err(|e| io(dir, e))?;
     Ok(true)
+}
+
+/// True when any entry is at `path`, even a link to nothing.
+///
+/// # Errors
+/// [`Error::Io`] when `path` cannot be looked at.
+pub fn is_there(path: &Path) -> Result<bool> {
+    Ok(found(path, fs::symlink_metadata(path))?.is_some())
 }
 
 /// The real file to write: a link's target, or `path` itself when it is not a link or does not exist yet.

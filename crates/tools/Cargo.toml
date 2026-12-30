@@ -13,8 +13,10 @@ publish.workspace = true
 lazyrig-core.workspace = true
 lazyrig-disk.workspace = true
 lazyrig-ports.workspace = true
+parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+similar.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 tokio-util.workspace = true

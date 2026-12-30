@@ -1,6 +1,9 @@
 //! Which files a tool opens without asking the user: the project's own, except hidden and secret ones.
 
-use std::path::{Component, Path, PathBuf};
+use std::{
+    io,
+    path::{Component, Path, PathBuf},
+};
 
 use crate::error::ToolError;
 
@@ -15,18 +18,69 @@ pub(crate) struct Place {
     /// The path with every link followed.
     pub(crate) real: PathBuf,
     /// Why the user must allow it. `None` for a plain project file.
-    pub(crate) why: Option<&'static str>,
+    pub(crate) why: Option<Box<str>>,
 }
 
-/// Finds what `asked` leads to. `root` is canonical.
+impl Place {
+    /// The same place, with one more reason to ask.
+    pub(crate) fn because(mut self, more: &str) -> Self {
+        self.why = Some(match self.why {
+            None => more.into(),
+            Some(why) => format!("{why}, {more}").into(),
+        });
+        self
+    }
+}
+
+/// Finds the file or folder that `asked` leads to. `root` is canonical.
 pub(crate) fn find(root: &Path, asked: &str) -> Result<Place, ToolError> {
     // Links are followed first, so the user is asked about the file that would be opened.
     let real = root.join(asked).canonicalize()?;
-    let why = match real.strip_prefix(root) {
-        Err(_) => Some("outside the project"),
-        Ok(inside) => is_private(inside).then_some("hidden or secret"),
+    Ok(rate(root, real))
+}
+
+/// Like [`find`], for a file that may not exist yet.
+pub(crate) fn find_new(root: &Path, asked: &str) -> Result<Place, ToolError> {
+    let path = root.join(asked);
+    for dir in path.ancestors() {
+        let mut real = match dir.canonicalize() {
+            Ok(real) => real,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        for part in path.strip_prefix(dir).unwrap_or(&path).components() {
+            // `new/../x` could be a link that nobody followed. The kernel refuses such a path too.
+            let Component::Normal(name) = part else {
+                return Err(ToolError::NoSuchFile);
+            };
+            real.push(name);
+        }
+        return Ok(rate(root, real));
+    }
+    Err(ToolError::NoSuchFile)
+}
+
+/// Like [`find`], for the entry itself: a link stays the link, so a delete never takes its target.
+pub(crate) fn find_entry(root: &Path, asked: &str) -> Result<Place, ToolError> {
+    let path = root.join(asked);
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(ToolError::HoldsProject);
     };
-    Ok(Place { real, why })
+    let real = dir.canonicalize()?.join(name);
+    real.symlink_metadata()?;
+    if root.starts_with(&real) {
+        return Err(ToolError::HoldsProject);
+    }
+    Ok(rate(root, real))
+}
+
+/// Says why the user must allow `real`, a path with no links in it.
+fn rate(root: &Path, real: PathBuf) -> Place {
+    let why = match real.strip_prefix(root) {
+        Err(_) => Some("outside the project".into()),
+        Ok(inside) => is_private(inside).then(|| "hidden or secret".into()),
+    };
+    Place { real, why }
 }
 
 /// The path is hidden, or its name looks like it holds a key or a password.
@@ -122,6 +176,23 @@ mod tests {
         for (asked, why) in [("nope", "no such file"), ("a\0b", "cannot read it")] {
             let got = find(&root, asked).unwrap_err().to_string();
             assert!(got.contains(why), "{asked}: {got}");
+        }
+        // A new file in a new folder, and never through a `..` that nobody followed.
+        assert_eq!(find_new(&root, "new/a").unwrap().real, root.join("new/a"));
+        assert_eq!(find_new(&root, "new/a").unwrap().why, None);
+        assert!(find_new(&root, "new/../out").is_err());
+        for (asked, why) in [
+            ("new/.env", "secret"),
+            ("../new", "outside"),
+            ("out", "outside"),
+        ] {
+            let got = find_new(&root, asked).unwrap().why.unwrap();
+            assert!(got.contains(why), "{asked}: {got}");
+        }
+        // A link is the entry. Nothing that holds the project is one.
+        assert_eq!(find_entry(&root, "out").unwrap().real, root.join("out"));
+        for asked in [".", "..", "../proj", "src/..", "/"] {
+            assert!(find_entry(&root, asked).is_err(), "{asked}");
         }
         // The question names the target, not the link.
         assert_eq!(find(&root, "env").unwrap().real, root.join(".env"));

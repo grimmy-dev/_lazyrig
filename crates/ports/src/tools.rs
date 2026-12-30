@@ -3,7 +3,7 @@
 use std::{future::Future, pin::Pin};
 
 use lazyrig_core::{
-    event::ApprovalRequest,
+    event::{ApprovalRequest, FileChange},
     prompt::{ToolCall, ToolDef},
 };
 
@@ -19,6 +19,8 @@ pub struct PreparedCall<'a> {
     pub label: Box<str>,
     /// What the user must allow first. With `None` it may run at once.
     pub ask: Option<ApprovalRequest>,
+    /// It changes files. Once started it must run to its end, so no change goes unreported.
+    pub must_finish: bool,
     /// The work. It starts at the first poll and touches exactly what `ask` names.
     pub run: ToolFuture<'a>,
 }
@@ -30,6 +32,8 @@ pub struct ToolOutput {
     pub text: String,
     /// `text` says what went wrong.
     pub failed: bool,
+    /// What it changed, for the user's screen.
+    pub change: Option<FileChange>,
 }
 
 /// Runs tool calls. The tools crate implements it.

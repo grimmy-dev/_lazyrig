@@ -1,16 +1,24 @@
 //! The tools a model can use. Everything in a call comes from the model, so each tool checks its own input.
 
+mod change;
+mod delete;
+mod edit_file;
 mod error;
 mod list_dir;
 mod project;
 mod read_file;
 mod search_files;
+mod seen;
 mod text;
+mod write_file;
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use lazyrig_core::{
-    event::ApprovalRequest,
+    event::{ApprovalRequest, FileChange},
     prompt::{ToolCall, ToolDef},
 };
 use lazyrig_ports::{PrepareFuture, PreparedCall, ToolOutput, ToolRunner};
@@ -19,25 +27,35 @@ use tokio_util::sync::CancellationToken;
 
 use error::ToolError;
 use project::Place;
+use seen::Seen;
 
 /// Every tool, in the order the model sees them.
-const DEFS: [ToolDef; 3] = [read_file::DEF, list_dir::DEF, search_files::DEF];
+const DEFS: [ToolDef; 6] = [
+    read_file::DEF,
+    list_dir::DEF,
+    search_files::DEF,
+    edit_file::DEF,
+    write_file::DEF,
+    delete::DEF,
+];
 /// Longest label, in chars.
 const LABEL_MAX: usize = 80;
-/// Added to the question when a call also opens private files.
-const WITH_PRIVATE: &str = "with the hidden, ignored and secret files in it";
 
 /// The tools of one project.
 pub struct Tools {
     /// The project folder. No tool leaves it without a yes from the user.
     root: PathBuf,
+    seen: Arc<Seen>,
 }
 
 impl Tools {
     /// The tools for the project in `root`, a canonical path.
     #[must_use]
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            seen: Arc::default(),
+        }
     }
 }
 
@@ -48,12 +66,21 @@ impl ToolRunner for Tools {
 
     fn prepare<'a>(&'a self, call: &'a ToolCall) -> PrepareFuture<'a> {
         Box::pin(async move {
-            let (root, args) = (&self.root, &call.args);
+            let args = &call.args;
             match &*call.name {
-                "read_file" => prepare::<read_file::Args>("read_file", root, args).await,
-                "list_dir" => prepare::<list_dir::Args>("list_dir", root, args).await,
-                "search_files" => prepare::<search_files::Args>("search_files", root, args).await,
-                _ => failed("", &ToolError::UnknownTool),
+                "read_file" => self.prepare_as::<read_file::Args>("read_file", args).await,
+                "list_dir" => self.prepare_as::<list_dir::Args>("list_dir", args).await,
+                "search_files" => {
+                    self.prepare_as::<search_files::Args>("search_files", args)
+                        .await
+                }
+                "edit_file" => self.prepare_as::<edit_file::Args>("edit_file", args).await,
+                "write_file" => {
+                    self.prepare_as::<write_file::Args>("write_file", args)
+                        .await
+                }
+                "delete" => self.prepare_as::<delete::Args>("delete", args).await,
+                _ => failed("", ToolError::UnknownTool),
             }
         })
     }
@@ -61,6 +88,9 @@ impl ToolRunner for Tools {
 
 /// One tool, as the arguments of one call.
 trait Tool: DeserializeOwned + Send + 'static {
+    /// It changes files.
+    const WRITES: bool = false;
+
     /// The file or folder it works on, as the model wrote it.
     fn path(&self) -> &str;
 
@@ -69,66 +99,102 @@ trait Tool: DeserializeOwned + Send + 'static {
         self.path()
     }
 
-    /// It also opens the private files inside `path`.
-    fn opens_private(&self) -> bool {
-        false
+    /// Finds what [`Tool::path`] really is, and why it needs a yes.
+    fn place(&self, root: &Path) -> Result<Place, ToolError> {
+        project::find(root, self.path())
     }
 
-    /// The blocking work on `path`, the real path of [`Tool::path`]. Gives up when `stop` is cancelled.
-    fn run(&self, root: &Path, path: &Path, stop: &CancellationToken) -> Result<String, ToolError>;
+    /// What it would change, to show in the question. Changes nothing.
+    fn preview(&self, _: &Work) -> Result<Option<FileChange>, ToolError> {
+        Ok(None)
+    }
+
+    /// The blocking work. Gives up when `stop` is cancelled, unless it writes.
+    fn run(&self, work: &Work, stop: &CancellationToken) -> Result<Done, ToolError>;
 }
 
-/// Reads the arguments and finds the path. The work it gives back opens that same path.
-async fn prepare<'a, T: Tool>(name: &str, root: &Path, args: &str) -> PreparedCall<'a> {
-    let tool: T = match serde_json::from_str(args) {
-        Ok(tool) => tool,
-        Err(err) => return failed("", &err.into()),
-    };
-    let (root, asked) = (root.to_owned(), tool.path().to_owned());
-    let found = tokio::task::spawn_blocking(move || (project::find(&root, &asked), root)).await;
-    let (place, root) = match found {
-        Ok((Ok(place), root)) => (place, root),
-        Ok((Err(err), _)) => return failed(tool.label(), &err),
-        Err(_) => return failed(tool.label(), &ToolError::Crashed),
-    };
-    PreparedCall {
-        label: printable(tool.label()),
-        ask: approval(name, &root, &place, tool.opens_private()),
-        run: Box::pin(async move {
-            output(blocking(move |stop| tool.run(&root, &place.real, stop)).await)
-        }),
+/// What a tool works on.
+struct Work {
+    root: PathBuf,
+    /// The real path from [`Tool::place`].
+    path: PathBuf,
+    seen: Arc<Seen>,
+}
+
+/// What a tool gives back.
+struct Done {
+    /// For the model.
+    text: String,
+    /// For the user, when it wrote.
+    change: Option<FileChange>,
+}
+
+impl From<String> for Done {
+    fn from(text: String) -> Self {
+        Self { text, change: None }
     }
 }
 
-/// What the user must allow, or `None` when the call may run at once.
-fn approval(name: &str, root: &Path, place: &Place, private: bool) -> Option<ApprovalRequest> {
-    let why = match (place.why, private) {
-        (None, false) => return None,
-        (Some(why), false) => why.into(),
-        (None, true) => WITH_PRIVATE.into(),
-        (Some(why), true) => format!("{why}, {WITH_PRIVATE}").into(),
-    };
-    let shown = match place.real.strip_prefix(root) {
+impl Tools {
+    /// Reads the arguments and finds the path. The work it gives back uses that same path.
+    async fn prepare_as<'a, T: Tool>(&self, name: &'static str, args: &str) -> PreparedCall<'a> {
+        let tool: T = match serde_json::from_str(args) {
+            Ok(tool) => tool,
+            Err(err) => return failed("", err.into()),
+        };
+        let label = printable(tool.label());
+        let (root, seen) = (self.root.clone(), Arc::clone(&self.seen));
+        let found = blocking(move |_| {
+            let Place { real, why } = tool.place(&root)?;
+            let path = real;
+            let work = Work { root, path, seen };
+            let ask = why
+                .map(|why| approval(name, &tool, &work, why))
+                .transpose()?;
+            Ok((tool, work, ask))
+        });
+        let (tool, work, ask) = match found.await {
+            Ok(found) => found,
+            Err(err) => return failed(&label, err),
+        };
+        PreparedCall {
+            label,
+            ask,
+            must_finish: T::WRITES,
+            run: Box::pin(async move { output(blocking(move |stop| tool.run(&work, stop)).await) }),
+        }
+    }
+}
+
+/// The question for a call that needs a yes. A write that cannot work fails here, before the user is asked.
+fn approval(
+    name: &str,
+    tool: &impl Tool,
+    work: &Work,
+    why: Box<str>,
+) -> Result<ApprovalRequest, ToolError> {
+    let shown = match work.path.strip_prefix(&work.root) {
         Ok(inside) if inside.as_os_str().is_empty() => Path::new("."),
         Ok(inside) => inside,
-        Err(_) => &place.real,
+        Err(_) => &work.path,
     };
     #[expect(
         clippy::unnecessary_debug_formatting,
         reason = "it keeps every byte and escapes the odd ones, so a file name cannot pose as another"
     )]
     let target = format!("{shown:?}").into();
-    Some(ApprovalRequest {
+    Ok(ApprovalRequest {
         tool: name.into(),
         target,
         why,
+        change: tool.preview(work)?,
     })
 }
 
 /// Runs `work` off the runtime. When the turn stops, this future drops and `work` sees `stop` cancelled.
-async fn blocking(
-    work: impl FnOnce(&CancellationToken) -> Result<String, ToolError> + Send + 'static,
-) -> Result<String, ToolError> {
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce(&CancellationToken) -> Result<T, ToolError> + Send + 'static,
+) -> Result<T, ToolError> {
     let stop = CancellationToken::new();
     let _guard = stop.clone().drop_guard();
     let done = tokio::task::spawn_blocking(move || work(&stop)).await;
@@ -136,20 +202,25 @@ async fn blocking(
 }
 
 /// A call that cannot run: its work only says why.
-fn failed<'a>(label: &str, why: &ToolError) -> PreparedCall<'a> {
-    let text = format!("error: {why}");
+fn failed<'a>(label: &str, why: ToolError) -> PreparedCall<'a> {
     PreparedCall {
         label: printable(label),
         ask: None,
-        run: Box::pin(async { ToolOutput { text, failed: true } }),
+        must_finish: false,
+        run: Box::pin(async { output(Err(why)) }),
     }
 }
 
-/// The result as the model reads it.
-fn output(result: Result<String, ToolError>) -> ToolOutput {
+/// The result as the agent takes it.
+fn output(result: Result<Done, ToolError>) -> ToolOutput {
     let failed = result.is_err();
-    let text = result.unwrap_or_else(|why| format!("error: {why}"));
-    ToolOutput { text, failed }
+    let done = result.unwrap_or_else(|why| format!("error: {why}").into());
+    let Done { text, change } = done;
+    ToolOutput {
+        text,
+        failed,
+        change,
+    }
 }
 
 /// `text` cut short and without control characters, so a model cannot steer the terminal.
@@ -161,6 +232,8 @@ fn printable(text: &str) -> Box<str> {
 #[cfg(test)]
 mod tests {
     use std::{fs, os::unix::fs::symlink};
+
+    use serde_json::json;
 
     use super::*;
 
@@ -230,7 +303,7 @@ mod tests {
                 "search_files",
                 r#"{"pattern":"x","hidden":true}"#,
                 ".",
-                Some(WITH_PRIVATE),
+                Some("with the hidden, ignored and secret files in it"),
             ),
             (
                 "search_files",
@@ -284,6 +357,117 @@ mod tests {
         symlink(root.join(".other"), root.join("link")).unwrap();
 
         assert_eq!(ready.run.await.text, "1\tasked\n");
+    }
+
+    /// Runs a call that must not ask, and gives its text.
+    async fn run(tools: &Tools, name: &str, args: &serde_json::Value) -> String {
+        let call = call(name, &args.to_string());
+        let ready = tools.prepare(&call).await;
+        assert!(ready.ask.is_none(), "{:?}", ready.ask);
+        ready.run.await.text
+    }
+
+    fn project() -> (tempfile::TempDir, PathBuf, Tools) {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        (home, root.clone(), Tools::new(root))
+    }
+
+    #[tokio::test]
+    async fn an_edit_needs_a_read_and_never_overwrites_someone_else() {
+        let (_home, root, tools) = project();
+        let file = root.join("a");
+        fs::write(&file, "one\ntwo\n").unwrap();
+        let edit = |old, new| json!({"path": "a", "old": old, "new": new});
+
+        let got = run(&tools, "edit_file", &edit("two", "2")).await;
+        assert!(got.contains("read the file first"), "{got}");
+
+        run(&tools, "read_file", &json!({"path": "a"})).await;
+        let got = run(&tools, "edit_file", &edit("two", "2")).await;
+        assert_eq!(got, "edited (+1 -1)\n   1   one\n   2 - two\n   2 + 2\n");
+        // Its own write counts as seen.
+        run(&tools, "edit_file", &edit("one", "1")).await;
+        assert_eq!(fs::read_to_string(&file).unwrap(), "1\n2\n");
+
+        fs::write(&file, "1\n2 by the user\n").unwrap();
+        let got = run(&tools, "edit_file", &edit("1", "x")).await;
+        assert!(got.contains("changed since"), "{got}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "1\n2 by the user\n");
+    }
+
+    #[tokio::test]
+    async fn an_edit_that_does_not_fit_says_why() {
+        let (_home, root, tools) = project();
+        fs::write(root.join("a"), "x\r\ny\r\nx\r\n").unwrap();
+        run(&tools, "read_file", &json!({"path": "a"})).await;
+        for (old, why) in [
+            ("nope", "not in the file"),
+            ("", "not in the file"),
+            ("x\ny", "\\r\\n"),
+            ("x", "matches 2 places"),
+        ] {
+            let args = json!({"path": "a", "old": old, "new": "z"});
+            let got = run(&tools, "edit_file", &args).await;
+            assert!(got.contains(why), "{old:?}: {got}");
+        }
+        let all = json!({"path": "a", "old": "x", "new": "z", "all": true});
+        let got = run(&tools, "edit_file", &all).await;
+        assert!(got.starts_with("edited (+2 -2)"), "{got}");
+        assert_eq!(fs::read(root.join("a")).unwrap(), b"z\r\ny\r\nz\r\n");
+    }
+
+    #[tokio::test]
+    async fn a_write_makes_a_file_and_never_overwrites_an_unread_one() {
+        let (_home, root, tools) = project();
+        fs::write(root.join("old"), "mine\n").unwrap();
+        let write = |path, content| json!({"path": path, "content": content});
+
+        let got = run(&tools, "write_file", &write("new/a", "1\n2\n")).await;
+        assert_eq!(got, "created (+2)");
+        let got = run(&tools, "write_file", &write("new/a", "1\n3\n4\n")).await;
+        assert_eq!(got, "overwrote (+2 -1)");
+        assert_eq!(fs::read_to_string(root.join("new/a")).unwrap(), "1\n3\n4\n");
+
+        let got = run(&tools, "write_file", &write("old", "x")).await;
+        assert!(got.contains("read the file first"), "{got}");
+        let got = run(&tools, "write_file", &write("new", "x")).await;
+        assert!(got.contains("not a file"), "{got}");
+        assert_eq!(fs::read_to_string(root.join("old")).unwrap(), "mine\n");
+    }
+
+    #[tokio::test]
+    async fn a_question_about_a_write_shows_the_change_and_writes_nothing() {
+        let (_home, root, tools) = project();
+        let args = json!({"path": ".env", "content": "A=1\n"}).to_string();
+        let call = call("write_file", &args);
+        let ready = tools.prepare(&call).await;
+        assert!(ready.must_finish);
+        let change = ready.ask.unwrap().change.unwrap();
+        assert_eq!(&*change.lines, "   1 + A=1\n");
+        drop(ready.run);
+        assert!(!root.join(".env").exists());
+    }
+
+    // Asks only: a test must not fill the user's trash.
+    #[tokio::test]
+    async fn a_delete_always_asks_and_names_the_link_not_its_target() {
+        let (_home, root, tools) = project();
+        fs::create_dir(root.join("dir")).unwrap();
+        fs::write(root.join("a"), "x").unwrap();
+        symlink("/etc", root.join("link")).unwrap();
+        let (one, all) = (
+            "moves it to the trash",
+            "moves the folder and everything in it to the trash",
+        );
+        for (path, why) in [("a", one), ("link", one), ("dir", all)] {
+            let call = call("delete", &json!({"path": path}).to_string());
+            let ask = tools.prepare(&call).await.ask.unwrap();
+            assert_eq!(&*ask.target, format!("\"{path}\""));
+            assert_eq!(&*ask.why, why);
+        }
+        let got = run(&tools, "delete", &json!({"path": "."})).await;
+        assert!(got.contains("does not hold the project"), "{got}");
     }
 
     #[tokio::test]

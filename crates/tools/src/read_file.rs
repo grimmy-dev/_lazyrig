@@ -1,22 +1,20 @@
 //! `read_file`: a numbered window of a text file.
 
-use std::{fmt::Write, fs, ops::ControlFlow, path::Path};
+use std::{fmt::Write, ops::ControlFlow, path::Path};
 
 use lazyrig_core::prompt::ToolDef;
-use lazyrig_disk::read::{self, Sniff};
+use lazyrig_disk::read;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    Tool,
+    Done, Tool, Work,
     error::ToolError,
-    text::{TEXT_MAX, push_line},
+    text::{TEXT_MAX, check_text_file, push_line},
 };
 
 /// Most lines of one call.
 const LINES_MAX: u64 = 2000;
-/// Largest file. A file can be one long line, and a line is held in memory.
-const FILE_MAX: u64 = 64 << 20;
 
 /// What the model sees.
 pub(crate) const DEF: ToolDef = ToolDef {
@@ -40,26 +38,17 @@ impl Tool for Args {
         &self.path
     }
 
-    fn run(&self, _: &Path, path: &Path, _: &CancellationToken) -> Result<String, ToolError> {
-        window(path, self)
+    fn run(&self, work: &Work, _: &CancellationToken) -> Result<Done, ToolError> {
+        let stamp = read::stamp(&work.path)?;
+        let text = window(&work.path, self)?;
+        work.seen.note(&work.path, stamp);
+        Ok(text.into())
     }
 }
 
 /// The lines asked for, each as `number<tab>text`.
 fn window(path: &Path, args: &Args) -> Result<String, ToolError> {
-    let meta = fs::metadata(path)?;
-    // Also keeps out a pipe, which would block the read forever.
-    if !meta.is_file() {
-        return Err(ToolError::NotAFile);
-    }
-    if meta.len() > FILE_MAX {
-        return Err(ToolError::TooLarge(FILE_MAX >> 20));
-    }
-    match read::sniff(path)? {
-        Sniff::Text => {}
-        Sniff::Image(_) | Sniff::Pdf => return Err(ToolError::Unsupported),
-        Sniff::Binary => return Err(ToolError::Binary),
-    }
+    check_text_file(path)?;
 
     let first = args.offset.unwrap_or(1).max(1);
     let end = first.saturating_add(args.limit.unwrap_or(LINES_MAX).clamp(1, LINES_MAX));
@@ -88,6 +77,8 @@ fn window(path: &Path, args: &Args) -> Result<String, ToolError> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn read(file: &[u8], offset: Option<u64>, limit: Option<u64>) -> Result<String, ToolError> {

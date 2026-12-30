@@ -7,7 +7,7 @@ use lazyrig_disk::walk::{self, Entry};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
-use crate::{Tool, error::ToolError, text::TEXT_MAX};
+use crate::{Done, Tool, Work, error::ToolError, text::TEXT_MAX};
 
 /// Levels shown when the model asks for none.
 const DEPTH: usize = 2;
@@ -38,8 +38,8 @@ impl Tool for Args {
         self.path.as_deref().unwrap_or(".")
     }
 
-    fn run(&self, _: &Path, dir: &Path, stop: &CancellationToken) -> Result<String, ToolError> {
-        list(dir, self, stop)
+    fn run(&self, work: &Work, stop: &CancellationToken) -> Result<Done, ToolError> {
+        list(&work.path, self, stop).map(Done::from)
     }
 }
 

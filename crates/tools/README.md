@@ -8,6 +8,9 @@ what a tool does.
 | `read_file` | `path`, `offset?`, `limit?` | numbered lines, and how to continue when there are more |
 | `list_dir` | `path?`, `depth?`, `hidden?` | the names in a folder as an indented tree, two levels unless asked |
 | `search_files` | `pattern`, `path?`, `glob?`, `hidden?` | the lines that match a regex, by file, and how many there are |
+| `edit_file` | `path`, `old`, `new`, `all?` | an exact piece of a file replaced, and the changed lines |
+| `write_file` | `path`, `content` | a new file, or the whole new content of an old one |
+| `delete` | `path` | a file or a folder moved to the OS trash |
 
 ## Rules
 
@@ -21,8 +24,12 @@ what a tool does.
 - A list and a search leave out hidden and gitignored files, and a search leaves out secret ones, whatever the glob
   says. `hidden` brings them back: a list then shows their names, a search asks first because it shows their text.
 - A yes to a folder does not cover the private files in it.
+- A write follows the same rule: a plain project file changes at once and the user sees the lines after. When it
+  asks, the question shows the lines first. `delete` always asks, and takes a link, never its target.
+- A file is changed only when the model has read it and nobody changed it since. The check compares time and size.
+- A write is whole or not at all, and a started one finishes even when the turn stops, so every change is shown.
 - A search says how many files it could not read to the end, so its count is never taken as complete.
-- When a turn stops, its running tool stops too.
+- When a turn stops, a running read, list or search stops too.
 - A tool bounds its own output.
 
 | Bound | Value |
@@ -30,9 +37,10 @@ what a tool does.
 | text per call | 32 KiB, up to a whole line |
 | chars per line | 2,000 |
 | `read_file` lines | 2,000 |
-| `read_file` file size | 64 MiB |
+| file size for `read_file`, `edit_file` and `write_file` over a file | 64 MiB |
 | `list_dir` entries | 500; with more, the deepest levels go first |
 | `search_files` matching lines | 200; the rest are counted |
+| shown lines of a change | 40, each up to 200 chars; the rest are counted |
 
 ## Test
 
