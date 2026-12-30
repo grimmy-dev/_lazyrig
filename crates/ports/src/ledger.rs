@@ -2,7 +2,7 @@
 
 use lazyrig_core::{
     id::ConvId,
-    ledger::{NewMessage, ToolRecord},
+    ledger::{ArchiveFold, NewMessage, ToolRecord},
 };
 
 use crate::LedgerError;
@@ -24,4 +24,11 @@ pub trait Ledger: Send + Sync {
     ///
     /// See [`LedgerError`] for which errors end the turn.
     fn record_tool(&self, tool: ToolRecord<'_>) -> Result<(), LedgerError>;
+
+    /// Replace the fold, the summary that stands for the oldest turns.
+    ///
+    /// # Errors
+    ///
+    /// See [`LedgerError`] for which errors end the turn.
+    fn save_fold(&self, fold: &ArchiveFold) -> Result<(), LedgerError>;
 }

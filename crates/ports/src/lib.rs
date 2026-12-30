@@ -10,7 +10,7 @@ mod settings;
 mod tools;
 
 pub use clock::{Clock, Watch};
-pub use context::Context;
+pub use context::{Context, FoldRequest};
 pub use credentials::{CredentialSource, Credentials, KeyFuture};
 pub use error::{ContextError, LedgerError, ModelError, NotSaved};
 pub use ledger::Ledger;

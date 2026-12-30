@@ -41,6 +41,10 @@ pub enum EventKind {
     NotSaved(Box<str>),
     /// A tool call ended.
     Tool(Box<ToolDone>),
+    /// The oldest turns are being summed up, before the first model call of a turn.
+    CondenseStart,
+    /// The end of `CondenseStart`, however it went.
+    CondenseEnd,
     /// One step's tokens.
     Usage(Box<Usage>),
     /// Turn failure, sent right before `TurnEnd`.

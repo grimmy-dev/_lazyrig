@@ -3,6 +3,7 @@
 
 mod db;
 mod error;
+mod fold;
 mod id;
 mod list;
 mod messages;

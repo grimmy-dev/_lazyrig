@@ -4,6 +4,8 @@ use std::{error::Error, fmt, time::Duration};
 
 use lazyrig_core::{event::CredError, provider::ProviderName};
 
+use crate::FoldRequest;
+
 /// Why the ledger refused a line. `Io`, `Corrupt` and `ReadOnly` end the turn; `TooLarge` and
 /// `Invalid` are reported and the turn goes on.
 #[derive(Debug)]
@@ -30,6 +32,8 @@ pub enum LedgerError {
 pub enum ContextError {
     /// Reading the scope's history failed.
     Source(Box<str>),
+    /// The rows of old turns take too much room. Save a fold for them, then build again.
+    HeadTooBig(Box<FoldRequest>),
 }
 
 /// Why a permission was not saved. For the user's screen only: it can quote the user's file.
@@ -93,6 +97,7 @@ impl fmt::Display for ContextError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Source(d) => write!(f, "context could not read its source: {d}"),
+            Self::HeadTooBig(_) => f.write_str("the archive of old turns is too long"),
         }
     }
 }

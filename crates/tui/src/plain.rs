@@ -145,6 +145,8 @@ async fn wait_turn(
                     "  retrying · attempt {attempt} failed ({reason:?}), next in {}s",
                     after.as_secs()
                 ),
+                EventKind::CondenseStart => eprintln!("  condensing older turns…"),
+                EventKind::CondenseEnd => eprintln!("  condensed older turns"),
                 EventKind::Usage(step) => used.add(step.counts),
                 EventKind::Tool(tool) => {
                     end_line(&mut mid_line);

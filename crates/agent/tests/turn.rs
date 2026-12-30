@@ -278,6 +278,56 @@ async fn a_no_ends_the_turn_after_the_other_calls_of_its_step() {
 }
 
 #[tokio::test]
+async fn a_long_archive_is_folded_before_the_turn() {
+    let says = |text: &str| {
+        vec![
+            Ok(Frame::Text(text.into())),
+            Ok(Frame::Done(StopReason::End)),
+        ]
+    };
+    let broken = vec![Err(ModelError::Decode("x".into()))];
+    let none = "(7 older turns, recall by id)";
+    for (folds, scripts, saved, reply) in [
+        (
+            1,
+            vec![says(" a and b "), says("ok")],
+            &["a and b"][..],
+            "ok",
+        ),
+        // No summary is no reason to stop.
+        (1, vec![broken, says("ok")], &[none], "ok"),
+        (
+            3,
+            vec![says("a"), says(" "), says("c"), says("ok")],
+            &["a", none, "c"],
+            "ok",
+        ),
+        (
+            4,
+            vec![says("a"), says("b"), says("c")],
+            &["a", "b", "c"],
+            "[failed: context]",
+        ),
+    ] {
+        let (rig, mut events, mut setup, ledger) = fakes::setup(scripts, false);
+        setup.ctx = Box::new(fakes::FakeContext::folding(folds));
+        let agent = Agent::start_session(rig, setup, &CancellationToken::new());
+        agent.send("hi".to_owned()).unwrap();
+
+        let kinds = turn(&mut events).await;
+        let count = |is: fn(&EventKind) -> bool| kinds.iter().filter(|kind| is(kind)).count();
+        let starts = count(|kind| matches!(kind, EventKind::CondenseStart));
+        let ends = count(|kind| matches!(kind, EventKind::CondenseEnd));
+        assert_eq!((starts, ends), (saved.len(), saved.len()));
+        let folds = std::mem::take(&mut *ledger.folds.lock().unwrap());
+        let texts: Vec<&str> = folds.iter().map(|fold| &*fold.text).collect();
+        assert_eq!(texts, saved);
+        assert_eq!(ledger.contents()[1], reply);
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn an_always_is_asked_once_and_a_failed_save_is_shown() {
     let scripts = vec![call_step("", &["peek", "peek"])];
     let (rig, mut events, setup, _) = fakes::setup(scripts, false);

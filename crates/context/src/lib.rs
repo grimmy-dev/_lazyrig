@@ -1,21 +1,27 @@
-//! What the model sees of a session: old turns as one line each, the last ones in full, then the steps of the
+//! What the model sees of a session: the oldest turns as one summary, old turns as one line each, the last ones in full, then the steps of the
 //! running turn.
 
 use std::{fmt::Write, sync::Arc};
 
 use lazyrig_core::{
     id::ConvId,
-    ledger::Role,
+    ledger::{ArchiveFold, Role},
     prompt::{DIGEST_MARK, Msg, Part, Step, ToolResult},
 };
-use lazyrig_ports::{Context, ContextError};
+use lazyrig_ports::{Context, ContextError, FoldRequest};
 use lazyrig_store::{Line, Session, StoreError};
 
 /// Tells the model how to read ARCHIVE and how to end a reply. It never changes, so a provider can cache it.
 const FORMAT: &str = "## FORMAT
-ARCHIVE: older turns, one per line: <id> <digest>. Get a full turn back with the recall tool.
+ARCHIVE: older turns, one per line: <id> <digest>. <id>…<id> <summary> stands for all turns from the first \
+id to the last. Get a full turn back with the recall tool.
 End every final reply with ¤<what was asked> → <what was done or found>¤ on one line. The user does not see \
 that line.";
+/// Asks for the summary of a fold.
+const FOLD: &str = "Merge these turn digests into one line: what was asked and what was done or found, with \
+                    the files and numbers that still matter.";
+/// Most bytes of a summary in its row.
+const FOLD_MAX: usize = 2 << 10;
 /// Bytes per token, about. Only an estimate, to compare sizes.
 const TOKEN_BYTES: usize = 4;
 /// Stands for a tool result that was dropped.
@@ -33,6 +39,10 @@ pub struct SessionContext {
     limit: usize,
     /// The first one is the format with the archive, then `turns`, then the running turn's steps.
     messages: Vec<Msg>,
+    /// What the oldest turns were folded into.
+    fold: Option<ArchiveFold>,
+    /// The turns with a row of their own, oldest first.
+    archived: Vec<Turn>,
     /// The turns that are sent in full, oldest first. The last one is running.
     turns: Vec<Turn>,
     /// Last line read.
@@ -43,10 +53,10 @@ pub struct SessionContext {
     added: usize,
 }
 
-/// One turn that is sent in full.
+/// One turn.
 struct Turn {
     id: ConvId,
-    /// Its text in the archive, later.
+    /// Its text in the archive.
     row: String,
     /// How many of `messages` it has.
     messages: usize,
@@ -60,6 +70,8 @@ impl SessionContext {
             session,
             limit: limit as usize,
             messages: vec![text(Role::User, FORMAT.to_owned())],
+            fold: None,
+            archived: Vec::new(),
             turns: Vec::new(),
             last: 0,
             prompt: 0,
@@ -113,18 +125,73 @@ impl SessionContext {
         let base = tokens(&self.messages[..1]) + tokens(&self.messages[at..]);
         let first = cut(base, &rows, &full, self.limit / 2);
 
-        let archived: Vec<Turn> = self.turns.drain(..first).collect();
-        let gone: usize = archived.iter().map(|turn| turn.messages).sum();
-        self.messages.drain(1..=gone);
-        if let Msg::User(parts) = &mut self.messages[0]
-            && let Some(Part::Text { text: head }) = parts.first_mut()
-            && !archived.is_empty()
-        {
-            if head.len() == FORMAT.len() {
-                head.push_str("\n## ARCHIVE");
-            }
-            head.extend(archived.iter().map(row_line));
+        if first > 0 {
+            let oldest = self.take_oldest(first);
+            self.archived.extend(oldest);
+            self.write_head();
         }
+    }
+
+    /// Takes the `count` oldest turns out of what is sent in full.
+    fn take_oldest(&mut self, count: usize) -> Vec<Turn> {
+        let oldest: Vec<Turn> = self.turns.drain(..count).collect();
+        let gone: usize = oldest.iter().map(|turn| turn.messages).sum();
+        self.messages.drain(1..=gone);
+        oldest
+    }
+
+    /// Writes the first message: the format, then the archive when there is one.
+    fn write_head(&mut self) {
+        let mut head = FORMAT.to_owned();
+        if self.fold.is_some() || !self.archived.is_empty() {
+            head.push_str("\n## ARCHIVE");
+        }
+        head.extend(self.fold.as_ref().map(fold_line));
+        head.extend(self.archived.iter().map(row_line));
+        self.messages[0] = text(Role::User, head);
+    }
+
+    /// Puts a new fold in the place of its turns. In a new process they are not in the archive yet.
+    fn use_fold(&mut self, fold: ArchiveFold) {
+        if self.fold.as_ref() == Some(&fold) {
+            return;
+        }
+        let end = |turns: &[Turn]| turns.iter().position(|turn| turn.id == fold.upto);
+        if let Some(at) = end(&self.archived) {
+            self.archived.drain(..=at);
+        } else if let Some(at) = end(&self.turns) {
+            // The archive is older than every full turn, so the fold covers all of it.
+            self.archived.clear();
+            self.take_oldest(at + 1);
+        }
+        self.fold = Some(fold);
+        self.write_head();
+    }
+
+    /// The oldest half of the archive, when the archive takes more than half of the limit. An older fold
+    /// counts as one row and goes into the new one.
+    fn to_fold(&self) -> Option<FoldRequest> {
+        if tokens(&self.messages[..1]) <= self.limit / 2 {
+            return None;
+        }
+        let folds = usize::from(self.fold.is_some());
+        let rows = self.archived.len() + folds;
+        // One row alone gets no shorter.
+        if rows < 2 {
+            return None;
+        }
+        let oldest = &self.archived[..rows.div_ceil(2).max(2) - folds];
+        let mut list: String = self.fold.iter().map(fold_line).collect();
+        list.extend(oldest.iter().map(row_line));
+        let fold = self.fold.as_ref();
+        Some(FoldRequest {
+            system: FOLD,
+            rows: text(Role::User, list.trim_start().to_owned()),
+            first: fold.map_or(oldest[0].id, |fold| fold.first),
+            upto: oldest[oldest.len() - 1].id,
+            turns: fold.map_or(0, |fold| fold.turns)
+                + u32::try_from(oldest.len()).unwrap_or(u32::MAX),
+        })
     }
 
     /// In a running turn over the limit, drops the oldest tool results, down to three quarters. Never the last
@@ -163,8 +230,14 @@ impl Context for SessionContext {
             self.last = line.id;
             self.add(line);
         }
+        if let Some(fold) = self.session.fold().map_err(source)? {
+            self.use_fold(fold);
+        }
         self.archive();
-        Ok(())
+        match self.to_fold() {
+            Some(request) => Err(ContextError::HeadTooBig(Box::new(request))),
+            None => Ok(()),
+        }
     }
 
     fn step(&mut self, step: Step) {
@@ -206,6 +279,14 @@ fn cut(base: usize, rows: &[usize], full: &[usize], target: usize) -> usize {
 /// The archive line of a turn, with the line break before it.
 fn row_line(turn: &Turn) -> String {
     format!("\n{} {}", turn.id, turn.row)
+}
+
+/// The archive line of a fold, with the line break before it. The model wrote the text, so it is put on one line.
+fn fold_line(fold: &ArchiveFold) -> String {
+    let words: Vec<&str> = fold.text.split_whitespace().collect();
+    let line = words.join(" ");
+    let line = first_line(&line, FOLD_MAX);
+    format!("\n{}…{} {line}", fold.first, fold.upto)
 }
 
 /// The first line of `text`, at most `max` bytes.
@@ -398,6 +479,75 @@ mod tests {
         ctx.build().unwrap();
         assert!(head(&ctx).starts_with(&rows) && head(&ctx).len() > rows.len());
         assert_eq!(head(&ctx).matches("## ARCHIVE").count(), 1);
+    }
+
+    #[test]
+    fn a_long_archive_is_folded_and_its_turns_stay_folded() {
+        let (_home, session) = session();
+        let mut ctx = SessionContext::new(Arc::clone(&session), 1000);
+        let mut n = 0;
+        // Adds turns with a long digest until the archive is over half of the limit.
+        let mut fill = |ctx: &mut SessionContext| loop {
+            ask(&session, &"q".repeat(1200));
+            reply(&session, "a", Some(&format!("d{n} {}", "x".repeat(280))));
+            n += 1;
+            assert!(n < 50);
+            match ctx.build() {
+                Ok(()) => {}
+                Err(ContextError::HeadTooBig(request)) => return request,
+                Err(err) => panic!("{err}"),
+            }
+        };
+        let save = |request: &FoldRequest, text: &str| {
+            let fold = ArchiveFold {
+                first: request.first,
+                upto: request.upto,
+                turns: request.turns,
+                text: text.into(),
+            };
+            session.save_fold(&fold).unwrap();
+        };
+
+        let request = fill(&mut ctx);
+        let Msg::User(rows) = &request.rows else {
+            panic!("{request:?}");
+        };
+        assert!(
+            matches!(&rows[..], [Part::Text { text }] if text.starts_with("c0000000 d0 ")
+                && text.lines().count() == request.turns as usize)
+        );
+        save(&request, "the\nstart");
+        ctx.build().unwrap();
+        let line = format!("\n## ARCHIVE\nc0000000…{} the start\nc", request.upto);
+        assert!(head(&ctx).starts_with(&line), "{}", head(&ctx));
+        assert!(!head(&ctx).contains(" d0 "));
+
+        // The next fold takes the first one in.
+        let next = fill(&mut ctx);
+        assert_eq!(next.first, request.first);
+        assert!(next.turns > request.turns && next.upto != request.upto);
+        save(&next, "all of it");
+        ctx.build().unwrap();
+        assert_eq!(head(&ctx).matches('…').count(), 1);
+
+        // A new process starts from the fold, also with room for everything.
+        let mut other = SessionContext::new(Arc::clone(&session), 1_000_000);
+        other.build().unwrap();
+        let line = format!("\n## ARCHIVE\nc0000000…{} all of it", next.upto);
+        assert_eq!(head(&other), line);
+        // Two messages for each turn that is not in it.
+        assert_eq!(texts(&other).len(), 2 * (n - next.turns as usize));
+
+        // A fold from elsewhere that goes past the archive leaves no row behind.
+        let last = other.turns.last().unwrap().id;
+        assert!(!ctx.archived.is_empty());
+        ctx.use_fold(ArchiveFold {
+            first: next.first,
+            upto: last,
+            turns: 0,
+            text: "end".into(),
+        });
+        assert_eq!(head(&ctx), format!("\n## ARCHIVE\nc0000000…{last} end"));
     }
 
     #[test]

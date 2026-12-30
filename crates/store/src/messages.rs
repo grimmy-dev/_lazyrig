@@ -2,7 +2,7 @@
 
 use lazyrig_core::{
     id::ConvId,
-    ledger::{NewMessage, Role, ToolRecord, Turn},
+    ledger::{ArchiveFold, NewMessage, Role, ToolRecord, Turn},
 };
 use lazyrig_ports::{Ledger, LedgerError};
 use rusqlite::{ErrorCode, OptionalExtension, params};
@@ -135,6 +135,14 @@ impl Ledger for Session {
             return Err(LedgerError::Invalid("no conv to join".into()));
         }
         Ok(())
+    }
+
+    fn save_fold(&self, fold: &ArchiveFold) -> Result<(), LedgerError> {
+        let closed = self.closed.lock();
+        if *closed {
+            return Err(LedgerError::Invalid("the session is closed".into()));
+        }
+        self.write_fold(fold).map_err(ledger_error)
     }
 }
 

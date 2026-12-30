@@ -5,7 +5,7 @@ messages and never reads the database.
 
 | Call | Does |
 | --- | --- |
-| `build` | at turn start, adds the lines stored since the last turn, drops that turn's steps and archives old turns |
+| `build` | at turn start, adds the lines stored since the last turn, drops that turn's steps and archives old turns; `HeadTooBig` asks for a fold first |
 | `step` | adds a finished model step of the running turn |
 | `feed` | adds the results of that step's tool calls, and trims old ones when the turn gets too long |
 | `messages` | the list to send |
@@ -20,7 +20,9 @@ messages and never reads the database.
 - The archive lives in memory. A new process makes it again from the stored lines; `recall` gives a full turn back.
 - In a running turn over the limit, the oldest tool results lose their text, down to three quarters, never the
   newest. The provider's own count decides, or 4 bytes for a token when it gives none.
-- The archive itself has no limit yet: thousands of turns in one session would still fill the window.
+- When the archive takes more than half of the limit, `build` asks for a fold. The agent lets the model sum up the
+  oldest half and saves that, and one line `<first id>…<last id> <summary>` stands for those turns from then on. The turns
+  stay in the store, so `recall` still finds each one.
 
 ## Test
 

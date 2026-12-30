@@ -12,15 +12,16 @@ use lazyrig_agent::{Adapters, Rig, Setup};
 use lazyrig_core::{
     event::{ApprovalRequest, Event},
     id::{ConvId, ToolId},
-    ledger::{NewMessage, ToolRecord},
+    ledger::{ArchiveFold, NewMessage, ToolRecord},
     prompt::{Frame, Msg, Part, Step, StopReason, ToolCall, ToolDef, ToolResult},
     provider::{Dialect, EntityParams, Generation, ProviderRecord},
     scope::Scope,
     time::{TickId, TickKind, WatchKind},
 };
 use lazyrig_ports::{
-    Clock, Context, ContextError, FrameStream, Ledger, LedgerError, ModelCall, ModelError, Models,
-    NotSaved, PrepareFuture, PreparedCall, Settings, ToolOutput, ToolRunner, Watch,
+    Clock, Context, ContextError, FoldRequest, FrameStream, Ledger, LedgerError, ModelCall,
+    ModelError, Models, NotSaved, PrepareFuture, PreparedCall, Settings, ToolOutput, ToolRunner,
+    Watch,
 };
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -32,6 +33,8 @@ pub const TURN: Duration = Duration::from_millis(1500);
 #[derive(Default)]
 pub struct FakeLedger {
     pub lines: Mutex<Vec<NewMessage>>,
+    /// Every fold that was saved.
+    pub folds: Mutex<Vec<ArchiveFold>>,
 }
 
 impl FakeLedger {
@@ -51,25 +54,52 @@ impl Ledger for FakeLedger {
     fn record_tool(&self, _: ToolRecord<'_>) -> Result<(), LedgerError> {
         Ok(())
     }
+
+    fn save_fold(&self, fold: &ArchiveFold) -> Result<(), LedgerError> {
+        self.folds.lock().unwrap().push(fold.clone());
+        Ok(())
+    }
 }
 
-struct FakeContext(Vec<Msg>);
+/// Asks for `folds` folds before it builds.
+#[derive(Default)]
+pub struct FakeContext {
+    pub folds: usize,
+    messages: Vec<Msg>,
+}
+
+impl FakeContext {
+    pub fn folding(folds: usize) -> Self {
+        let messages = Vec::new();
+        Self { folds, messages }
+    }
+}
 
 impl Context for FakeContext {
     fn build(&mut self) -> Result<(), ContextError> {
-        Ok(())
+        if self.folds == 0 {
+            return Ok(());
+        }
+        self.folds -= 1;
+        Err(ContextError::HeadTooBig(Box::new(FoldRequest {
+            system: FOLD,
+            rows: Msg::User(Vec::new()),
+            first: "c0000000".parse().unwrap(),
+            upto: "c0000006".parse().unwrap(),
+            turns: 7,
+        })))
     }
 
     fn step(&mut self, step: Step) {
-        self.0.push(Msg::Assistant(step.parts));
+        self.messages.push(Msg::Assistant(step.parts));
     }
 
     fn feed(&mut self, results: Vec<ToolResult>) {
-        self.0.push(Msg::Tool(results));
+        self.messages.push(Msg::Tool(results));
     }
 
     fn messages(&self) -> &[Msg] {
-        &self.0
+        &self.messages
     }
 }
 
@@ -85,7 +115,7 @@ struct FakeModels {
 
 impl Models for FakeModels {
     fn send(&self, call: ModelCall<'_>) -> FrameStream<'_> {
-        assert_eq!(call.system, SYSTEM);
+        assert!(call.system == SYSTEM || call.system == FOLD && call.tools.is_empty());
         let script = self.scripts.lock().unwrap().pop_front();
         let script = script.unwrap_or_else(|| match call.messages {
             [.., Msg::Assistant(parts), Msg::Tool(results)] => {
@@ -107,6 +137,8 @@ impl Models for FakeModels {
 
 /// The system prompt of every call. The fake model checks it.
 const SYSTEM: &str = "be brief";
+/// The system prompt of a fold.
+const FOLD: &str = "sum up";
 
 /// Remembers what was allowed, and never saves it.
 #[derive(Default)]
@@ -252,7 +284,7 @@ pub fn setup(
             generation: Generation::default(),
         },
         ledger: Arc::clone(&ledger) as Arc<dyn Ledger>,
-        ctx: Box::new(FakeContext(Vec::new())),
+        ctx: Box::new(FakeContext::folding(0)),
     };
     (rig, rx, setup, ledger)
 }

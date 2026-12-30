@@ -21,6 +21,10 @@ A turn records the user line, streams the model's reply to the frontend as it ar
 reply with its digest and how long the turn ran. Stop, a model error or a dropped stream still end with one assistant line that says why, and one
 `TurnEnd`.
 
+A very long session has a long list of old turns. Before the first model call the turn then lets the model sum up the
+oldest half, at most three times, between a `CondenseStart` and a `CondenseEnd`. With no summary the line only counts the
+turns, and the turn goes on. `--usage` does not count these calls.
+
 When the model calls tools, the turn runs them in order, records each in the ledger, gives the results back and
 calls the model again. It ends when a step has no calls, or after 50 steps. A tool that fails is an answer to
 the model, not the end of the turn.

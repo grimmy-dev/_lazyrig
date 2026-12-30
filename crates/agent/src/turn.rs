@@ -17,7 +17,7 @@ use lazyrig_ports::{
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use crate::worker::Worker;
+use crate::{fold, worker::Worker};
 
 /// Most model calls in one turn, so a model that loops on tools ends.
 const STEPS_MAX: usize = 50;
@@ -91,7 +91,7 @@ fn log_end(status: Status, took: Duration, used: UsageDelta, failure: Option<&Fa
 }
 
 /// How the model part of a turn ended.
-enum Outcome {
+pub(crate) enum Outcome {
     /// The model finished.
     Done,
     /// The model stopped with no whole reply.
@@ -185,10 +185,6 @@ enum StepEnd {
 /// Call the model until it stops asking for tools. Fills `reply` and writes nothing to the ledger but
 /// the tool calls; `finish` writes the reply.
 async fn call_model(w: &mut Worker, cancel: &CancellationToken, reply: &mut Reply) -> Outcome {
-    if let Err(err) = w.ctx.build() {
-        let detail = err.to_string().into();
-        return Outcome::Failed(Failure::Context { detail });
-    }
     // Read once, so a config reload does not change a running turn.
     let provider = w.params.provider.clone();
     let enabled = w.rig.adapters.settings.providers();
@@ -196,6 +192,9 @@ async fn call_model(w: &mut Worker, cancel: &CancellationToken, reply: &mut Repl
         return Outcome::Failed(Failure::NoProvider { provider });
     };
     let system = w.rig.adapters.settings.system();
+    if let Err(outcome) = fold::build(w, record, cancel).await {
+        return outcome;
+    }
 
     for _ in 0..STEPS_MAX {
         let mut step = Step::default();
@@ -410,7 +409,7 @@ async fn ask_user(
 }
 
 /// Wait for `work`, unless the turn stops first.
-async fn or_stop<T>(
+pub(crate) async fn or_stop<T>(
     cancel: &CancellationToken,
     work: impl Future<Output = T>,
 ) -> Result<T, Outcome> {

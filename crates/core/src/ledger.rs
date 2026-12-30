@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::{prompt::UsageDelta, provider::ProviderName};
+use crate::{id::ConvId, prompt::UsageDelta, provider::ProviderName};
 
 /// Who wrote a ledger line.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -31,6 +31,19 @@ pub struct Usage {
     pub model: Arc<str>,
     /// Counts summed over the turn.
     pub counts: UsageDelta,
+}
+
+/// One summary that stands for the oldest turns of a session.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ArchiveFold {
+    /// The oldest turn in it.
+    pub first: ConvId,
+    /// The newest turn in it.
+    pub upto: ConvId,
+    /// How many turns it stands for.
+    pub turns: u32,
+    /// What they were about.
+    pub text: Box<str>,
 }
 
 /// One finished tool call to record.
