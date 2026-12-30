@@ -6,25 +6,57 @@ I want to get better at Rust and understand agent orchestration end to end, from
 
 ## Status
 
-Early. Two crates are done:
+Early, and it works as a line tool: `lazyrig --plain` runs a whole session in the terminal. The full-screen view comes
+last.
 
-- [`disk`](crates/disk/README.md): home and project paths, crash-safe writes, the OS trash, the
-  temp-file sweep, and the read, edit, walk and search behind the file tools.
-- [`ticker`](crates/ticker/README.md): elapsed time for every running thing, and the hard and stale
-  timers that fire a task's cancel token.
+What works now:
 
-[`core`](crates/core/README.md) and [`ports`](crates/ports/README.md) hold only what those two need so
-far. Next is a thin path through the whole stack: one prompt in, one model reply out, stored.
+- A chat with any provider that speaks the OpenAI chat completions format. I use it with Gemini.
+- Eight tools: read, list, search, edit, write and delete files, run shell commands, and recall an old turn.
+- A question before anything outside the project, private or risky. "Always" remembers the answer for the project.
+- Sessions that are saved as they go, and that `-r` goes on with.
+- Long sessions: old turns shrink to one line each, and the oldest ones to one summary.
+
+What comes next: web pages, todos and memory for the model, skills, subagents, MCP servers, then the full-screen view.
 
 ## Layout
 
 ```
-core      types, no I/O
-ports     traits over core
-store, config, tools, mcp   adapters; each calls disk for file mechanics
-binary    wiring
-disk      beside the adapters: stateless file functions over std
+core                                types, no I/O
+ports                               traits over core
+agent                               the turn engine, calls ports only
+store config context providers      adapters behind the ports
+auth tools ticker
+tui                                 the screens, plain for now
+lazyrig                             the binary, the one place that names every adapter
+disk                                file functions that the adapters share
 ```
+
+Each crate has a README with its rules.
+
+## Use
+
+Declare a provider and a model in `~/.lazyrig/init.lua`:
+
+```lua
+providers.gemini = {
+  dialect = "chat-completions",
+  base_url = "https://generativelanguage.googleapis.com/v1beta/openai",
+}
+
+model = "gemini/gemini-3.1-flash-lite"
+```
+
+Then save its key in the OS keyring, and start in a project folder:
+
+```sh
+lazyrig key set gemini
+lazyrig --plain
+```
+
+[`crates/lazyrig`](crates/lazyrig/README.md) has the flags, the exit codes and the log.
+[`crates/tools`](crates/tools/README.md) says what the model can do and when it asks. There is no sandbox: a command
+that you allow can do what you can.
 
 ## Build
 
@@ -32,7 +64,7 @@ Unix only (Linux, macOS). You need `rustup` and a C compiler, which builds the b
 the Rust compiler and rustup picks it up.
 
 ```sh
-cargo build
+cargo install --path crates/lazyrig
 cargo test
 cargo clippy --all-targets
 cargo fmt --check
