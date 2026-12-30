@@ -63,7 +63,14 @@ async fn run(started: Instant) -> ExitCode {
             eprintln!("only --plain is built yet");
             2
         }
-        (None, Ok(project)) => chat(project, cli.resume.flatten(), cli.usage, started).await,
+        (None, Ok(project)) => {
+            let options = plain::Options {
+                header: String::new(),
+                usage: cli.usage,
+                yes: cli.yes,
+            };
+            chat(project, cli.resume.flatten(), options, started).await
+        }
         (None, Err(e)) => refuse(e, 2),
     };
 
@@ -103,7 +110,12 @@ async fn run_command(command: Command, home: &Path) -> u8 {
 }
 
 /// A plain session, new or resumed, from boot to close. Gives the exit code.
-async fn chat(project: &Project, resume: Option<SessionId>, usage: bool, started: Instant) -> u8 {
+async fn chat(
+    project: &Project,
+    resume: Option<SessionId>,
+    mut options: plain::Options,
+    started: Instant,
+) -> u8 {
     let root = CancellationToken::new();
     let boot::Booted {
         agent,
@@ -118,7 +130,7 @@ async fn chat(project: &Project, resume: Option<SessionId>, usage: bool, started
     let control = tokio::spawn(control::run(agent, commands_rx));
 
     // `commands` moves in; its drop on return is what ends the control loop.
-    let options = plain::Options { header, usage };
+    options.header = header;
     let end = plain::run(&options, commands, events).await;
 
     match control.await {

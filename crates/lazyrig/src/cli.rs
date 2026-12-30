@@ -6,6 +6,7 @@ use lazyrig_store::SessionId;
 /// lazyrig's flags.
 #[derive(clap::Parser)]
 #[command(version, about)]
+#[expect(clippy::struct_excessive_bools, reason = "one for each flag")]
 pub(crate) struct Cli {
     /// Line frontend: one stdin line per turn, the reply on stdout.
     #[arg(long)]
@@ -19,6 +20,10 @@ pub(crate) struct Cli {
     /// Show the tokens of each turn.
     #[arg(short, long, requires = "plain")]
     pub usage: bool,
+
+    /// Allow every tool call without a question, dangerous ones too.
+    #[arg(long, requires = "plain")]
+    pub yes: bool,
 
     /// Write more detail to the log.
     #[arg(long, global = true)]

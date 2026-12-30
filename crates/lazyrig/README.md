@@ -42,6 +42,10 @@ The model can read and change files of the current project and run commands; [`t
 limits and says when it asks. Rules of the project go in its `AGENTS.md`; [`config`](../config/README.md) says where. Add `-u` to see
 the tokens of each turn, tool steps included.
 
+In a script the input is a pipe, so a question goes to your terminal. In CI there is none, and the call is refused.
+`--yes` allows every call without asking, also `rm` and `git push`. Use it only where you can lose everything that
+your user can reach, such as a container.
+
 `key set` also reads a key from a pipe. It asks the provider first and saves nothing when the key is refused.
 With no answer, such as offline, it says so and saves the key.
 

@@ -272,6 +272,7 @@ mod tests {
         let options = plain::Options {
             header,
             usage: true,
+            yes: false,
         };
         let (commands, commands_rx) = mpsc::channel(4);
         let control = tokio::spawn(control::run(agent, commands_rx));
@@ -282,7 +283,7 @@ mod tests {
             commands,
             events,
             &b"first question\nsecond question\n"[..],
-            false,
+            plain::Answers::Terminal(|| Err(std::io::ErrorKind::NotFound.into())),
             &mut out,
         )
         .await;

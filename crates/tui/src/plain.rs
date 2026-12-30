@@ -1,6 +1,10 @@
 //! The line frontend: lines in on stdin, model text out on stdout, everything else on stderr.
 
-use std::{borrow::Cow, io::IsTerminal, time::Duration};
+use std::{
+    borrow::Cow,
+    io::{self, IsTerminal},
+    time::Duration,
+};
 
 use lazyrig_core::{
     event::{
@@ -10,6 +14,7 @@ use lazyrig_core::{
     status::Status,
 };
 use tokio::{
+    fs::File,
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, Lines},
     select,
     signal::ctrl_c,
@@ -25,6 +30,21 @@ pub struct Options {
     pub header: String,
     /// Add each turn's tokens to its footer.
     pub usage: bool,
+    /// Allow every call without waiting for an answer.
+    pub yes: bool,
+}
+
+/// Input that answers are read from.
+pub type Terminal = Box<dyn AsyncBufRead + Unpin + Send>;
+
+/// Who answers a question.
+#[derive(Clone, Copy, Debug)]
+pub enum Answers {
+    /// The user, who types the input too. Only then a prompt is shown.
+    Input,
+    /// Somebody else than the input, which is a pipe: it must never answer. Opened at the first question.
+    /// An error means that nobody is there.
+    Terminal(fn() -> io::Result<Terminal>),
 }
 
 /// How a plain session ended. The binary picks the exit code from it.
@@ -43,23 +63,35 @@ pub async fn run(
     events: mpsc::Receiver<Event>,
 ) -> PlainEnd {
     let input = BufReader::new(tokio::io::stdin());
-    let tty = std::io::stdin().is_terminal();
-    run_on(options, commands, events, input, tty, tokio::io::stdout()).await
+    let answers = if std::io::stdin().is_terminal() {
+        Answers::Input
+    } else {
+        Answers::Terminal(open_terminal)
+    };
+    let out = tokio::io::stdout();
+    run_on(options, commands, events, input, answers, out).await
 }
 
-/// [`run`] on any input and output, so a test needs no process. `tty` says that a user types the input:
-/// only then it shows prompts and takes answers from it.
+/// The terminal lazyrig was started from. A job with none, as in CI, cannot open it.
+fn open_terminal() -> io::Result<Terminal> {
+    let terminal = std::fs::File::open("/dev/tty")?;
+    Ok(Box::new(BufReader::new(File::from_std(terminal))))
+}
+
+/// [`run`] on any input and output, so a test needs no process.
 pub async fn run_on(
     options: &Options,
     commands: mpsc::Sender<Command>,
     mut events: mpsc::Receiver<Event>,
     input: impl AsyncBufRead + Unpin,
-    tty: bool,
+    answers: Answers,
     mut out: impl AsyncWrite + Unpin,
 ) -> PlainEnd {
     eprintln!("{}", options.header);
     let mut lines = input.lines();
     let mut end = PlainEnd::default();
+    let tty = matches!(answers, Answers::Input);
+    let mut answers = Source::new(answers);
 
     loop {
         // A pipe gets no prompt, so a log holds no noise.
@@ -86,8 +118,12 @@ pub async fn run_on(
             Ok(None) | Err(_) => break,
         }
 
-        let answers = tty.then_some(&mut lines);
-        match wait_turn(options, &commands, &mut events, answers, &mut out).await {
+        let mut asker = Asker {
+            yes: options.yes,
+            input: &mut lines,
+            source: &mut answers,
+        };
+        match wait_turn(options, &commands, &mut events, &mut asker, &mut out).await {
             None => break,
             Some(turn) => {
                 end.last_failed = turn.failed;
@@ -108,13 +144,92 @@ struct TurnDone {
     interrupted: bool,
 }
 
-/// Print the turn's events until `TurnEnd`. `None` when the agent is gone. With no `answers` to read from,
-/// every question stays unattended.
+/// [`Answers`], opened when needed and then kept.
+enum Source {
+    Input,
+    Unopened(fn() -> io::Result<Terminal>),
+    Terminal(Lines<Terminal>),
+    Nobody,
+}
+
+impl Source {
+    fn new(answers: Answers) -> Self {
+        match answers {
+            Answers::Input => Self::Input,
+            Answers::Terminal(open) => Self::Unopened(open),
+        }
+    }
+}
+
+/// Puts questions to the user.
+struct Asker<'a, I> {
+    yes: bool,
+    input: &'a mut Lines<I>,
+    source: &'a mut Source,
+}
+
+impl<I: AsyncBufRead + Unpin> Asker<'_, I> {
+    /// The next typed line. The outer `None` means that nobody is there.
+    async fn line(&mut self) -> Option<io::Result<Option<String>>> {
+        match self.source {
+            Source::Input => Some(self.input.next_line().await),
+            Source::Terminal(lines) => Some(lines.next_line().await),
+            Source::Nobody | Source::Unopened(_) => None,
+        }
+    }
+
+    /// Show what a call wants and read the answer. Only `y`, `yes` and an offered `a` or `always` allow it.
+    async fn ask(&mut self, request: &ApprovalRequest) -> Answer {
+        eprint!("{}", question(request));
+        if self.yes {
+            eprintln!("  allowed by --yes");
+            return Answer::Yes;
+        }
+        if let Source::Unopened(open) = self.source {
+            *self.source = match open() {
+                Ok(input) => Source::Terminal(input.lines()),
+                Err(e) => {
+                    eprintln!("  no terminal: {e}");
+                    Source::Nobody
+                }
+            };
+        }
+        if matches!(self.source, Source::Nobody) {
+            eprintln!("  not allowed: nobody can answer here, --yes allows every call");
+            return Answer::Unattended;
+        }
+        let choices = match request.always {
+            Some(_) => "y/N/always",
+            None => "y/N",
+        };
+        eprint!("  allow? [{choices}] ");
+        let line = match self.line().await {
+            None => return Answer::Unattended,
+            Some(Err(e)) => {
+                eprintln!("\n  not allowed: cannot read the answer: {e}");
+                return Answer::No;
+            }
+            Some(Ok(None)) => {
+                // Ctrl-D leaves the cursor on the question's line.
+                eprintln!();
+                return Answer::No;
+            }
+            Some(Ok(Some(line))) => line,
+        };
+        match line.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => Answer::Yes,
+            "a" | "always" if request.always.is_some() => Answer::Always,
+            _ => Answer::No,
+        }
+    }
+}
+
+/// Print the turn's events until `TurnEnd`. `None` when the agent is gone.
 async fn wait_turn(
     options: &Options,
     commands: &mpsc::Sender<Command>,
     events: &mut mpsc::Receiver<Event>,
-    mut answers: Option<&mut Lines<impl AsyncBufRead + Unpin>>,
+    asker: &mut Asker<'_, impl AsyncBufRead + Unpin>,
     out: &mut (impl AsyncWrite + Unpin),
 ) -> Option<TurnDone> {
     let mut wrote = false;
@@ -171,7 +286,7 @@ async fn wait_turn(
                             interrupted = true;
                             Command::Stop
                         }
-                        answer = ask(&request, answers.as_deref_mut()) => Command::Answer(answer),
+                        answer = asker.ask(&request) => Command::Answer(answer),
                     };
                     let _ = commands.send(command).await;
                 }
@@ -197,40 +312,6 @@ fn end_line(mid_line: &mut bool) {
         eprintln!();
     }
     *mid_line = false;
-}
-
-/// Show what a call wants and read the answer. Only `y`, `yes` and an offered `a` or `always` allow it.
-async fn ask(
-    request: &ApprovalRequest,
-    answers: Option<&mut Lines<impl AsyncBufRead + Unpin>>,
-) -> Answer {
-    eprint!("{}", question(request));
-    let Some(answers) = answers else {
-        eprintln!("  not allowed: the input is not a terminal, so nobody can answer");
-        return Answer::Unattended;
-    };
-    let choices = match request.always {
-        Some(_) => "y/N/always",
-        None => "y/N",
-    };
-    eprint!("  allow? [{choices}] ");
-    let line = match answers.next_line().await {
-        Ok(line) => line,
-        Err(e) => {
-            eprintln!("\n  not allowed: cannot read the answer: {e}");
-            return Answer::No;
-        }
-    };
-    let Some(line) = line else {
-        // Ctrl-D leaves the cursor on the question's line.
-        eprintln!();
-        return Answer::No;
-    };
-    match line.trim().to_ascii_lowercase().as_str() {
-        "y" | "yes" => Answer::Yes,
-        "a" | "always" if request.always.is_some() => Answer::Always,
-        _ => Answer::No,
-    }
 }
 
 /// What a call wants, and the lines it would change.
@@ -351,7 +432,12 @@ mod tests {
     use super::*;
 
     /// The commands of one turn that asks one question, with `input` after the user line.
-    async fn commands_after(input: &str, tty: bool, always: bool) -> Vec<Command> {
+    async fn commands_after(
+        input: &str,
+        answers: Answers,
+        yes: bool,
+        always: bool,
+    ) -> Vec<Command> {
         let (commands, mut sent) = mpsc::channel(8);
         let (events_tx, events) = mpsc::channel(8);
         let request = ApprovalRequest {
@@ -378,6 +464,7 @@ mod tests {
         let options = Options {
             header: String::new(),
             usage: false,
+            yes,
         };
         let input = format!("hi\n{input}");
         run_on(
@@ -385,7 +472,7 @@ mod tests {
             commands,
             events,
             input.as_bytes(),
-            tty,
+            answers,
             Vec::new(),
         )
         .await;
@@ -412,7 +499,7 @@ mod tests {
             ("Always\n", true, Always),
             ("always\n", false, No),
         ] {
-            let got = commands_after(input, true, offered).await;
+            let got = commands_after(input, Answers::Input, false, offered).await;
             let [Command::Send { .. }, Command::Answer(answer)] = &got[..] else {
                 panic!("{input:?}: {got:?}");
             };
@@ -421,17 +508,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pipe_never_answers() {
-        let got = commands_after("y\n", false, true).await;
-        let [
-            Command::Send { .. },
-            Command::Answer(Answer::Unattended),
-            Command::Send { text },
-        ] = &got[..]
-        else {
-            panic!("{got:?}");
-        };
-        assert_eq!(text, "y");
+    async fn a_pipe_never_answers_but_a_terminal_or_the_flag_does() {
+        let nobody = || Err(io::ErrorKind::NotFound.into());
+        let user = || -> io::Result<Terminal> { Ok(Box::new(&b"always\n"[..])) };
+        for (open, yes, want) in [
+            (
+                nobody as fn() -> io::Result<Terminal>,
+                false,
+                Answer::Unattended,
+            ),
+            (user, false, Answer::Always),
+            // Nothing is remembered that nobody chose.
+            (user, true, Answer::Yes),
+        ] {
+            let got = commands_after("n\n", Answers::Terminal(open), yes, true).await;
+            let [
+                Command::Send { .. },
+                Command::Answer(answer),
+                Command::Send { text },
+            ] = &got[..]
+            else {
+                panic!("{got:?}");
+            };
+            assert_eq!((*answer, text.as_str()), (want, "n"));
+        }
     }
 
     #[test]
