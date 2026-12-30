@@ -278,6 +278,26 @@ async fn a_no_ends_the_turn_after_the_other_calls_of_its_step() {
 }
 
 #[tokio::test]
+async fn an_always_is_asked_once_and_a_failed_save_is_shown() {
+    let scripts = vec![call_step("", &["peek", "peek"])];
+    let (rig, mut events, setup, _) = fakes::setup(scripts, false);
+    let agent = Agent::start_session(rig, setup, &CancellationToken::new());
+    agent.send("hi".to_owned()).unwrap();
+    question(&mut events).await;
+    agent.answer(Answer::Always);
+
+    let kinds = turn(&mut events).await;
+    let ran = kinds
+        .iter()
+        .filter(|kind| matches!(kind, EventKind::Tool(tool) if !tool.failed));
+    assert_eq!(ran.count(), 2);
+    let count = |is: fn(&EventKind) -> bool| kinds.iter().filter(|kind| is(kind)).count();
+    assert_eq!(count(|kind| matches!(kind, EventKind::Approval(_))), 0);
+    assert_eq!(count(|kind| matches!(kind, EventKind::NotSaved(_))), 1);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_stop_ends_the_question_and_a_late_yes_opens_nothing() {
     let scripts = vec![call_step("", &["peek"]), call_step("", &["peek"])];
     let (rig, mut events, setup, ledger) = fakes::setup(scripts, false);

@@ -31,11 +31,12 @@ pub(crate) struct Booted {
     pub session: Arc<Session>,
 }
 
-/// Read the config in `home`, with the instructions for `project` when there is one. Its warnings go to stderr.
+/// Read the config in `home`, with the instructions and permissions of `project` when there is one. Its warnings
+/// go to stderr.
 ///
 /// # Errors
 /// Fails when the config cannot be read.
-pub(crate) fn config(home: &Path, project: Option<&Path>) -> anyhow::Result<Config> {
+pub(crate) fn config(home: &Path, project: Option<&Project>) -> anyhow::Result<Config> {
     let config = Config::load(home, project)?;
     for warning in config.warnings() {
         eprintln!("config: {warning}");
@@ -56,7 +57,7 @@ pub(crate) fn boot(
     started: Instant,
 ) -> anyhow::Result<Booted> {
     let before = started.elapsed();
-    let config = config(&project.home, Some(&project.dir))?;
+    let config = config(&project.home, Some(project))?;
     let Defaults::Ready(params) = config.defaults().clone() else {
         bail!(
             "no model is set. Declare a provider and a model in {}:\n\n  \
@@ -238,18 +239,18 @@ mod tests {
             server.uri()
         );
         fs::write(home.path().join(INIT_FILE), init).unwrap();
-        let config = Config::load(home.path(), Some(home.path())).unwrap();
+        let project = Project {
+            home: home.path().to_path_buf(),
+            dir: home.path().to_path_buf(),
+            key: "p-1".into(),
+        };
+        let config = Config::load(home.path(), Some(&project)).unwrap();
         let Defaults::Ready(params) = config.defaults().clone() else {
             panic!("{:?}", config.warnings());
         };
         let client = Client::new(Arc::new(OneKey), Retry::default()).unwrap();
         let root = CancellationToken::new();
-        let store = Store::open(&Project {
-            home: home.path().to_path_buf(),
-            dir: home.path().to_path_buf(),
-            key: "p-1".into(),
-        })
-        .unwrap();
+        let store = Store::open(&project).unwrap();
         let session = Arc::new(store.new_session(&params).unwrap());
         let clock: Arc<dyn Clock> = Arc::new(Ticker::new(Timeouts::default));
         let adapters = Adapters {

@@ -1,8 +1,10 @@
-//! The user's lua settings, checked and typed, and the project's instructions for the model. A bad value costs one warning and that value, never the session.
+//! The user's lua settings, checked and typed, what they allowed for good, and the project's instructions for the
+//! model. A bad value costs one warning and that value, never the session.
 
 mod add;
 mod eval;
 mod instructions;
+mod permissions;
 mod sections;
 
 use std::{
@@ -12,9 +14,11 @@ use std::{
 };
 
 use lazyrig_core::provider::ProviderRecord;
-use lazyrig_ports::Settings;
+use lazyrig_disk::paths::Project;
+use lazyrig_ports::{NotSaved, Settings};
 
 pub use add::{AddError, NewProvider, add_provider};
+use permissions::Permissions;
 use sections::Sections;
 pub use sections::{Defaults, Limits};
 
@@ -37,19 +41,22 @@ pub struct Config {
     defaults: Defaults,
     limits: Limits,
     system: Arc<str>,
+    /// `None` without a project.
+    permissions: Option<Permissions>,
     warnings: Vec<String>,
 }
 
 impl Config {
-    /// Reads `init.lua` in `home`. A missing file gives empty settings. With a `project`, a canonical path, it
-    /// also reads the instructions for the model; without one the system prompt is empty.
+    /// Reads `init.lua` in `home`. A missing file gives empty settings. With a `project` it also
+    /// reads the instructions for the model and the lasting permissions; without one both are empty.
     ///
     /// # Errors
     /// [`ConfigError`] when `init.lua` exists but cannot be read as UTF-8 text.
-    pub fn load(home: &Path, project: Option<&Path>) -> Result<Self, ConfigError> {
+    pub fn load(home: &Path, project: Option<&Project>) -> Result<Self, ConfigError> {
         let mut config = Self::parse(&read_init(home)?);
-        if let Some(dir) = project {
-            config.system = instructions::system(dir, &mut config.warnings).into();
+        if let Some(project) = project {
+            config.system = instructions::system(&project.dir, &mut config.warnings).into();
+            config.permissions = Some(Permissions::load(&project.data(), &mut config.warnings));
         }
         Ok(config)
     }
@@ -69,6 +76,7 @@ impl Config {
             defaults: sections.defaults,
             limits: sections.limits,
             system: Arc::default(),
+            permissions: None,
             warnings,
         }
     }
@@ -99,6 +107,18 @@ impl Settings for Config {
 
     fn system(&self) -> Arc<str> {
         Arc::clone(&self.system)
+    }
+
+    fn is_allowed(&self, tool: &str, arg: &str) -> bool {
+        let permissions = self.permissions.as_ref();
+        permissions.is_some_and(|permissions| permissions.allow(tool, arg))
+    }
+
+    fn remember(&self, tool: &str, arg: &str) -> Result<(), NotSaved> {
+        match &self.permissions {
+            Some(permissions) => permissions.remember(tool, arg),
+            None => Err(NotSaved("there is no project".into())),
+        }
     }
 }
 

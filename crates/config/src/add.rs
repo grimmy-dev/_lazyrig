@@ -1,6 +1,6 @@
 //! Adds a provider block to `init.lua`. The block goes at the end; no line the user wrote changes.
 
-use std::path::Path;
+use std::{fmt::Write, path::Path};
 
 use lazyrig_core::provider::{Dialect, ProviderName, ProviderRecord};
 use lazyrig_disk::write;
@@ -122,10 +122,21 @@ fn run(text: &str, name: &ProviderName) -> Result<(Sections, bool), AddError> {
 }
 
 /// `text` as a lua string literal. Lua is code, so nothing in `text` may end the string.
-/// Every field is checked first, so none holds a line break.
-fn lua_string(text: &str) -> String {
-    let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("\"{escaped}\"")
+pub(crate) fn lua_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '\\' | '"' => out.extend(['\\', c]),
+            // Three digits, so a digit after it is not taken in.
+            c if c.is_ascii_control() => {
+                let _ = write!(out, "\\{:03}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 #[cfg(test)]

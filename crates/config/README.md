@@ -1,9 +1,9 @@
 # lazyrig-config
 
-The user's lua settings, checked and typed, and the project's instructions for the model. It implements the `Settings`
+The user's lua settings, checked and typed, what they allowed for good, and the project's instructions for the model. It implements the `Settings`
 port, so the agent reads provider records and a system prompt and never sees lua or a file.
 
-The settings are one file, `$ROOT/init.lua`, read once at start:
+The settings are in `$ROOT/init.lua`, read once at start:
 
 ```lua
 providers.gemini = {
@@ -25,6 +25,25 @@ model = "gemini/gemini-3.1-flash-lite"
 lazyrig does not know a model's window yet. For one under 200k, set the limit to about three quarters of it.
 
 Keys never go in this file.
+
+## Lasting permissions
+
+An "always" adds one line to `$ROOT/projects/<project>/lua/permissions.lua`:
+
+```lua
+return {
+  ["shell"] = {
+    "make build",
+  },
+}
+```
+
+- The line covers exactly that call. You can widen it by hand: `cargo test *`. A `*` never stands for
+  ``; & | ` $ ( ) < >`` or a line break, so `git *` does not allow `git log; rm x`. Write `\\*` in the file for a real star.
+- A dangerous call asks each time, whatever the file says. [`tools`](../tools/README.md) decides which ones.
+- Your edits count from the next start or the next "always". Comments other than the first ones are lost then.
+- A file with a mistake is never overwritten. The new line then counts until you quit.
+- Remove a line to be asked again.
 
 ## Instructions for the model
 
@@ -52,9 +71,9 @@ it was.
 | bad provider block | that block is skipped, one warning with the key path |
 | bad `model` | no model is set, one warning |
 | bad limit | the default counts, one warning |
-| bad limit | the default counts, one warning |
 | unknown key | one warning |
 | `init.lua` unreadable or not UTF-8 | `Config::load` fails |
+| `permissions.lua` broken | it allows nothing, one warning; a bad line alone is skipped |
 | `AGENTS.md` unreadable, too large or a wrong link | it is not used, one warning |
 
 A warning names keys and types, never a value, because `os.getenv` can put a secret in any value. The one

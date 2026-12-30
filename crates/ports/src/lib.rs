@@ -12,7 +12,7 @@ mod tools;
 pub use clock::{Clock, Watch};
 pub use context::Context;
 pub use credentials::{CredentialSource, Credentials, KeyFuture};
-pub use error::{ContextError, LedgerError, ModelError};
+pub use error::{ContextError, LedgerError, ModelError, NotSaved};
 pub use ledger::Ledger;
 pub use models::{FrameStream, ModelCall, Models};
 pub use settings::Settings;

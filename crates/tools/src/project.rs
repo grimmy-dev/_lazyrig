@@ -19,15 +19,18 @@ pub(crate) struct Place {
     pub(crate) real: PathBuf,
     /// Why the user must allow it. `None` for a plain project file.
     pub(crate) why: Option<Box<str>>,
+    /// It asks each time, so an "always" is not offered.
+    pub(crate) each_time: bool,
 }
 
 impl Place {
-    /// The same place, with one more reason to ask.
+    /// The same place, with one more reason to ask. The reason is this call and not the path, so it asks each time.
     pub(crate) fn because(mut self, more: &str) -> Self {
         self.why = Some(match self.why {
             None => more.into(),
             Some(why) => format!("{why}, {more}").into(),
         });
+        self.each_time = true;
         self
     }
 }
@@ -80,7 +83,11 @@ fn rate(root: &Path, real: PathBuf) -> Place {
         Err(_) => Some("outside the project".into()),
         Ok(inside) => is_private(inside).then(|| "hidden or secret".into()),
     };
-    Place { real, why }
+    Place {
+        real,
+        why,
+        each_time: false,
+    }
 }
 
 /// The path is hidden, or its name looks like it holds a key or a password.

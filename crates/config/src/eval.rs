@@ -1,4 +1,4 @@
-//! Runs `init.lua` in a small sandbox. Knows lua and its limits, not what a key means.
+//! Runs a settings file in a small sandbox. Knows lua and its limits, not what a key means.
 
 use mlua::{Error, HookTriggers, Lua, LuaOptions, StdLib, Table, Value, VmState, chunk::ChunkMode};
 
@@ -28,13 +28,32 @@ pub(crate) fn run<R>(
     text: &str,
     build: impl FnOnce(&Table) -> mlua::Result<R>,
 ) -> Result<R, String> {
-    exec(text)
-        .and_then(|(_lua, env)| build(&env))
-        .map_err(|e| describe(&e))
+    exec(INIT_FILE, text)
+        .and_then(|(_lua, env, returned)| {
+            if returned.is_nil() {
+                build(&env)
+            } else {
+                Err(Error::runtime(
+                    "returns a value; set globals instead, such as `model = \"...\"`",
+                ))
+            }
+        })
+        .map_err(|e| describe(INIT_FILE, &e))
 }
 
-/// The globals `text` set, and the state they live in.
-fn exec(text: &str) -> mlua::Result<(Lua, Table)> {
+/// Like [`run`], for the value that the file `name` returns.
+pub(crate) fn returned<R>(
+    name: &str,
+    text: &str,
+    build: impl FnOnce(Value) -> mlua::Result<R>,
+) -> Result<R, String> {
+    exec(name, text)
+        .and_then(|(_lua, _, returned)| build(returned))
+        .map_err(|e| describe(name, &e))
+}
+
+/// The globals that `text` set, what it returned, and the state they live in.
+fn exec(name: &str, text: &str) -> mlua::Result<(Lua, Table, Value)> {
     let libs = StdLib::STRING | StdLib::TABLE | StdLib::MATH | StdLib::OS;
     let lua = Lua::new_with(libs, LuaOptions::default())?;
     lua.set_memory_limit(MEMORY_MAX)?;
@@ -54,18 +73,12 @@ fn exec(text: &str) -> mlua::Result<(Lua, Table)> {
 
     let returned: Value = lua
         .load(text)
-        .set_name(format!("@{INIT_FILE}"))
+        .set_name(format!("@{name}"))
         .set_mode(ChunkMode::Text)
         .set_environment(env.clone())
         .into_function()?
         .call(())?;
-    if returned.is_nil() {
-        Ok((lua, env))
-    } else {
-        Err(Error::runtime(
-            "returns a value; set globals instead, such as `model = \"...\"`",
-        ))
-    }
+    Ok((lua, env, returned))
 }
 
 /// A table with only the allowed globals.
@@ -83,10 +96,10 @@ fn allowed(lua: &Lua) -> mlua::Result<Table> {
     Ok(base)
 }
 
-/// The first line of a lua error, starting with the file name.
-fn describe(err: &Error) -> String {
+/// The first line of a lua error, starting with `name`, the file.
+fn describe(name: &str, err: &Error) -> String {
     let message = match err {
-        Error::CallbackError { cause, .. } => return describe(cause),
+        Error::CallbackError { cause, .. } => return describe(name, cause),
         Error::SyntaxError { message, .. }
         | Error::RuntimeError(message)
         | Error::MemoryError(message) => message.clone(),
@@ -100,10 +113,10 @@ fn describe(err: &Error) -> String {
         .filter(|c| !c.is_control())
         .take(ERROR_MAX)
         .collect();
-    if line.starts_with(INIT_FILE) {
+    if line.starts_with(name) {
         line
     } else {
-        format!("{INIT_FILE}: {line}")
+        format!("{name}: {line}")
     }
 }
 

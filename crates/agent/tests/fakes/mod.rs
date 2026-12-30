@@ -20,7 +20,7 @@ use lazyrig_core::{
 };
 use lazyrig_ports::{
     Clock, Context, ContextError, FrameStream, Ledger, LedgerError, ModelCall, ModelError, Models,
-    PrepareFuture, PreparedCall, Settings, ToolOutput, ToolRunner, Watch,
+    NotSaved, PrepareFuture, PreparedCall, Settings, ToolOutput, ToolRunner, Watch,
 };
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -108,11 +108,22 @@ impl Models for FakeModels {
 /// The system prompt of every call. The fake model checks it.
 const SYSTEM: &str = "be brief";
 
-struct FakeSettings;
+/// Remembers what was allowed, and never saves it.
+#[derive(Default)]
+struct FakeSettings(Mutex<Vec<String>>);
 
 impl Settings for FakeSettings {
     fn system(&self) -> Arc<str> {
         SYSTEM.into()
+    }
+
+    fn is_allowed(&self, tool: &str, arg: &str) -> bool {
+        self.0.lock().unwrap().contains(&format!("{tool} {arg}"))
+    }
+
+    fn remember(&self, tool: &str, arg: &str) -> Result<(), NotSaved> {
+        self.0.lock().unwrap().push(format!("{tool} {arg}"));
+        Err(NotSaved("no disk".into()))
     }
 
     fn providers(&self) -> Arc<[ProviderRecord]> {
@@ -163,6 +174,7 @@ impl ToolRunner for FakeTools {
                     target: ".env".into(),
                     why: "secret".into(),
                     change: None,
+                    always: Some(".env".into()),
                 }),
                 run: Box::pin(async {
                     if &*call.name == "save" {
@@ -225,7 +237,7 @@ pub fn setup(
                 scripts: Mutex::new(scripts.into()),
                 hang,
             }),
-            settings: Arc::new(FakeSettings),
+            settings: Arc::new(FakeSettings::default()),
             tools: Arc::new(FakeTools),
             clock: Arc::new(FakeClock),
         },

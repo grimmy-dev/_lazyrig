@@ -26,6 +26,7 @@ what a tool does.
 - A list and a search leave out hidden and gitignored files, and a search leaves out secret ones, whatever the glob
   says. `hidden` brings them back: a list then shows their names, a search asks first because it shows their text.
 - A yes to a folder does not cover the private files in it.
+- An "always" covers one path for one tool. `delete` and a search with `hidden` never offer it.
 - A write follows the same rule: a plain project file changes at once and the user sees the lines after. When it
   asks, the question shows the lines first. `delete` always asks, and takes a link, never its target.
 - A file is changed only when the model has read it and nobody changed it since. The check compares time and size.
@@ -38,6 +39,10 @@ what a tool does.
 
 - A command asks first, and the question shows all of it and why it asks. There is no sandbox: after a yes it can do
   what you can.
+- An "always" covers that exact command, and not what it runs: after one for `make build`, the model can change the
+  `Makefile` and run it with no question.
+- A command that deletes, publishes, stops or takes over something never offers it, such as `rm`, `git push`, `sudo`
+  or `curl … | sh`. The list is in `danger.rs`. It is no guard against a script with an `rm` in it.
 - Plain reads run without a question: `cat`, `du`, `echo`, `find`, `grep`, `head`, `ls`, `pwd`, `sort`, `tail`, `uniq`,
   `wc`, `which`, and `git` `branch`, `diff`, `log` and `status`. They may be joined with `|`, `&&`, `||` and `;`.
 - That list is strict. A flag it does not know, a `$`, a `*` outside quotes, a redirect to a file or a subshell asks.

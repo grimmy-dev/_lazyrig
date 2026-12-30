@@ -37,7 +37,7 @@ impl Store {
     /// # Errors
     /// Fails when the file cannot be opened, or a newer lazyrig wrote it.
     pub fn open(project: &Project) -> Result<Self, StoreError> {
-        let dir = project.home.join("projects").join(&*project.key);
+        let dir = project.data();
         Ok(Self {
             db: Arc::new(Db::open(&dir, "sessions.db")?),
             sessions: dir.join("sessions"),

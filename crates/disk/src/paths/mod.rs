@@ -40,6 +40,14 @@ pub struct Project {
     pub key: Box<str>,
 }
 
+impl Project {
+    /// The folder of the project's own data under `$ROOT`. It may not exist yet.
+    #[must_use]
+    pub fn data(&self) -> PathBuf {
+        self.home.join("projects").join(&*self.key)
+    }
+}
+
 /// Creates `$ROOT` and its parents, then sets it to `0700` when group or other bits are set.
 /// A symlinked `$ROOT` is followed, so the target holds the data.
 ///

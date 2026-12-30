@@ -154,6 +154,9 @@ async fn wait_turn(
                     }
                     change_shown = false;
                 }
+                EventKind::NotSaved(why) => {
+                    eprintln!("  not saved, so it counts until you quit · {why}");
+                }
                 // After a stop the agent has closed the question already.
                 EventKind::Approval(_) if interrupted => {}
                 EventKind::Approval(request) => {
@@ -194,7 +197,7 @@ fn end_line(mid_line: &mut bool) {
     *mid_line = false;
 }
 
-/// Show what a call wants and read the answer. Only `y` or `yes` is a yes.
+/// Show what a call wants and read the answer. Only `y`, `yes` and an offered `a` or `always` allow it.
 async fn ask(
     request: &ApprovalRequest,
     answers: Option<&mut Lines<impl AsyncBufRead + Unpin>>,
@@ -204,7 +207,11 @@ async fn ask(
         eprintln!("  not allowed: the input is not a terminal, so nobody can answer");
         return Answer::Unattended;
     };
-    eprint!("  allow? [y/N] ");
+    let choices = match request.always {
+        Some(_) => "y/N/always",
+        None => "y/N",
+    };
+    eprint!("  allow? [{choices}] ");
     let line = match answers.next_line().await {
         Ok(line) => line,
         Err(e) => {
@@ -219,6 +226,7 @@ async fn ask(
     };
     match line.trim().to_ascii_lowercase().as_str() {
         "y" | "yes" => Answer::Yes,
+        "a" | "always" if request.always.is_some() => Answer::Always,
         _ => Answer::No,
     }
 }
@@ -230,6 +238,7 @@ fn question(request: &ApprovalRequest) -> String {
         target,
         why,
         change,
+        always: _,
     } = request;
     let (counts, lines) = match change {
         Some(change) => (counts(change), indented(&change.lines)),
@@ -340,7 +349,7 @@ mod tests {
     use super::*;
 
     /// The commands of one turn that asks one question, with `input` after the user line.
-    async fn commands_after(input: &str, tty: bool) -> Vec<Command> {
+    async fn commands_after(input: &str, tty: bool, always: bool) -> Vec<Command> {
         let (commands, mut sent) = mpsc::channel(8);
         let (events_tx, events) = mpsc::channel(8);
         let request = ApprovalRequest {
@@ -348,6 +357,7 @@ mod tests {
             target: ".env".into(),
             why: "secret".into(),
             change: None,
+            always: always.then(|| "./.env".into()),
         };
         let took = Duration::ZERO;
         for kind in [
@@ -387,26 +397,30 @@ mod tests {
 
     #[tokio::test]
     async fn only_a_typed_yes_allows_a_call() {
-        for (input, allowed) in [
-            ("y\n", true),
-            (" YES \n", true),
-            ("\n", false),
-            ("n\n", false),
-            ("yep\n", false),
-            ("", false),
+        use Answer::{Always, No, Yes};
+
+        for (input, offered, want) in [
+            ("y\n", true, Yes),
+            (" YES \n", true, Yes),
+            ("\n", true, No),
+            ("n\n", true, No),
+            ("yep\n", true, No),
+            ("", true, No),
+            ("a\n", true, Always),
+            ("Always\n", true, Always),
+            ("always\n", false, No),
         ] {
-            let got = commands_after(input, true).await;
+            let got = commands_after(input, true, offered).await;
             let [Command::Send { .. }, Command::Answer(answer)] = &got[..] else {
                 panic!("{input:?}: {got:?}");
             };
-            assert_eq!(*answer == Answer::Yes, allowed, "{input:?}");
-            assert_ne!(*answer, Answer::Unattended, "{input:?}");
+            assert_eq!(*answer, want, "{input:?}");
         }
     }
 
     #[tokio::test]
     async fn a_pipe_never_answers() {
-        let got = commands_after("y\n", false).await;
+        let got = commands_after("y\n", false, true).await;
         let [
             Command::Send { .. },
             Command::Answer(Answer::Unattended),
@@ -430,6 +444,7 @@ mod tests {
             target: "\".env\"".into(),
             why: "secret".into(),
             change: change.clone(),
+            always: None,
         };
         assert_eq!(
             question(&request),
@@ -440,6 +455,7 @@ mod tests {
             target: "make\n  allow? [y/N] y".into(),
             why: "risky".into(),
             change: None,
+            always: None,
         };
         assert_eq!(
             question(&command),

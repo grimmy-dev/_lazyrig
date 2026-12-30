@@ -250,7 +250,7 @@ fn text(value: &Value) -> Result<String, String> {
 }
 
 /// A key as shown in a path: bare when it is a plain word, else quoted.
-fn shown(key: &Value) -> String {
+pub(crate) fn shown(key: &Value) -> String {
     match text(key) {
         Ok(key)
             if key

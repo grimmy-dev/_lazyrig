@@ -1,6 +1,7 @@
 //! The tools a model can use. Everything in a call comes from the model, so each tool checks its own input.
 
 mod change;
+mod danger;
 mod delete;
 mod edit_file;
 mod error;
@@ -22,7 +23,7 @@ use std::{
 };
 
 use lazyrig_core::{
-    event::{ApprovalRequest, FileChange},
+    event::{ALWAYS_MAX, ApprovalRequest, FileChange},
     prompt::{ToolCall, ToolDef},
 };
 use lazyrig_ports::{Clock, PrepareFuture, PreparedCall, ToolOutput, ToolRunner};
@@ -174,12 +175,20 @@ impl Tools {
         let label = printable(tool.label());
         let (root, seen) = (self.root.clone(), Arc::clone(&self.seen));
         let found = blocking(move |_| {
-            let Place { real, why } = tool.place(&root)?;
-            let path = real;
+            let Place {
+                real: path,
+                why,
+                each_time,
+            } = tool.place(&root)?;
             let work = Work { root, path, seen };
-            let ask = why
+            let mut ask = why
                 .map(|why| approval(name, &tool, &work, why))
                 .transpose()?;
+            if let Some(ask) = &mut ask
+                && !each_time
+            {
+                ask.always = always_path(&work);
+            }
             Ok((tool, work, ask))
         });
         let (tool, work, ask) = match found.await {
@@ -224,7 +233,18 @@ fn approval(
         target,
         why,
         change: tool.preview(work)?,
+        always: None,
     })
+}
+
+/// The path as an "always" names it: `./` and the path in the project, or the whole one. `None` when it is too
+/// long, or not UTF-8, because then two files could share a name.
+fn always_path(work: &Work) -> Option<Box<str>> {
+    let path = match work.path.strip_prefix(&work.root) {
+        Ok(inside) => format!("./{}", inside.to_str()?),
+        Err(_) => work.path.to_str()?.to_owned(),
+    };
+    (path.len() <= ALWAYS_MAX).then(|| path.into())
 }
 
 /// Runs `work` off the runtime. When this future drops, `work` sees its token cancelled.
@@ -392,6 +412,10 @@ mod tests {
             let got = ask.as_ref().map(|ask| (&*ask.target, &*ask.why));
             let target = format!("\"{target}\"");
             assert_eq!(got, why.map(|why| (&*target, why)), "{name} {args}");
+            // A yes for good covers a path, never the private files in it.
+            let always = ask.is_some_and(|ask| ask.always.is_some());
+            let want = why.is_some_and(|why| !why.contains("with the hidden"));
+            assert_eq!(always, want, "{name} {args}");
         }
     }
 
@@ -410,7 +434,9 @@ mod tests {
             fs::write(&file, "x").unwrap();
             symlink(&file, root.join(link)).unwrap();
             let call = call("read_file", &format!(r#"{{"path":"{link}"}}"#));
-            shown.push(prepare(&tools, &call).await.ask.unwrap().target);
+            let ask = prepare(&tools, &call).await.ask.unwrap();
+            assert_eq!(ask.always, None);
+            shown.push(ask.target);
         }
         assert_ne!(shown[0], shown[1]);
     }
@@ -426,7 +452,9 @@ mod tests {
         let call = call("read_file", r#"{"path":"link"}"#);
 
         let ready = prepare(&tools, &call).await;
-        assert_eq!(&*ready.ask.unwrap().target, "\".env\"");
+        let ask = ready.ask.unwrap();
+        assert_eq!(&*ask.target, "\".env\"");
+        assert_eq!(ask.always.as_deref(), Some("./.env"));
         // The link moves while the user thinks.
         fs::remove_file(root.join("link")).unwrap();
         symlink(root.join(".other"), root.join("link")).unwrap();
@@ -539,6 +567,7 @@ mod tests {
             let ask = prepare(&tools, &call).await.ask.unwrap();
             assert_eq!(&*ask.target, format!("\"{path}\""));
             assert_eq!(&*ask.why, why);
+            assert_eq!(ask.always, None);
         }
         let got = run(&tools, "delete", &json!({"path": "."})).await;
         assert!(got.contains("does not hold the project"), "{got}");

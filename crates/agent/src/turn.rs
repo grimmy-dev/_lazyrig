@@ -11,7 +11,9 @@ use lazyrig_core::{
     status::Status,
     time::{TickId, TickKind},
 };
-use lazyrig_ports::{ModelCall, ModelError, PreparedCall, ToolOutput, ToolRunner};
+use lazyrig_ports::{
+    ModelCall, ModelError, NotSaved, PreparedCall, Settings, ToolOutput, ToolRunner,
+};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -287,21 +289,36 @@ async fn model_step(
 async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Result<(), Outcome> {
     let tools = Arc::clone(&w.rig.adapters.tools);
     let clock = Arc::clone(&w.rig.adapters.clock);
+    let settings = Arc::clone(&w.rig.adapters.settings);
     let mut results = Vec::new();
     let (mut said_yes, mut said_no) = (false, false);
     for call in step.calls() {
         let name = known(&*tools, &call.name);
         let prepared = or_stop(cancel, tools.prepare(call, cancel)).await?;
         let PreparedCall { label, ask, run } = prepared;
+        let always = ask.as_ref().and_then(|request| request.always.clone());
+        let is_allowed = always
+            .as_ref()
+            .is_some_and(|arg| settings.is_allowed(name, arg));
         let refused = match ask {
             None => None,
+            Some(_) if is_allowed => {
+                tracing::info!(tool = name, "allowed before");
+                None
+            }
             Some(request) => {
                 let answer = ask_user(w, cancel, request).await?;
                 tracing::info!(tool = name, ?answer, "user asked");
-                said_yes |= answer == Answer::Yes;
+                said_yes |= matches!(answer, Answer::Yes | Answer::Always);
                 said_no |= answer == Answer::No;
+                if let (Answer::Always, Some(arg)) = (answer, always)
+                    && let Err(why) = remember(Arc::clone(&settings), name, arg).await
+                {
+                    tracing::warn!(tool = name, "permission not saved");
+                    w.emit(EventKind::NotSaved(why.0)).await;
+                }
                 match answer {
-                    Answer::Yes => None,
+                    Answer::Yes | Answer::Always => None,
                     Answer::No => Some(REFUSED),
                     Answer::Unattended => Some(UNATTENDED),
                 }
@@ -363,6 +380,16 @@ async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Re
         return Err(Outcome::Cut(Cut::NotAllowed));
     }
     Ok(())
+}
+
+/// Save an "always", off the runtime because it writes a file.
+async fn remember(
+    settings: Arc<dyn Settings>,
+    tool: &'static str,
+    arg: Box<str>,
+) -> Result<(), NotSaved> {
+    let saved = tokio::task::spawn_blocking(move || settings.remember(tool, &arg)).await;
+    saved.unwrap_or_else(|_| Err(NotSaved("the save crashed".into())))
 }
 
 /// Ask the user and wait for the answer.

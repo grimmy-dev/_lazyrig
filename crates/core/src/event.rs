@@ -37,6 +37,8 @@ pub enum EventKind {
     },
     /// A tool call waits for the user's yes or no.
     Approval(Box<ApprovalRequest>),
+    /// An "always" was not saved and counts for this run only. Holds the reason.
+    NotSaved(Box<str>),
     /// A tool call ended.
     Tool(Box<ToolDone>),
     /// One step's tokens.
@@ -82,6 +84,9 @@ impl Cut {
     }
 }
 
+/// Longest text, in bytes, that an "always" can cover.
+pub const ALWAYS_MAX: usize = 512;
+
 /// What the user must allow before a tool call runs. Safe to print: no control characters, but `target` can
 /// have line breaks and tabs.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -94,6 +99,8 @@ pub struct ApprovalRequest {
     pub why: Box<str>,
     /// What it would change, when it writes.
     pub change: Option<FileChange>,
+    /// What an "always" covers: the path or the command, unescaped. `None` when each such call must ask.
+    pub always: Option<Box<str>>,
 }
 
 /// The answer to an [`ApprovalRequest`].
@@ -101,6 +108,8 @@ pub struct ApprovalRequest {
 pub enum Answer {
     /// The call may run.
     Yes,
+    /// The call may run, and the same one from now on without a question.
+    Always,
     /// The user does not want it.
     No,
     /// Nobody is there to answer, as with a piped stdin.

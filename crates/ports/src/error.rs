@@ -32,6 +32,10 @@ pub enum ContextError {
     Source(Box<str>),
 }
 
+/// Why a permission was not saved. For the user's screen only: it can quote the user's file.
+#[derive(Debug)]
+pub struct NotSaved(pub Box<str>);
+
 /// Why a model step failed. The client has already retried what it could.
 #[derive(Debug)]
 pub enum ModelError {
@@ -93,6 +97,12 @@ impl fmt::Display for ContextError {
     }
 }
 
+impl fmt::Display for NotSaved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 impl fmt::Display for ModelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -126,6 +136,7 @@ impl fmt::Display for ModelError {
 
 impl Error for LedgerError {}
 impl Error for ContextError {}
+impl Error for NotSaved {}
 impl Error for ModelError {}
 
 #[cfg(test)]

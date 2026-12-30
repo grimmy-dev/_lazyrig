@@ -11,7 +11,7 @@ use std::{
 };
 
 use lazyrig_core::{
-    event::ApprovalRequest,
+    event::{ALWAYS_MAX, ApprovalRequest},
     prompt::ToolDef,
     scope::Scope,
     time::{Expiry, WatchKind},
@@ -27,7 +27,9 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{blocking, error::ToolError, failed, harmless, output::Output, printable, text::shown};
+use crate::{
+    blocking, danger, error::ToolError, failed, harmless, output::Output, printable, text::shown,
+};
 
 /// Longest command, in bytes. The user must read all of it before a yes.
 const COMMAND_MAX: usize = 8 << 10;
@@ -94,6 +96,8 @@ pub(crate) async fn prepare<'a>(
             target: shown(&args.cmd).into(),
             why: why.into(),
             change: None,
+            always: (args.cmd.len() <= ALWAYS_MAX && !danger::is_danger(&args.cmd))
+                .then(|| args.cmd.as_str().into()),
         }),
         run: Box::pin(async move {
             match run(root, &*clock, &args, stop).await {
@@ -394,6 +398,15 @@ mod tests {
         assert!(!home.path().join("made").exists());
 
         assert_eq!(&*call(&home, "a\n\tb", &stop).await.label, "a  b");
+
+        for (cmd, always) in [
+            ("make", true),
+            ("make; rm x", false),
+            (&*"x".repeat(ALWAYS_MAX + 1), false),
+        ] {
+            let ask = call(&home, cmd, &stop).await.ask.unwrap();
+            assert_eq!(ask.always.as_deref(), always.then_some(cmd));
+        }
 
         // Too long to read is too long to allow.
         let long = call(&home, &"x".repeat(COMMAND_MAX + 1), &stop).await;
