@@ -6,7 +6,7 @@ use std::{fmt::Write, sync::Arc};
 use lazyrig_core::{
     id::ConvId,
     ledger::{ArchiveFold, Role, todo_lines},
-    prompt::{DIGEST_MARK, Msg, Part, Step, ToolResult},
+    prompt::{DIGEST_MARK, Msg, Part, Running, Step, ToolResult},
 };
 use lazyrig_ports::{Context, ContextError, FoldRequest};
 use lazyrig_store::{Line, Session, StoreError};
@@ -15,7 +15,9 @@ use lazyrig_store::{Line, Session, StoreError};
 const FORMAT: &str = "## FORMAT
 ARCHIVE: older turns, one per line: <id> <digest>. <id>…<id> <summary> stands for all turns from the first \
 id to the last. Get a full turn back with the recall tool.
-TODO: your steps; [>] is the current one. Mark each as done when it is.
+A line [landed] <id> is not from the user: your background command ended. Finish what waited for it, or \
+just tell the user in one line how it ended. Start no new work.
+LIVE: your commands that run in the background now. TODO: your steps; [>] is the current one. Mark each as done when it is.
 End every final reply with ¤<what was asked> → <what was done or found>¤ on one line. The user does not see \
 that line.";
 /// Asks for the summary of a fold.
@@ -46,8 +48,8 @@ pub struct SessionContext {
     archived: Vec<Turn>,
     /// The turns that are sent in full, oldest first. The last one is running.
     turns: Vec<Turn>,
-    /// The running turn's user message ends with the plan.
-    has_plan: bool,
+    /// The running turn's user message ends with a part that is not stored.
+    has_tail: bool,
     /// Last line read.
     last: i64,
     /// Tokens of the last step's prompt, as the provider counted them. `0` before the first step.
@@ -76,7 +78,7 @@ impl SessionContext {
             fold: None,
             archived: Vec::new(),
             turns: Vec::new(),
-            has_plan: false,
+            has_tail: false,
             last: 0,
             prompt: 0,
             added: 0,
@@ -88,23 +90,35 @@ impl SessionContext {
         1 + self.turns.iter().map(|turn| turn.messages).sum::<usize>()
     }
 
-    /// Puts the plan last, after what the user said: it changes often, and all before it can be cached.
-    fn add_plan(&mut self, plan: &str) {
-        if let Some(Msg::User(parts)) = self.messages.last_mut() {
-            let text = format!("\n## TODO\n{plan}");
+    /// Puts what runs and the plan last, after what the user said: they change often, and all before them can be
+    /// cached.
+    fn add_tail(&mut self, running: &[Running], plan: Option<String>) {
+        let mut text = String::new();
+        if !running.is_empty() {
+            text.push_str("\n## LIVE");
+            for job in running {
+                let _ = write!(text, "\nshell {} running {}", job.id, job.label);
+            }
+        }
+        if let Some(plan) = plan {
+            let _ = write!(text, "\n## TODO\n{plan}");
+        }
+        if !text.is_empty()
+            && let Some(Msg::User(parts)) = self.messages.last_mut()
+        {
             parts.push(Part::Text { text });
-            self.has_plan = true;
+            self.has_tail = true;
         }
     }
 
-    /// Takes the plan of the last turn out again.
-    fn drop_plan(&mut self) {
-        if self.has_plan
+    /// Takes the tail of the last turn out again.
+    fn drop_tail(&mut self) {
+        if self.has_tail
             && let Some(Msg::User(parts)) = self.messages.last_mut()
         {
             parts.pop();
         }
-        self.has_plan = false;
+        self.has_tail = false;
     }
 
     /// Adds one stored line to its turn.
@@ -244,11 +258,11 @@ impl SessionContext {
 }
 
 impl Context for SessionContext {
-    fn build(&mut self) -> Result<(), ContextError> {
+    fn build(&mut self, running: &[Running]) -> Result<(), ContextError> {
         let lines = self.session.lines_after(self.last).map_err(source)?;
         // The last turn's steps are in its stored line now.
         self.messages.truncate(self.steps_at());
-        self.drop_plan();
+        self.drop_tail();
         (self.prompt, self.added) = (0, 0);
         for line in lines {
             self.last = line.id;
@@ -259,9 +273,7 @@ impl Context for SessionContext {
         }
         // Before the size is checked: it takes room too.
         let plan = self.session.todo().map_err(source)?;
-        if let Some(plan) = todo_lines(&plan) {
-            self.add_plan(&plan);
-        }
+        self.add_tail(running, todo_lines(&plan));
         self.archive();
         if let Some(request) = self.to_fold() {
             return Err(ContextError::HeadTooBig(Box::new(request)));
@@ -440,7 +452,7 @@ mod tests {
         let (_home, session) = session();
         let mut ctx = SessionContext::new(Arc::clone(&session), 1000);
         ask(&session, "q1");
-        ctx.build().unwrap();
+        ctx.build(&[]).unwrap();
         ctx.step(Step {
             parts: vec![Part::Text {
                 text: "step".into(),
@@ -457,7 +469,7 @@ mod tests {
         ask(&session, "q2");
         reply(&session, "", None);
         ask(&session, "q3");
-        ctx.build().unwrap();
+        ctx.build(&[]).unwrap();
         // The model sees its digest, so it goes on writing them.
         assert_eq!(texts(&ctx), ["q1", "a1\n¤q1 → a1¤", "q2", "q3"]);
         assert_eq!(head(&ctx), "");
@@ -483,14 +495,21 @@ mod tests {
         plan(false);
         for n in ["1", "2"] {
             ask(&session, n);
-            ctx.build().unwrap();
+            ctx.build(&[]).unwrap();
             assert_eq!(last(&ctx), [text(n), text("\n## TODO\n1 [x] a\n2 [>] b")]);
             ctx.step(Step::default());
             reply(&session, "ok", None);
         }
         plan(true);
         ask(&session, "3");
-        ctx.build().unwrap();
+        let job = Running {
+            id: "t0000004".parse().unwrap(),
+            label: "npm run dev".into(),
+        };
+        ctx.build(&[job]).unwrap();
+        let live = "\n## LIVE\nshell t0000004 running npm run dev";
+        assert_eq!(last(&ctx), [text("3"), text(live)]);
+        ctx.build(&[]).unwrap();
         // One part each, so no old plan is left.
         assert_eq!(texts(&ctx), ["1", "ok", "2", "ok", "3"]);
     }
@@ -512,14 +531,14 @@ mod tests {
             );
         }
         ask(&session, "now");
-        ctx.build().unwrap();
+        ctx.build(&[]).unwrap();
         assert_eq!((texts(&ctx).len(), head(&ctx)), (9, ""), "all fits");
 
         reply(&session, "ok", Some("now → ok"));
         ask(&session, &long("q5"));
         reply(&session, &long("a5"), Some("ask 5 → did 5"));
         ask(&session, "next");
-        ctx.build().unwrap();
+        ctx.build(&[]).unwrap();
         let hint = format!("q0 {}", "x".repeat(97));
         let rows = format!(
             "\n## ARCHIVE\nc0000000 (no digest) {hint}\nc0000001 ask 1 → did 1\nc0000002 ask 2 → did 2\nc0000003 ask 3 → did 3"
@@ -531,13 +550,13 @@ mod tests {
 
         // Another process makes the same rows, and a later cut adds to them.
         let mut other = SessionContext::new(Arc::clone(&session), 1000);
-        other.build().unwrap();
+        other.build(&[]).unwrap();
         assert_eq!(other.messages(), ctx.messages());
         for n in 6..12 {
             reply(&session, &long("a"), Some(&format!("ask {n} → did {n}")));
             ask(&session, &long(&format!("q{n}")));
         }
-        ctx.build().unwrap();
+        ctx.build(&[]).unwrap();
         assert!(head(&ctx).starts_with(&rows) && head(&ctx).len() > rows.len());
         assert_eq!(head(&ctx).matches("## ARCHIVE").count(), 1);
     }
@@ -553,7 +572,7 @@ mod tests {
             reply(&session, "a", Some(&format!("d{n} {}", "x".repeat(280))));
             n += 1;
             assert!(n < 50);
-            match ctx.build() {
+            match ctx.build(&[]) {
                 Ok(()) => {}
                 Err(ContextError::HeadTooBig(request)) => return request,
                 Err(err) => panic!("{err}"),
@@ -578,7 +597,7 @@ mod tests {
                 && text.lines().count() == request.turns as usize)
         );
         save(&request, "the\nstart");
-        ctx.build().unwrap();
+        ctx.build(&[]).unwrap();
         let line = format!("\n## ARCHIVE\nc0000000…{} the start\nc", request.upto);
         assert!(head(&ctx).starts_with(&line), "{}", head(&ctx));
         assert!(!head(&ctx).contains(" d0 "));
@@ -588,12 +607,12 @@ mod tests {
         assert_eq!(next.first, request.first);
         assert!(next.turns > request.turns && next.upto != request.upto);
         save(&next, "all of it");
-        ctx.build().unwrap();
+        ctx.build(&[]).unwrap();
         assert_eq!(head(&ctx).matches('…').count(), 1);
 
         // A new process starts from the fold, also with room for everything.
         let mut other = SessionContext::new(Arc::clone(&session), 1_000_000);
-        other.build().unwrap();
+        other.build(&[]).unwrap();
         let line = format!("\n## ARCHIVE\nc0000000…{} all of it", next.upto);
         assert_eq!(head(&other), line);
         // Two messages for each turn that is not in it.
@@ -632,7 +651,7 @@ mod tests {
         let (_home, session) = session();
         ask(&session, "q");
         let mut ctx = SessionContext::new(session, 1000);
-        ctx.build().unwrap();
+        ctx.build(&[]).unwrap();
         let mut run = |id: &str, prompt: u32, bytes: usize| {
             ctx.step(Step {
                 parts: Vec::new(),

@@ -92,6 +92,14 @@ impl Output {
         (text, id)
     }
 
+    /// Ends a line that is not whole.
+    pub(crate) fn end_line(&mut self) {
+        let masked = self.spool.as_ref().is_some_and(Spool::is_mid_line);
+        if masked || self.lines() > self.breaks {
+            self.push(b"\n");
+        }
+    }
+
     /// How many lines came, a last one with no line break too.
     fn lines(&self) -> usize {
         let last = self.tail.last().or(self.head.last());
@@ -165,8 +173,12 @@ pub(crate) fn clean(text: &str) -> String {
 /// Skips the rest of a terminal escape, after its first byte.
 fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     match chars.next() {
-        // `ESC [ 3 1 m`: ends at the first letter or symbol from `@` on.
-        Some('[') => while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {},
+        // `ESC [ 3 1 m`: ends at the first letter or symbol from `@` on. Anything else means that the end is
+        // missing.
+        Some('[') => {
+            while chars.next_if(|c| (' '..='?').contains(c)).is_some() {}
+            chars.next_if(|c| ('@'..='~').contains(c));
+        }
         // `ESC ] title BEL`: a title or a link. A line break means that the end is missing.
         Some(']' | 'P' | 'X' | '^' | '_') => {
             while let Some(c) = chars.next_if(|&c| c != '\n') {
@@ -199,6 +211,7 @@ mod tests {
             ("a\n10%\r99%\rdone\n", "a\ndone\n"),
             ("\u{1b}]no end\nkept", "\nkept\n"),
             ("cut \u{1b}[", "cut \n"),
+            ("cut \u{1b}[3\nexit 0", "cut \nexit 0\n"),
             ("", ""),
         ] {
             let mut output = Output::default();

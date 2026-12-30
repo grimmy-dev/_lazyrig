@@ -2,7 +2,7 @@
 
 use lazyrig_core::{
     id::ConvId,
-    prompt::{Msg, Step, ToolResult},
+    prompt::{Msg, Running, Step, ToolResult},
 };
 
 use crate::ContextError;
@@ -24,13 +24,13 @@ pub struct FoldRequest {
 
 /// The model's view of one scope. One worker owns it, so it is `Send` and not `Sync`.
 pub trait Context: Send {
-    /// Load the scope's history at turn start.
+    /// Load the scope's history at turn start. `running` is what still runs in the background.
     ///
     /// # Errors
     ///
     /// `Source` when the history cannot be read. The turn then fails without a model call. `HeadTooBig` when
     /// the archive must be folded first: the next call after `Ledger::save_fold` uses the fold.
-    fn build(&mut self) -> Result<(), ContextError>;
+    fn build(&mut self, running: &[Running]) -> Result<(), ContextError>;
 
     /// Add a finished model step as an assistant message.
     fn step(&mut self, step: Step);

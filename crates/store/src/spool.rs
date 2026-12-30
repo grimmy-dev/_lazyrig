@@ -81,6 +81,18 @@ enum State {
 }
 
 impl Spool {
+    /// Its id, for who must know it before the end.
+    #[must_use]
+    pub fn id(&self) -> Option<ToolId> {
+        self.id
+    }
+
+    /// Whether it holds back the start of a line that has no end yet.
+    #[must_use]
+    pub fn is_mid_line(&self) -> bool {
+        self.redactor.is_mid_line()
+    }
+
     /// Adds a chunk. Puts the masked text that is ready into `ready`, whether it could be kept or not.
     pub fn write(&mut self, chunk: &[u8], ready: &mut Vec<u8>) {
         let start = ready.len();

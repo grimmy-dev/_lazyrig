@@ -1,7 +1,6 @@
 //! `shell`: runs one command in the project folder.
 
 use std::{
-    fmt::Write,
     io::{self, PipeWriter},
     os::fd::OwnedFd,
     path::{Path, PathBuf},
@@ -12,24 +11,27 @@ use std::{
 
 use lazyrig_core::{
     event::{ALWAYS_MAX, ApprovalRequest},
+    id::ToolId,
     prompt::ToolDef,
     scope::Scope,
     time::{Expiry, WatchKind},
 };
-use lazyrig_ports::{Clock, PreparedCall, ToolOutput};
-use lazyrig_store::{Session, Spool};
+use lazyrig_ports::{Background, Clock, PreparedCall, Stops, ToolOutput, Watch};
+use lazyrig_store::Session;
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde::Deserialize;
 use tokio::{
     io::AsyncReadExt,
     net::unix::pipe::Receiver,
     process::{Child, Command},
+    sync::oneshot,
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    blocking, danger, error::ToolError, failed, harmless, output::Output, printable, text::shown,
+    Tools, blocking, danger, error::ToolError, failed, harmless, live::Live, output::Output,
+    printable, text::shown,
 };
 
 /// Longest command, in bytes. The user must read all of it before a yes.
@@ -53,12 +55,14 @@ pub(crate) const DEF: ToolDef = ToolDef {
     name: "shell",
     description: "Run a command with bash in the project folder, and get its output and exit code. Each \
                   call starts fresh: a cd or a variable lasts one call. There is no input, so a command \
-                  that asks something fails. Everything it starts ends with it, so no servers in the \
-                  background. A command that worked \
+                  that asks something fails. Everything it starts ends with it. For a server, a watcher or \
+                  a long build set background: you get an id at once, go on with other work, and a line \
+                  [landed] <id> tells when it ended. recall <id> reads its output so far, stop_task ends it, \
+                  and so does the end of the session. Do not wait for it with sleep. A command that worked \
                   gives its last 40 lines, and a very long output loses its middle: recall gives all of it. The user is asked first, \
                   except for plain reads such as ls, cat, grep, git status and git diff of named files, alone or in a \
                   pipe. To read, search or change files, use the other tools.",
-    params: r#"{"type":"object","properties":{"cmd":{"type":"string","description":"The command"},"timeout":{"type":"integer","description":"Most seconds it may run"}},"required":["cmd"]}"#,
+    params: r#"{"type":"object","properties":{"cmd":{"type":"string","description":"The command"},"timeout":{"type":"integer","description":"Most seconds it may run"},"background":{"type":"boolean","description":"Let it run on while you do other work"}},"required":["cmd"]}"#,
 };
 
 /// Arguments from the model.
@@ -66,16 +70,12 @@ pub(crate) const DEF: ToolDef = ToolDef {
 struct Args {
     cmd: String,
     timeout: Option<u64>,
+    #[serde(default)]
+    background: bool,
 }
 
 /// Checks a call. The question shows the whole command and why it asks; a harmless one has no question.
-pub(crate) async fn prepare<'a>(
-    root: &Path,
-    clock: &Arc<dyn Clock>,
-    session: &Arc<Session>,
-    args: &str,
-    stop: &'a CancellationToken,
-) -> PreparedCall<'a> {
+pub(crate) async fn prepare<'a>(tools: &Tools, args: &str, stops: Stops<'a>) -> PreparedCall<'a> {
     let args: Args = match serde_json::from_str(args) {
         Ok(args) => args,
         Err(err) => return failed("", err.into()),
@@ -83,17 +83,28 @@ pub(crate) async fn prepare<'a>(
     if args.cmd.len() > COMMAND_MAX {
         return failed(&args.cmd, ToolError::LongCommand(COMMAND_MAX));
     }
-    let (root, clock, session) = (root.to_owned(), Arc::clone(clock), Arc::clone(session));
+    let shell = Shell {
+        root: tools.root.clone(),
+        clock: Arc::clone(&tools.clock),
+        session: Arc::clone(&tools.session),
+        live: tools.live.clone(),
+    };
+    let root = shell.root.clone();
     let checked = blocking(move |_| {
         let why = harmless::reason_to_ask(&args.cmd, &root);
-        Ok((args, root, why))
+        Ok((args, why))
     });
-    let (args, root, why) = match checked.await {
+    let (args, mut why) = match checked.await {
         Ok(checked) => checked,
         Err(err) => return failed("", err),
     };
+    let mut label = printable(&args.cmd);
+    if args.background {
+        why = why.map(|why| format!("{why}, and it runs on in the background"));
+        label = format!("{label} (in the background)").into();
+    }
     PreparedCall {
-        label: printable(&args.cmd),
+        label,
         ask: why.map(|why| ApprovalRequest {
             tool: DEF.name.into(),
             target: shown(&args.cmd).into(),
@@ -103,105 +114,208 @@ pub(crate) async fn prepare<'a>(
                 .then(|| args.cmd.as_str().into()),
         }),
         run: Box::pin(async move {
-            match run(root, &*clock, session.spool(), &args, stop).await {
+            let done = if args.background {
+                shell.run_on(&args, stops.agent)
+            } else {
+                shell.run(&args, stops.turn).await
+            };
+            match done {
                 Ok(output) => output,
-                Err(err) => failed("", ToolError::Spawn(err.kind())).run.await,
+                Err(why) => failed("", why).run.await,
             }
         }),
     }
 }
 
-/// Runs the command to its end, or until a stop or a timer ends it.
-async fn run(
+/// What a command needs. It can outlive the call, so it borrows nothing.
+struct Shell {
     root: PathBuf,
-    clock: &dyn Clock,
-    spool: Spool,
-    args: &Args,
-    stop: &CancellationToken,
-) -> io::Result<ToolOutput> {
-    let (reader, writer) = io::pipe()?;
-    let mut reader = Receiver::from_owned_fd(OwnedFd::from(reader))?;
-    let mut child = match spawn("bash", &args.cmd, &root, writer.try_clone()?) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            spawn("/bin/sh", &args.cmd, &root, writer)?
-        }
-        // The other end of the pipe closes with `writer`. Held open, the output would never end.
-        spawned => {
-            drop(writer);
-            spawned?
-        }
-    };
-    let group = Group::of(&child);
+    clock: Arc<dyn Clock>,
+    session: Arc<Session>,
+    live: Live,
+}
 
-    let ended = stop.child_token();
-    let limit = args.timeout.map(|secs| Duration::from_secs(secs.max(1)));
-    let watch = clock.watch(
-        WatchKind::Shell,
-        Scope::Session,
-        None,
-        None,
-        limit,
-        ended.clone(),
-    );
-    let pulse = watch.pulse();
-    let mut output = Output::kept_in(spool);
-    let mut buf = vec![0; READ_BUF];
-    let mut read = async |output: &mut Output| match reader.read(&mut buf).await {
-        Ok(n) => {
-            pulse.beat();
-            output.push(&buf[..n]);
-            n > 0
-        }
-        Err(err) => {
-            let kind = err.kind();
-            output.push(format!("\n(the rest of the output is lost: {kind})\n").as_bytes());
-            false
-        }
-    };
-
-    let mut is_open = true;
-    let status = loop {
-        tokio::select! {
-            biased;
-            () = ended.cancelled() => break None,
-            // Before the read, so output that never pauses cannot hide the exit.
-            status = child.wait() => break Some(status?),
-            more = read(&mut output), if is_open => is_open = more,
-        }
-    };
-
-    // The command is over or must end. What it left behind gets the same: a request, then the kill.
-    group.signal(Signal::TERM);
-    let _ = timeout(GRACE, async {
-        // The pipe closes when the last process that writes to it is gone.
-        while is_open {
-            is_open = read(&mut output).await;
-        }
-        child.wait().await
-    })
-    .await;
-    drop(group);
-    if status.is_none() {
-        child.wait().await?;
+impl Shell {
+    /// Runs the command to its end, or until a stop or a timer ends it.
+    async fn run(self, args: &Args, stop: &CancellationToken) -> Result<ToolOutput, ToolError> {
+        let started = Started::new(&args.cmd, &self.root).map_err(spawn_error)?;
+        let ended = stop.child_token();
+        let watch = self.watch(WatchKind::Shell, args, None, &ended);
+        let mut output = Output::kept_in(self.session.spool());
+        let end = started.follow(watch, &mut output, &ended).await;
+        let End { how, passed } = end.map_err(spawn_error)?;
+        let (mut text, kept) = output.finish(passed);
+        text.push_str(&how);
+        Ok(ToolOutput {
+            text,
+            failed: !passed,
+            change: None,
+            kept,
+            todo: None,
+            background: None,
+        })
     }
 
-    let end = match (status, watch.expired()) {
-        (Some(status), _) => end_line(status),
-        (None, Some(Expiry::Timeout)) => "ended: it ran past its time limit".to_owned(),
-        (None, Some(Expiry::Stale)) => "ended: it gave no output for too long".to_owned(),
-        (None, None) => "ended: the user stopped it".to_owned(),
-    };
-    let took = watch.finish().as_secs_f64();
-    let passed = status.is_some_and(|status| status.success());
-    let (mut text, kept) = output.finish(passed);
-    let _ = write!(text, "{end} · {took:.1}s");
-    Ok(ToolOutput {
-        text,
-        failed: !passed,
-        change: None,
-        kept,
-        todo: None,
-    })
+    /// Starts the command and gives its id back. It runs until it ends, or until `agent` or a timer ends it.
+    fn run_on(self, args: &Args, agent: &CancellationToken) -> Result<ToolOutput, ToolError> {
+        let spool = self.session.spool();
+        let id = spool.id().ok_or(ToolError::NoSuchId)?;
+        let entry = self.live.enter(id).ok_or(ToolError::ManyCommands)?;
+        let started = Started::new(&args.cmd, &self.root).map_err(spawn_error)?;
+        let cancel = agent.child_token();
+        let watch = self.watch(WatchKind::Background, args, Some(id), &cancel);
+        let (tell, done) = oneshot::channel();
+        let ended = cancel.clone();
+        tokio::spawn(async move {
+            let mut output = Output::kept_in(spool);
+            let end = started.follow(watch, &mut output, &ended).await;
+            let how = end.map_or_else(|err| spawn_error(err).to_string(), |end| end.how);
+            // Its last line in the output too: a later recall must see that it is over.
+            output.end_line();
+            output.push(format!("{how}\n").as_bytes());
+            let (_, kept) = output.finish(false);
+            drop(entry);
+            let how = match kept {
+                Some(_) => how,
+                None => format!("{how} (its output could not be kept)"),
+            };
+            // Nobody listens when the agent is gone.
+            let _ = tell.send(how.into());
+        });
+        Ok(ToolOutput {
+            text: format!("{id} runs in the background"),
+            failed: false,
+            change: None,
+            kept: Some(id),
+            todo: None,
+            background: Some(Background {
+                id,
+                label: printable(&args.cmd),
+                done,
+                cancel,
+            }),
+        })
+    }
+
+    fn watch(
+        &self,
+        kind: WatchKind,
+        args: &Args,
+        id: Option<ToolId>,
+        ended: &CancellationToken,
+    ) -> Box<dyn Watch> {
+        let limit = args.timeout.map(|secs| Duration::from_secs(secs.max(1)));
+        self.clock
+            .watch(kind, Scope::Session, id, None, limit, ended.clone())
+    }
+}
+
+#[expect(clippy::needless_pass_by_value, reason = "the shape `map_err` takes")]
+fn spawn_error(err: io::Error) -> ToolError {
+    ToolError::Spawn(err.kind())
+}
+
+/// How a command ended.
+struct End {
+    /// `exit 0 · 3.2s`.
+    how: String,
+    passed: bool,
+}
+
+/// A running command.
+struct Started {
+    child: Child,
+    group: Group,
+    reader: Receiver,
+}
+
+impl Started {
+    fn new(cmd: &str, root: &Path) -> io::Result<Self> {
+        let (reader, writer) = io::pipe()?;
+        let reader = Receiver::from_owned_fd(OwnedFd::from(reader))?;
+        let child = match spawn("bash", cmd, root, writer.try_clone()?) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                spawn("/bin/sh", cmd, root, writer)?
+            }
+            // The other end of the pipe closes with `writer`. Held open, the output would never end.
+            spawned => {
+                drop(writer);
+                spawned?
+            }
+        };
+        let group = Group::of(&child);
+        Ok(Self {
+            child,
+            group,
+            reader,
+        })
+    }
+
+    /// Reads its output until it ends by itself or `ended` is cancelled.
+    async fn follow(
+        self,
+        watch: Box<dyn Watch>,
+        output: &mut Output,
+        ended: &CancellationToken,
+    ) -> io::Result<End> {
+        let Self {
+            mut child,
+            group,
+            mut reader,
+        } = self;
+        let pulse = watch.pulse();
+        let mut buf = vec![0; READ_BUF];
+        let mut read = async |output: &mut Output| match reader.read(&mut buf).await {
+            Ok(n) => {
+                pulse.beat();
+                output.push(&buf[..n]);
+                n > 0
+            }
+            Err(err) => {
+                let kind = err.kind();
+                output.push(format!("\n(the rest of the output is lost: {kind})\n").as_bytes());
+                false
+            }
+        };
+
+        let mut is_open = true;
+        let status = loop {
+            tokio::select! {
+                biased;
+                () = ended.cancelled() => break None,
+                // Before the read, so output that never pauses cannot hide the exit.
+                status = child.wait() => break Some(status?),
+                more = read(output), if is_open => is_open = more,
+            }
+        };
+
+        // The command is over or must end. What it left behind gets the same: a request, then the kill.
+        group.signal(Signal::TERM);
+        let _ = timeout(GRACE, async {
+            // The pipe closes when the last process that writes to it is gone.
+            while is_open {
+                is_open = read(output).await;
+            }
+            child.wait().await
+        })
+        .await;
+        drop(group);
+        if status.is_none() {
+            child.wait().await?;
+        }
+
+        let how = match (status, watch.expired()) {
+            (Some(status), _) => end_line(status),
+            (None, Some(Expiry::Timeout)) => "ended: it ran past its time limit".to_owned(),
+            (None, Some(Expiry::Stale)) => "ended: it gave no output for too long".to_owned(),
+            (None, None) => "ended: it was stopped".to_owned(),
+        };
+        let took = watch.finish().as_secs_f64();
+        Ok(End {
+            how: format!("{how} · {took:.1}s"),
+            passed: status.is_some_and(|status| status.success()),
+        })
+    }
 }
 
 /// Starts `program -c cmd` in its own process group, with output and errors in one pipe.
@@ -263,7 +377,14 @@ mod tests {
     use tokio::time::sleep;
 
     use super::*;
-    use crate::tests::session;
+    use crate::tests::{project_in, session};
+
+    fn tools(home: &TempDir, timeouts: Timeouts) -> (TempDir, Tools) {
+        let (store, session) = session();
+        let clock = Arc::new(Ticker::new(move || timeouts));
+        let project = project_in(home.path().to_path_buf());
+        (store, Tools::new(&project, clock, session))
+    }
 
     /// A call that no timer ends.
     async fn call<'a>(home: &TempDir, cmd: &str, stop: &'a CancellationToken) -> PreparedCall<'a> {
@@ -276,10 +397,13 @@ mod tests {
         stop: &'a CancellationToken,
         timeouts: Timeouts,
     ) -> PreparedCall<'a> {
-        let clock: Arc<dyn Clock> = Arc::new(Ticker::new(move || timeouts));
         let args = serde_json::json!({ "cmd": cmd }).to_string();
-        let (_store, session) = session();
-        prepare(home.path(), &clock, &session, &args, stop).await
+        let (_store, tools) = tools(home, timeouts);
+        let stops = Stops {
+            turn: stop,
+            agent: stop,
+        };
+        prepare(&tools, &args, stops).await
     }
 
     /// The text without the time at its end.
@@ -329,10 +453,13 @@ mod tests {
     #[tokio::test]
     async fn long_output_is_short_for_the_model_and_whole_in_the_session() {
         let home = tempfile::tempdir().unwrap();
-        let (_store, session) = session();
-        let clock: Arc<dyn Clock> = Arc::new(Ticker::new(Timeouts::default));
+        let (_store, tools) = tools(&home, Timeouts::default());
         let stop = CancellationToken::new();
-        let whole = |id| String::from_utf8(session.output(id).unwrap().unwrap()).unwrap();
+        let stops = Stops {
+            turn: &stop,
+            agent: &stop,
+        };
+        let whole = |id| String::from_utf8(tools.session.output(id).unwrap().unwrap()).unwrap();
         for (cmd, starts, ends, lines) in [
             // It worked: only the end counts.
             (
@@ -352,7 +479,7 @@ mod tests {
             ("seq 20000; exit 1", "1\n2\n", "\n20000\nexit 1", 20_000),
         ] {
             let args = serde_json::json!({ "cmd": cmd }).to_string();
-            let call = prepare(home.path(), &clock, &session, &args, &stop).await;
+            let call = prepare(&tools, &args, stops).await;
             let got = call.run.await;
             let got_text = text(&got);
             assert!(
@@ -382,7 +509,7 @@ mod tests {
             ("seq 40; printf 41", "2\n3\n"),
         ] {
             let args = serde_json::json!({ "cmd": cmd }).to_string();
-            let call = prepare(home.path(), &clock, &session, &args, &stop).await;
+            let call = prepare(&tools, &args, stops).await;
             let got = call.run.await.text;
             assert!(
                 got.contains(want) && !got.starts_with("1\n"),
@@ -390,6 +517,55 @@ mod tests {
                 &got[got.len() - 200..]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_background_command_outlives_its_turn_and_ends_with_the_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let (_store, tools) = tools(&home, Timeouts::default());
+        let (turn, agent) = (CancellationToken::new(), CancellationToken::new());
+        let stops = Stops {
+            turn: &turn,
+            agent: &agent,
+        };
+        let start = async |cmd: &str| {
+            let args = serde_json::json!({ "cmd": cmd, "background": true }).to_string();
+            let call = prepare(&tools, &args, stops).await;
+            assert!(call.ask.unwrap().why.ends_with("in the background"));
+            call.run.await
+        };
+        let whole = |id| {
+            let bytes = tools.session.output(id).unwrap().unwrap_or_default();
+            String::from_utf8(bytes).unwrap()
+        };
+
+        // One that ends by itself, with no output of its own.
+        let quick = start("exit 3").await.background.unwrap();
+        let how = quick.done.await.unwrap();
+        assert!(how.starts_with("exit 3 · "), "{how}");
+        assert_eq!(whole(quick.id), format!("{how}\n"));
+
+        let got = start("echo $$ > pid; echo up; sleep 100").await;
+        assert_eq!(got.text, "t0000001 runs in the background");
+        let job = got.background.unwrap();
+        let pid = pid_in(&home, "pid").await;
+        turn.cancel();
+        while whole(job.id) != "up\n" {
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert!(tools.live.age(job.id).is_some() && test_kill_process(pid).is_ok());
+
+        for _ in 1..8 {
+            assert!(!start("sleep 100").await.failed);
+        }
+        assert!(start("sleep 100").await.text.contains("too many"));
+
+        agent.cancel();
+        let how = job.done.await.unwrap();
+        assert!(how.starts_with("ended: it was stopped"), "{how}");
+        assert_eq!(whole(job.id), format!("up\n{how}\n"));
+        assert!(tools.live.age(job.id).is_none());
+        assert_gone(pid).await;
     }
 
     #[tokio::test]
@@ -413,7 +589,7 @@ mod tests {
             if is_stop {
                 stop.cancel();
                 let got = run.await;
-                assert_eq!(text(&got), "ended: the user stopped it");
+                assert_eq!(text(&got), "ended: it was stopped");
                 assert!(got.failed);
             } else {
                 drop(run);

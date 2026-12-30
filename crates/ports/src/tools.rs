@@ -8,6 +8,7 @@ use lazyrig_core::{
     ledger::TodoItem,
     prompt::{ToolCall, ToolDef},
 };
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 /// A running tool call. Boxed so `ToolRunner` stays object safe.
@@ -39,6 +40,30 @@ pub struct ToolOutput {
     pub kept: Option<ToolId>,
     /// The whole plan, when the call changed it.
     pub todo: Option<Vec<TodoItem>>,
+    /// The work that goes on after this call.
+    pub background: Option<Background>,
+}
+
+/// A command that goes on by itself.
+#[derive(Debug)]
+pub struct Background {
+    /// The id of its output.
+    pub id: ToolId,
+    /// The command, for the screen and the model. No control characters.
+    pub label: Box<str>,
+    /// Tells how it ended.
+    pub done: oneshot::Receiver<Box<str>>,
+    /// Ends it.
+    pub cancel: CancellationToken,
+}
+
+/// What ends the work of a call.
+#[derive(Clone, Copy)]
+pub struct Stops<'a> {
+    /// The user stopped the turn.
+    pub turn: &'a CancellationToken,
+    /// The agent closes. Background work hangs on this one, so it outlives its turn.
+    pub agent: &'a CancellationToken,
 }
 
 /// Runs tool calls. The tools crate implements it.
@@ -49,7 +74,7 @@ pub trait ToolRunner: Send + Sync {
     /// Check one call and get it ready. The name and arguments come from the model: nothing in them is
     /// checked yet. A bad call gives work that only says what is wrong.
     ///
-    /// When `stop` is cancelled, started work ends by itself, soon and cleanly. The caller waits for that,
+    /// When `stops` says so, started work ends by itself, soon and cleanly. The caller waits for that,
     /// so whatever the work changed is still reported.
-    fn prepare<'a>(&'a self, call: &'a ToolCall, stop: &'a CancellationToken) -> PrepareFuture<'a>;
+    fn prepare<'a>(&'a self, call: &'a ToolCall, stops: Stops<'a>) -> PrepareFuture<'a>;
 }

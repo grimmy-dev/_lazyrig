@@ -12,7 +12,7 @@ what a tool does.
 | `write_file` | `path`, `content` | a new file, or the whole new content of an old one |
 | `delete` | `path` | a file or a folder moved to the OS trash |
 | `recall` | `id`, `offset?` | an old turn of this session, the whole output of a `shell` or `fetch_url` call, or a kept fact |
-| `shell` | `cmd`, `timeout?` | the output of a command, errors in place, and how it ended |
+| `shell` | `cmd`, `timeout?`, `background?` | the output of a command, errors in place, and how it ended |
 | `fetch_url` | `url` | a web page as markdown, or a text file, and how to read on |
 | `write_todos` | `items` | the plan for the work: done steps stay, the rest is replaced |
 | `save_memory` | `title`, `digest`, `body` | a fact kept for later sessions of this project |
@@ -61,6 +61,9 @@ what a tool does.
 - On a stop, a timeout or its own end, everything it started gets a request to end, and after 2 s the kill. Two
   things escape: a process that makes its own session, and all of them when lazyrig itself is killed with `kill -9`.
 - It ends after 30 minutes, or after 5 minutes without output. The model can only ask for less.
+- With `background` the call gives an id at once and the command runs on, at most 8 at a time. `recall` reads its output
+  while it runs. It ends after 30 minutes without output, and with the session: also on Ctrl-C and when you close the
+  terminal. Only a `kill -9` or a crash of lazyrig can leave it running.
 
 - A command that worked and printed more than 40 lines gives back the last 40. A failed one gives its start and its end.
   The whole stays in the session, and `recall` reads it.

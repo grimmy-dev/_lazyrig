@@ -9,7 +9,13 @@ mod provider;
 mod sessions;
 mod setup;
 
-use std::{env, path::Path, process::ExitCode, time::Instant};
+use std::{
+    env,
+    io::{self, Write},
+    path::Path,
+    process::ExitCode,
+    time::Instant,
+};
 
 use anyhow::Context;
 use clap::Parser;
@@ -151,7 +157,11 @@ async fn chat(
     // An empty session is gone after the close.
     match session.is_empty() {
         Ok(true) => {}
-        Ok(false) => eprintln!("to go on: lazyrig --plain -r {}", session.id()),
+        // The terminal can be gone, and `eprintln!` would panic then.
+        Ok(false) => {
+            let line = format!("to go on: lazyrig --plain -r {}\n", session.id());
+            let _ = io::stderr().write_all(line.as_bytes());
+        }
         Err(e) => tracing::error!("cannot tell if the session is empty: {e}"),
     }
     // The agent is gone, so no line can follow. The replies are saved already: no exit code for this.

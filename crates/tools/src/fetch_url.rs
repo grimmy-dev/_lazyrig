@@ -313,6 +313,7 @@ fn answer(head: &str, text: &str, kept: Option<ToolId>, failed: bool) -> ToolOut
         change: None,
         kept,
         todo: None,
+        background: None,
     }
 }
 

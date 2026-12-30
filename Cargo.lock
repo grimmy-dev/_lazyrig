@@ -1513,6 +1513,7 @@ dependencies = [
  "lazyrig-core",
  "lazyrig-ports",
  "parking_lot 0.13.0",
+ "serde_json",
  "tokio",
  "tokio-util",
  "tracing",
@@ -1587,6 +1588,7 @@ version = "0.0.0"
 dependencies = [
  "futures-core",
  "lazyrig-core",
+ "tokio",
  "tokio-util",
 ]
 

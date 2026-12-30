@@ -16,7 +16,9 @@ pub use error::{ContextError, LedgerError, ModelError, NotSaved};
 pub use ledger::Ledger;
 pub use models::{FrameStream, ModelCall, Models};
 pub use settings::Settings;
-pub use tools::{PrepareFuture, PreparedCall, ToolFuture, ToolOutput, ToolRunner};
+pub use tools::{
+    Background, PrepareFuture, PreparedCall, Stops, ToolFuture, ToolOutput, ToolRunner,
+};
 
 #[cfg(test)]
 mod tests {

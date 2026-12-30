@@ -9,6 +9,7 @@ mod error;
 mod fetch_url;
 mod harmless;
 mod list_dir;
+mod live;
 mod memory;
 mod output;
 mod page;
@@ -32,13 +33,14 @@ use lazyrig_core::{
     prompt::{ToolCall, ToolDef},
 };
 use lazyrig_disk::paths::Project;
-use lazyrig_ports::{Clock, PrepareFuture, PreparedCall, ToolOutput, ToolRunner};
+use lazyrig_ports::{Clock, PrepareFuture, PreparedCall, Stops, ToolOutput, ToolRunner};
 use lazyrig_store::Session;
 use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
 
 use error::ToolError;
 use fetch_url::Pages;
+use live::Live;
 use project::Place;
 use seen::Seen;
 
@@ -72,6 +74,7 @@ pub struct Tools {
     pages: Arc<Pages>,
     /// The folders of kept facts.
     memory: Arc<[PathBuf; 2]>,
+    live: Live,
 }
 
 impl Tools {
@@ -85,6 +88,7 @@ impl Tools {
             session,
             seen: Arc::default(),
             pages: Arc::default(),
+            live: Live::default(),
         }
     }
 }
@@ -94,9 +98,9 @@ impl ToolRunner for Tools {
         &DEFS
     }
 
-    fn prepare<'a>(&'a self, call: &'a ToolCall, stop: &'a CancellationToken) -> PrepareFuture<'a> {
+    fn prepare<'a>(&'a self, call: &'a ToolCall, stops: Stops<'a>) -> PrepareFuture<'a> {
         Box::pin(async move {
-            let args = &call.args;
+            let (args, stop) = (&call.args, stops.turn);
             match &*call.name {
                 "read_file" => {
                     self.prepare_as::<read_file::Args>("read_file", args, stop)
@@ -119,9 +123,9 @@ impl ToolRunner for Tools {
                         .await
                 }
                 "delete" => self.prepare_as::<delete::Args>("delete", args, stop).await,
-                "shell" => shell::prepare(&self.root, &self.clock, &self.session, args, stop).await,
+                "shell" => shell::prepare(self, args, stops).await,
                 "fetch_url" => fetch_url::prepare(&self.session, &self.pages, args, stop),
-                "recall" => recall::prepare(&self.session, &self.memory, args),
+                "recall" => recall::prepare(self, args),
                 "save_memory" => memory::prepare(&self.memory[0], args),
                 "write_todos" => todo::prepare_write(&self.session, args),
                 "complete_todos" => todo::prepare_complete(&self.session, args),
@@ -297,6 +301,7 @@ fn output(result: Result<Done, ToolError>) -> ToolOutput {
         change,
         kept: None,
         todo: None,
+        background: None,
     }
 }
 
@@ -334,7 +339,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn project_in(dir: PathBuf) -> Project {
+    pub(crate) fn project_in(dir: PathBuf) -> Project {
         Project {
             home: dir.join("home"),
             dir,
@@ -371,7 +376,11 @@ pub(crate) mod tests {
     /// Prepares a call in a turn that nobody stops.
     async fn prepare<'a>(tools: &'a Tools, call: &'a ToolCall) -> PreparedCall<'a> {
         static NEVER: LazyLock<CancellationToken> = LazyLock::new(CancellationToken::new);
-        tools.prepare(call, &NEVER).await
+        let stops = Stops {
+            turn: &NEVER,
+            agent: &NEVER,
+        };
+        tools.prepare(call, stops).await
     }
 
     #[tokio::test]

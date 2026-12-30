@@ -1,23 +1,22 @@
 //! One turn, from the user line to `TurnEnd`.
 
-use std::{sync::Arc, time::Duration};
+use std::{fmt::Write, future::ready, sync::Arc, time::Duration};
 
 use futures_util::StreamExt;
 use lazyrig_core::{
     event::{Accepted, Answer, ApprovalRequest, Cut, EventKind, Failure, MARK_CANCELLED, ToolDone},
+    id::ToolId,
     ledger::{NewMessage, Role, ToolRecord, Turn, Usage},
-    prompt::{Frame, Part, Step, StopReason, ToolResult, UsageDelta},
+    prompt::{Frame, Part, Step, StopReason, ToolDef, ToolResult, UsageDelta},
     provider::{ProviderName, ProviderRecord},
     status::Status,
     time::{TickId, TickKind},
 };
-use lazyrig_ports::{
-    ModelCall, ModelError, NotSaved, PreparedCall, Settings, ToolOutput, ToolRunner,
-};
+use lazyrig_ports::{ModelCall, ModelError, NotSaved, PreparedCall, Settings, Stops, ToolOutput};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use crate::{fold, worker::Worker};
+use crate::{fold, rig::STOP_TASK, worker::Worker};
 
 /// Most model calls in one turn, so a model that loops on tools ends.
 const STEPS_MAX: usize = 50;
@@ -29,24 +28,32 @@ const REFUSED: &str =
 /// What the model reads when nobody can answer.
 const UNATTENDED: &str = "error: nobody is there to allow this call. Do without it, and say in your reply what is missing.";
 
-/// Run one turn for `text`: record the line, call the model, record the reply.
-pub(crate) async fn run(w: &mut Worker, text: String, cancel: &CancellationToken) {
+/// Run one turn for `lines`, at least one: record them, call the model, record the reply.
+pub(crate) async fn run(w: &mut Worker, lines: Vec<String>, cancel: &CancellationToken) {
     let clock = &w.rig.adapters.clock;
     let tick = clock.start(TickKind::Turn, w.scope, None, None);
-    let line = NewMessage {
-        turn: Turn::New,
-        role: Role::User,
-        content: text,
-        digest: None,
-        usage: None,
-        duration: None,
-    };
-    let conv = match w.ledger.append(line) {
-        Ok(conv) => conv,
-        Err(err) => {
-            let detail = err.to_string().into();
-            return fail(w, Failure::Ledger { detail }, tick).await;
+    let mut turn = Turn::New;
+    let mut conv = None;
+    for content in lines {
+        let line = NewMessage {
+            turn,
+            role: Role::User,
+            content,
+            digest: None,
+            usage: None,
+            duration: None,
+        };
+        match w.ledger.append(line) {
+            Ok(joined) => conv = Some(joined),
+            Err(err) => {
+                let detail = err.to_string().into();
+                return fail(w, Failure::Ledger { detail }, tick).await;
+            }
         }
+        turn = Turn::Same;
+    }
+    let Some(conv) = conv else {
+        return;
     };
     tracing::Span::current().record("conv", tracing::field::display(conv));
     w.emit(EventKind::TurnStart { conv }).await;
@@ -225,14 +232,14 @@ async fn model_step(
 ) -> StepEnd {
     // Local Arcs, so the stream borrows them and not `w`: `emit` below needs `&mut w`.
     let models = Arc::clone(&w.rig.adapters.models);
-    let tools = Arc::clone(&w.rig.adapters.tools);
+    let rig = Arc::clone(&w.rig);
     let model: Arc<str> = Arc::from(&*w.params.model);
     let call = ModelCall {
         provider: record,
         model: &w.params.model,
         system,
         messages: w.ctx.messages(),
-        tools: tools.defs(),
+        tools: &rig.defs,
         generation: w.params.generation,
     };
     let mut stream = models.send(call);
@@ -288,41 +295,22 @@ async fn model_step(
 async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Result<(), Outcome> {
     let tools = Arc::clone(&w.rig.adapters.tools);
     let clock = Arc::clone(&w.rig.adapters.clock);
-    let settings = Arc::clone(&w.rig.adapters.settings);
+    let agent = w.token.clone();
+    let stops = Stops {
+        turn: cancel,
+        agent: &agent,
+    };
     let mut results = Vec::new();
-    let (mut said_yes, mut said_no) = (false, false);
+    let mut said = Said::default();
     for call in step.calls() {
-        let name = known(&*tools, &call.name);
-        let prepared = or_stop(cancel, tools.prepare(call, cancel)).await?;
-        let PreparedCall { label, ask, run } = prepared;
-        let always = ask.as_ref().and_then(|request| request.always.clone());
-        let is_allowed = always
-            .as_ref()
-            .is_some_and(|arg| settings.is_allowed(name, arg));
-        let refused = match ask {
-            None => None,
-            Some(_) if is_allowed => {
-                tracing::info!(tool = name, "allowed before");
-                None
-            }
-            Some(request) => {
-                let answer = ask_user(w, cancel, request).await?;
-                tracing::info!(tool = name, ?answer, "user asked");
-                said_yes |= matches!(answer, Answer::Yes | Answer::Always);
-                said_no |= answer == Answer::No;
-                if let (Answer::Always, Some(arg)) = (answer, always)
-                    && let Err(why) = remember(Arc::clone(&settings), name, arg).await
-                {
-                    tracing::warn!(tool = name, "permission not saved");
-                    w.emit(EventKind::NotSaved(why.0)).await;
-                }
-                match answer {
-                    Answer::Yes | Answer::Always => None,
-                    Answer::No => Some(REFUSED),
-                    Answer::Unattended => Some(UNATTENDED),
-                }
-            }
+        let name = known(&w.rig.defs, &call.name);
+        let prepared = if name == STOP_TASK.name {
+            stop_task(w, &call.args).await
+        } else {
+            or_stop(cancel, tools.prepare(call, stops)).await?
         };
+        let PreparedCall { label, ask, run } = prepared;
+        let refused = permit(w, cancel, name, ask, &mut said).await?;
 
         // Starts after the answer: the user's thinking is not the tool's time.
         let tick = clock.start(TickKind::Tools, w.scope, None, None);
@@ -335,6 +323,7 @@ async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Re
                 change: None,
                 kept: None,
                 todo: None,
+                background: None,
             },
         };
         let took = clock.stop(tick).unwrap_or_default();
@@ -344,7 +333,13 @@ async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Re
             change,
             kept,
             todo,
+            background,
         } = done;
+
+        // Before anything can fail: from here on the close waits for its end.
+        if let Some(job) = background {
+            w.jobs.add(job);
+        }
 
         let bytes = text.len();
         // No arguments and no label: they come from the model and can quote the user.
@@ -377,16 +372,67 @@ async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Re
             text,
         });
     }
+    // The model reads it before its next step. After the last result, because each one must answer its call.
+    let landed = w.landed().await;
+    if let Some(last) = results.last_mut() {
+        for line in landed {
+            let _ = write!(last.text, "\n\n{line}");
+        }
+    }
     w.ctx.step(step);
     w.ctx.feed(results);
     // The last call can end through a stop, and after the last step nothing else looks for one.
     if cancel.is_cancelled() {
         return Err(Outcome::Cancelled);
     }
-    if said_no && !said_yes {
+    if said.no && !said.yes {
         return Err(Outcome::Cut(Cut::NotAllowed));
     }
     Ok(())
+}
+
+/// What the user answered in one step.
+#[derive(Default)]
+struct Said {
+    yes: bool,
+    no: bool,
+}
+
+/// Asks the user when the call needs it. Gives what the model reads when the call may not run.
+async fn permit(
+    w: &mut Worker,
+    cancel: &CancellationToken,
+    name: &'static str,
+    ask: Option<ApprovalRequest>,
+    said: &mut Said,
+) -> Result<Option<&'static str>, Outcome> {
+    let Some(request) = ask else {
+        return Ok(None);
+    };
+    let settings = Arc::clone(&w.rig.adapters.settings);
+    let always = request.always.clone();
+    if always
+        .as_ref()
+        .is_some_and(|arg| settings.is_allowed(name, arg))
+    {
+        tracing::info!(tool = name, "allowed before");
+        return Ok(None);
+    }
+    let answer = ask_user(w, cancel, request).await?;
+    tracing::info!(tool = name, ?answer, "user asked");
+    said.yes |= matches!(answer, Answer::Yes | Answer::Always);
+    said.no |= answer == Answer::No;
+    if let (Answer::Always, Some(arg)) = (answer, always)
+        && let Err(why) = remember(settings, name, arg).await
+    {
+        tracing::warn!(tool = name, "permission not saved");
+        w.emit(EventKind::NotSaved(why.0)).await;
+    }
+    Ok(match answer {
+        Answer::Yes | Answer::Always => None,
+        Answer::No => Some(REFUSED),
+        Answer::Unattended => Some(UNATTENDED),
+    })
 }
 
 /// Save an "always", off the runtime because it writes a file.
@@ -428,9 +474,37 @@ pub(crate) async fn or_stop<T>(
     }
 }
 
+/// `stop_task`: ends one background command and says how it went, so its end is no news later.
+async fn stop_task(w: &mut Worker, args: &str) -> PreparedCall<'static> {
+    let args: serde_json::Value = serde_json::from_str(args).unwrap_or_default();
+    let id = args.get("id").and_then(|id| id.as_str());
+    let id = id.and_then(|id| id.trim().parse::<ToolId>().ok());
+    let ended = match id {
+        Some(id) => w.jobs.stop(id).await,
+        None => None,
+    };
+    let failed = ended.is_none();
+    let text = match ended {
+        Some(ended) => format!("stopped {} · {}", ended.id, ended.how),
+        None => "error: no command with that id runs in the background".to_owned(),
+    };
+    PreparedCall {
+        label: id.map(|id| id.as_str().into()).unwrap_or_default(),
+        ask: None,
+        run: Box::pin(ready(ToolOutput {
+            text,
+            failed,
+            change: None,
+            kept: None,
+            todo: None,
+            background: None,
+        })),
+    }
+}
+
 /// The tool's name when it exists. A made-up name is the model's text, so it is not shown or logged.
-fn known(tools: &dyn ToolRunner, name: &str) -> &'static str {
-    let def = tools.defs().iter().find(|def| def.name == name);
+fn known(defs: &[ToolDef], name: &str) -> &'static str {
+    let def = defs.iter().find(|def| def.name == name);
     def.map_or("unknown", |def| def.name)
 }
 

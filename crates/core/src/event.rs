@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use crate::{
-    id::ConvId,
+    id::{ConvId, ToolId},
     ledger::{TodoItem, Usage},
     prompt::RetryReason,
     provider::ProviderName,
@@ -45,6 +45,13 @@ pub enum EventKind {
     NotSaved(Box<str>),
     /// A tool call ended.
     Tool(Box<ToolDone>),
+    /// A background command ended.
+    ShellEnd {
+        /// The id of its output.
+        id: ToolId,
+        /// How, in a few words.
+        how: Box<str>,
+    },
     /// The model changed its plan. Holds all of it.
     Todo(Box<[TodoItem]>),
     /// The oldest turns are being summed up, before the first model call of a turn.

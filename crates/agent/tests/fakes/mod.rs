@@ -13,17 +13,17 @@ use lazyrig_core::{
     event::{ApprovalRequest, Event},
     id::{ConvId, ToolId},
     ledger::{ArchiveFold, NewMessage, ToolRecord},
-    prompt::{Frame, Msg, Part, Step, StopReason, ToolCall, ToolDef, ToolResult},
+    prompt::{Frame, Msg, Part, Running, Step, StopReason, ToolCall, ToolDef, ToolResult},
     provider::{Dialect, EntityParams, Generation, ProviderRecord},
     scope::Scope,
     time::{TickId, TickKind, WatchKind},
 };
 use lazyrig_ports::{
-    Clock, Context, ContextError, FoldRequest, FrameStream, Ledger, LedgerError, ModelCall,
-    ModelError, Models, NotSaved, PrepareFuture, PreparedCall, Settings, ToolOutput, ToolRunner,
-    Watch,
+    Background, Clock, Context, ContextError, FoldRequest, FrameStream, Ledger, LedgerError,
+    ModelCall, ModelError, Models, NotSaved, PrepareFuture, PreparedCall, Settings, Stops,
+    ToolOutput, ToolRunner, Watch,
 };
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 /// What every turn takes on the fake clock.
@@ -76,7 +76,7 @@ impl FakeContext {
 }
 
 impl Context for FakeContext {
-    fn build(&mut self) -> Result<(), ContextError> {
+    fn build(&mut self, _: &[Running]) -> Result<(), ContextError> {
         if self.folds == 0 {
             return Ok(());
         }
@@ -167,6 +167,29 @@ impl Settings for FakeSettings {
     }
 }
 
+/// Ends the job of `serve`.
+pub static SERVED: Notify = Notify::const_new();
+
+/// A job that runs until it is stopped or `SERVED` is told.
+fn job(agent: &CancellationToken) -> Background {
+    let (tell, done) = oneshot::channel();
+    let cancel = agent.child_token();
+    let ended = cancel.clone();
+    tokio::spawn(async move {
+        let how = tokio::select! {
+            () = ended.cancelled() => "stopped",
+            () = SERVED.notified() => "exit 0",
+        };
+        tell.send(how.into()).unwrap();
+    });
+    Background {
+        id: "t0000005".parse().unwrap(),
+        label: "serve".into(),
+        done,
+        cancel,
+    }
+}
+
 /// `save` has started.
 pub static SAVING: Notify = Notify::const_new();
 
@@ -189,6 +212,11 @@ impl ToolRunner for FakeTools {
                     params: "{}",
                 },
                 ToolDef {
+                    name: "serve",
+                    description: "",
+                    params: "{}",
+                },
+                ToolDef {
                     name: "save",
                     description: "",
                     params: "{}",
@@ -197,7 +225,7 @@ impl ToolRunner for FakeTools {
         }
     }
 
-    fn prepare<'a>(&'a self, call: &'a ToolCall, stop: &'a CancellationToken) -> PrepareFuture<'a> {
+    fn prepare<'a>(&'a self, call: &'a ToolCall, stops: Stops<'a>) -> PrepareFuture<'a> {
         Box::pin(async {
             PreparedCall {
                 label: "here".into(),
@@ -211,7 +239,7 @@ impl ToolRunner for FakeTools {
                 run: Box::pin(async {
                     if &*call.name == "save" {
                         SAVING.notify_one();
-                        stop.cancelled().await;
+                        stops.turn.cancelled().await;
                     }
                     ToolOutput {
                         text: format!("saw {}", call.args),
@@ -219,6 +247,7 @@ impl ToolRunner for FakeTools {
                         change: None,
                         kept: None,
                         todo: (&*call.name == "look").then(Vec::new),
+                        background: (&*call.name == "serve").then(|| job(stops.agent)),
                     }
                 }),
             }

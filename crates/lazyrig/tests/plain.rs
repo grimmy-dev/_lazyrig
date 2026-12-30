@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    io::Write,
+    io::{BufRead, BufReader, Write},
     os::unix::fs::PermissionsExt,
     path::Path,
     process::{Command, Output, Stdio},
@@ -134,6 +134,30 @@ fn a_session_can_be_listed_and_opened_again() {
     let out = run(lazyrig(home.path(), &["-r"]), b"");
     let list = String::from_utf8(out.stdout).unwrap();
     assert_eq!(list, format!("{id}  just now  first question\n"));
+}
+
+#[test]
+fn a_closed_terminal_ends_the_session_in_order() {
+    let home = home(
+        "providers.p = { dialect = 'chat-completions', base_url = 'https://p.invalid' }\nmodel = 'p/m1'",
+    );
+    for signal in ["-HUP", "-TERM", "-INT"] {
+        let mut child = lazyrig(home.path(), &["--plain"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The header comes when it is ready.
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        stderr.read_line(&mut String::new()).unwrap();
+        // A closed terminal also takes no more text.
+        drop(stderr);
+        let pid = child.id().to_string();
+        let sent = Command::new("kill").args([signal, &pid]).status().unwrap();
+        assert!(sent.success());
+        assert_eq!(child.wait().unwrap().code(), Some(130), "{signal}");
+    }
 }
 
 #[test]

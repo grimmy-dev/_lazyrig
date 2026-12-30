@@ -13,7 +13,8 @@ publish.workspace = true
 lazyrig-core.workspace = true
 lazyrig-ports.workspace = true
 parking_lot.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util.workspace = true
 futures-util.workspace = true
 tracing.workspace = true

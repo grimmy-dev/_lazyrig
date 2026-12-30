@@ -12,6 +12,7 @@ publish.workspace = true
 [dependencies]
 futures-core.workspace = true
 lazyrig-core.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 tokio-util.workspace = true
 
 [lints]

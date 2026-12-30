@@ -63,7 +63,7 @@ With no answer, such as offline, it says so and saves the key.
 | 1 | the last turn failed, or `key set` or `provider add` failed |
 | 2 | bad flags, unreadable config or data, no model set, or a session that is not there or open elsewhere |
 | 101 | the agent task panicked |
-| 130 | Ctrl-C |
+| 130 | Ctrl-C, a closed terminal, or `kill` |
 
 ## Log
 

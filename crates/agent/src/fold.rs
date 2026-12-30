@@ -30,7 +30,7 @@ pub(crate) async fn build(
     cancel: &CancellationToken,
 ) -> Result<(), Outcome> {
     for folds in 0.. {
-        let request = match w.ctx.build() {
+        let request = match w.ctx.build(&w.jobs.running()) {
             Ok(()) => return Ok(()),
             Err(ContextError::HeadTooBig(request)) if folds < FOLDS_MAX => request,
             Err(err) => {

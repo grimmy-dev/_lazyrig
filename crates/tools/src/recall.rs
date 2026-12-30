@@ -1,6 +1,6 @@
 //! `recall`: an old turn of this session, the output of a tool call or a kept fact, in full.
 
-use std::{fmt::Write, path::PathBuf, sync::Arc};
+use std::{fmt::Write, sync::Arc};
 
 use lazyrig_core::{
     id::{ConvId, ToolId},
@@ -8,11 +8,11 @@ use lazyrig_core::{
     prompt::ToolDef,
 };
 use lazyrig_ports::PreparedCall;
-use lazyrig_store::{Session, StoredTurn};
+use lazyrig_store::StoredTurn;
 use serde::Deserialize;
 
 use crate::{
-    blocking,
+    Tools, blocking,
     error::ToolError,
     failed,
     memory::{self, Slug},
@@ -46,11 +46,7 @@ enum Id {
 }
 
 /// Checks a call. It needs no yes: the talk is what the model saw already.
-pub(crate) fn prepare<'a>(
-    session: &Arc<Session>,
-    memory: &Arc<[PathBuf; 2]>,
-    args: &str,
-) -> PreparedCall<'a> {
+pub(crate) fn prepare<'a>(tools: &Tools, args: &str) -> PreparedCall<'a> {
     let args: Args = match serde_json::from_str(args) {
         Ok(args) => args,
         Err(err) => return failed("", err.into()),
@@ -63,21 +59,35 @@ pub(crate) fn prepare<'a>(
         (.., Some(fact)) => Id::Fact(fact),
         _ => return failed(id, ToolError::NoSuchId),
     };
-    let (session, memory) = (Arc::clone(session), Arc::clone(memory));
+    let (session, memory) = (Arc::clone(&tools.session), Arc::clone(&tools.memory));
+    let live = tools.live.clone();
     PreparedCall {
         label,
         ask: None,
         run: Box::pin(async move {
             let read = blocking(move |_| {
+                let mut age = None;
                 let text = match id {
                     Id::Turn(id) => session.turn(id)?.map(|turn| render(id, &turn)),
-                    Id::Output(id) => session
-                        .output(id)?
-                        .map(|bytes| clean(&String::from_utf8_lossy(&bytes))),
+                    Id::Output(id) => {
+                        // Before the read: a command that ends in between must not look over with half its text.
+                        age = live.age(id);
+                        let bytes = session.output(id)?;
+                        let bytes = bytes.or_else(|| age.map(|_| b"(no output yet)".to_vec()));
+                        bytes.map(|bytes| clean(&String::from_utf8_lossy(&bytes)))
+                    }
                     Id::Fact(slug) => memory::recall(&memory, &slug)?,
                 };
                 let text = text.ok_or(ToolError::NoSuchId)?;
-                Ok(part(&text, args.offset.unwrap_or(1).max(1)).into())
+                let mut text = part(&text, args.offset.unwrap_or(1).max(1));
+                if let Some(age) = age {
+                    let _ = write!(
+                        text,
+                        "\n(still running {}s · recall again for more)",
+                        age.as_secs()
+                    );
+                }
+                Ok(text.into())
             });
             output(read.await)
         }),

@@ -84,6 +84,10 @@ impl Redactor {
         }
     }
 
+    pub(crate) fn is_mid_line(&self) -> bool {
+        !self.line.is_empty()
+    }
+
     /// Puts the last, unfinished line into `out`.
     pub(crate) fn flush(&mut self, out: &mut Vec<u8>) {
         let line = std::mem::take(&mut self.line);

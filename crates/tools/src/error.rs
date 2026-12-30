@@ -55,6 +55,8 @@ pub(crate) enum ToolError {
     Slow(u64),
     #[error("the page cannot be read")]
     Unreadable,
+    #[error("too many commands run in the background, stop one first")]
+    ManyCommands,
     #[error("choose another title, with a few plain words in a-z")]
     BadTitle,
     #[error("a list has at most {0} steps")]

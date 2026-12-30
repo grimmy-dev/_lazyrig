@@ -34,6 +34,10 @@ A call that needs permission waits: the turn sends an `Approval` event, and the 
 does not touch the other calls of the same step: each still runs or gets its own question. After them the turn
 ends, unless one of those questions got a yes. With nobody there to answer, as in a pipe, the turn goes on and the
 model does without that call. A stop closes the question, so a late yes allows nothing.
+A background command belongs to the agent, not to its turn, so a stop leaves it running. When it ends, the model reads
+`[landed] <id> …` before its next step. With no turn running, the end starts one, at most ten in a row without a line from
+you. `stop_task` is the agent's own tool, because the agent holds that work. `close` stops all of it and waits up to 4 s.
+
 A running tool gets the stop signal and ends by itself. The turn waits for it, so what it did is always reported.
 
 ## Test

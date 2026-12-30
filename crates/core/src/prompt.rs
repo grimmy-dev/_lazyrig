@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use crate::id::ToolId;
+
 /// One block of a message.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Part {
@@ -150,6 +152,15 @@ pub enum Frame {
     Usage(UsageDelta),
     /// End of step.
     Done(StopReason),
+}
+
+/// A command that runs in the background.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Running {
+    /// The id of its output.
+    pub id: ToolId,
+    /// The command, on one line and cut when long.
+    pub label: Box<str>,
 }
 
 /// Why an attempt is tried again.

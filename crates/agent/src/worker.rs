@@ -1,6 +1,6 @@
 //! The task that owns one scope and runs its turns.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use lazyrig_core::{
     event::{Event, EventKind},
@@ -14,9 +14,15 @@ use tracing::{Instrument, field::Empty};
 
 use crate::{
     agent::{OpenQuestion, Setup, TurnStop},
+    jobs::{Ended, Jobs},
     rig::Rig,
     turn,
 };
+
+/// Most turns in a row that start by themselves.
+const UNASKED_MAX: u8 = 10;
+/// Longest wait for background work at the end. A command gets 2 s to clean up, then the kill.
+const STOP_MAX: Duration = Duration::from_secs(4);
 
 /// A message to the worker.
 pub(crate) enum Input {
@@ -33,8 +39,11 @@ pub(crate) struct Worker {
     pub(crate) ledger: Arc<dyn Ledger>,
     pub(crate) ctx: Box<dyn Context>,
     pub(crate) question: OpenQuestion,
+    pub(crate) jobs: Jobs,
+    /// Turns in a row that no user line started.
+    unasked: u8,
     inbox: mpsc::Receiver<Input>,
-    token: CancellationToken,
+    pub(crate) token: CancellationToken,
     turn_stop: TurnStop,
 }
 
@@ -59,6 +68,8 @@ impl Worker {
             ledger,
             ctx,
             question,
+            jobs: Jobs::default(),
+            unasked: 0,
             inbox,
             token,
             turn_stop,
@@ -73,20 +84,44 @@ impl Worker {
                 biased;
                 () = self.token.cancelled() => break,
                 input = self.inbox.recv() => match input {
-                    Some(Input::Send(text)) => self.run_turn(text).await,
+                    Some(Input::Send(text)) => {
+                        self.unasked = 0;
+                        self.run_turn(Some(text)).await;
+                    }
                     None => break,
                 },
+                // Later ends wait for the next user line, so a model cannot go on alone for ever.
+                Some(ended) = self.jobs.next(), if self.unasked < UNASKED_MAX => {
+                    self.unasked += 1;
+                    self.jobs.put_back(ended);
+                    self.run_turn(None).await;
+                }
             }
         }
+        self.jobs.stop_all(STOP_MAX).await;
     }
 
-    async fn run_turn(&mut self, text: String) {
+    /// The lines for the model about the jobs that ended. The user sees each one too.
+    pub(crate) async fn landed(&mut self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for ended in self.jobs.ended() {
+            lines.push(ended.line());
+            let Ended { id, how } = ended;
+            self.emit(EventKind::ShellEnd { id, how }).await;
+        }
+        lines
+    }
+
+    /// One turn for a user line, for jobs that ended, or for both.
+    async fn run_turn(&mut self, text: Option<String>) {
+        let mut lines: Vec<String> = text.into_iter().collect();
+        lines.extend(self.landed().await);
         let cancel = self.token.child_token();
         // Each lock is one statement, so no guard lives across an await.
         *self.turn_stop.lock() = Some(cancel.clone());
         // Every line logged inside a turn carries these, whatever crate it comes from.
         let span = tracing::info_span!("turn", scope = %self.scope, conv = Empty);
-        turn::run(self, text, &cancel).instrument(span).await;
+        turn::run(self, lines, &cancel).instrument(span).await;
         *self.turn_stop.lock() = None;
     }
 

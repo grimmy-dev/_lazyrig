@@ -280,6 +280,79 @@ async fn a_no_ends_the_turn_after_the_other_calls_of_its_step() {
 }
 
 #[tokio::test]
+async fn a_background_job_reports_its_end_and_can_be_stopped() {
+    let stop = |id: &str| {
+        let call = ToolCall {
+            id: "2".into(),
+            name: "stop_task".into(),
+            args: format!(r#"{{"id":"{id}","why":null}}"#).into(),
+            extra: None,
+        };
+        vec![
+            Ok(Frame::Call(Box::new(call))),
+            Ok(Frame::Done(StopReason::ToolUse)),
+        ]
+    };
+    let says = |text: &str| {
+        vec![
+            Ok(Frame::Text(text.into())),
+            Ok(Frame::Done(StopReason::End)),
+        ]
+    };
+    let scripts = vec![
+        call_step("", &["serve"]),
+        says("started"),
+        says("saw the end"),
+        call_step("", &["serve"]),
+        stop("t0000009"),
+        stop("t0000005"),
+    ];
+    let (rig, mut events, setup, ledger) = fakes::setup(scripts, false);
+    let agent = Agent::start_session(rig, setup, &CancellationToken::new());
+    agent.send("one".to_owned()).unwrap();
+    turn(&mut events).await;
+
+    // It ends while nobody talks: the model gets a turn of its own.
+    fakes::SERVED.notify_one();
+    let kinds = turn(&mut events).await;
+    assert!(
+        matches!(&kinds[0], EventKind::ShellEnd { how, .. } if &**how == "exit 0"),
+        "{kinds:?}"
+    );
+
+    agent.send("two".to_owned()).unwrap();
+    let kinds = turn(&mut events).await;
+    let failed: Vec<_> = kinds
+        .iter()
+        .filter_map(|kind| match kind {
+            EventKind::Tool(tool) => Some((&*tool.name, tool.failed)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        failed,
+        [("serve", false), ("stop_task", true), ("stop_task", false)]
+    );
+    // The one who stopped it knows, so its end is no news.
+    assert!(
+        !kinds
+            .iter()
+            .any(|kind| matches!(kind, EventKind::ShellEnd { .. }))
+    );
+    let lines = ledger.contents();
+    assert_eq!(
+        lines[2..4],
+        ["[landed] t0000005 shell exit 0", "saw the end"]
+    );
+    assert!(
+        lines[5].ends_with("stopped t0000005 · stopped"),
+        "{}",
+        lines[5]
+    );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_long_archive_is_folded_before_the_turn() {
     let says = |text: &str| {
         vec![

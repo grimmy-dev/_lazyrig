@@ -2,7 +2,9 @@
 
 use std::{
     borrow::Cow,
-    io::{self, IsTerminal},
+    future::poll_fn,
+    io::{self, IsTerminal, Write},
+    task::Poll,
     time::Duration,
 };
 
@@ -18,11 +20,25 @@ use tokio::{
     fs::File,
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, Lines},
     select,
-    signal::ctrl_c,
+    signal::unix::{Signal, SignalKind, signal},
     sync::mpsc,
 };
 
 use crate::protocol::Command;
+
+/// A line on stderr. `eprintln!` panics when the terminal is gone, and then nobody would stop what still runs.
+macro_rules! say {
+    ($($text:tt)*) => {{
+        let _ = writeln!(io::stderr(), $($text)*);
+    }};
+}
+
+/// Like `say!`, and the cursor stays on the line.
+macro_rules! ask {
+    ($($text:tt)*) => {{
+        let _ = write!(io::stderr(), $($text)*);
+    }};
+}
 
 /// What a plain session shows on stderr.
 #[derive(Debug)]
@@ -48,12 +64,40 @@ pub enum Answers {
     Terminal(fn() -> io::Result<Terminal>),
 }
 
+/// Tells when lazyrig must end: Ctrl-C, a request from outside, or a terminal that was closed. One for the whole
+/// run, so none comes between two waits.
+struct Interrupts([Option<Signal>; 3]);
+
+impl Interrupts {
+    fn new() -> Self {
+        let kinds = [
+            SignalKind::interrupt(),
+            SignalKind::terminate(),
+            SignalKind::hangup(),
+        ];
+        // Without its handler a signal does what it always does: it ends the process.
+        Self(kinds.map(|kind| signal(kind).ok()))
+    }
+
+    async fn next(&mut self) {
+        poll_fn(|cx| {
+            let mut signals = self.0.iter_mut().flatten();
+            if signals.any(|signal| signal.poll_recv(cx).is_ready()) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+}
+
 /// How a plain session ended. The binary picks the exit code from it.
 #[derive(Debug, Default)]
 pub struct PlainEnd {
     /// The last turn ended in an error.
     pub last_failed: bool,
-    /// The user pressed Ctrl-C.
+    /// Ctrl-C, or another signal that asked it to end.
     pub interrupted: bool,
 }
 
@@ -88,7 +132,8 @@ pub async fn run_on(
     answers: Answers,
     mut out: impl AsyncWrite + Unpin,
 ) -> PlainEnd {
-    eprintln!("{}", options.header);
+    let mut interrupts = Interrupts::new();
+    say!("{}", options.header);
     let mut lines = input.lines();
     let mut end = PlainEnd::default();
     let tty = matches!(answers, Answers::Input);
@@ -97,16 +142,28 @@ pub async fn run_on(
     loop {
         // A pipe gets no prompt, so a log holds no noise.
         if tty {
-            eprint!("› ");
+            ask!("› ");
         }
 
+        let mut first = None;
         let line = select! {
             biased;
-            _ = ctrl_c() => {
+            () = interrupts.next() => {
                 end.interrupted = true;
                 break;
             }
             line = lines.next_line() => line,
+            // A background command ended, and the model goes on by itself.
+            event = events.recv() => match event {
+                None => break,
+                Some(event) => {
+                    if tty {
+                        say!();
+                    }
+                    first = Some(event);
+                    Ok(None)
+                }
+            },
         };
 
         match line {
@@ -116,7 +173,8 @@ pub async fn run_on(
                     break;
                 }
             }
-            Ok(None) | Err(_) => break,
+            Ok(None) | Err(_) if first.is_none() => break,
+            Ok(None) | Err(_) => {}
         }
 
         let mut asker = Asker {
@@ -124,7 +182,16 @@ pub async fn run_on(
             input: &mut lines,
             source: &mut answers,
         };
-        match wait_turn(options, &commands, &mut events, &mut asker, &mut out).await {
+        let turn = wait_turn(
+            options,
+            &commands,
+            first,
+            &mut events,
+            &mut interrupts,
+            &mut asker,
+            &mut out,
+        );
+        match turn.await {
             None => break,
             Some(turn) => {
                 end.last_failed = turn.failed;
@@ -181,38 +248,38 @@ impl<I: AsyncBufRead + Unpin> Asker<'_, I> {
 
     /// Show what a call wants and read the answer. Only `y`, `yes` and an offered `a` or `always` allow it.
     async fn ask(&mut self, request: &ApprovalRequest) -> Answer {
-        eprint!("{}", question(request));
+        ask!("{}", question(request));
         if self.yes {
-            eprintln!("  allowed by --yes");
+            say!("  allowed by --yes");
             return Answer::Yes;
         }
         if let Source::Unopened(open) = self.source {
             *self.source = match open() {
                 Ok(input) => Source::Terminal(input.lines()),
                 Err(e) => {
-                    eprintln!("  no terminal: {e}");
+                    say!("  no terminal: {e}");
                     Source::Nobody
                 }
             };
         }
         if matches!(self.source, Source::Nobody) {
-            eprintln!("  not allowed: nobody can answer here, --yes allows every call");
+            say!("  not allowed: nobody can answer here, --yes allows every call");
             return Answer::Unattended;
         }
         let choices = match request.always {
             Some(_) => "y/N/always",
             None => "y/N",
         };
-        eprint!("  allow? [{choices}] ");
+        ask!("  allow? [{choices}] ");
         let line = match self.line().await {
             None => return Answer::Unattended,
             Some(Err(e)) => {
-                eprintln!("\n  not allowed: cannot read the answer: {e}");
+                say!("\n  not allowed: cannot read the answer: {e}");
                 return Answer::No;
             }
             Some(Ok(None)) => {
                 // Ctrl-D leaves the cursor on the question's line.
-                eprintln!();
+                say!();
                 return Answer::No;
             }
             Some(Ok(Some(line))) => line,
@@ -225,11 +292,13 @@ impl<I: AsyncBufRead + Unpin> Asker<'_, I> {
     }
 }
 
-/// Print the turn's events until `TurnEnd`. `None` when the agent is gone.
+/// Print the turn's events until `TurnEnd`, `first` before the rest. `None` when the agent is gone.
 async fn wait_turn(
     options: &Options,
     commands: &mpsc::Sender<Command>,
+    mut first: Option<Event>,
     events: &mut mpsc::Receiver<Event>,
+    interrupts: &mut Interrupts,
     asker: &mut Asker<'_, impl AsyncBufRead + Unpin>,
     out: &mut (impl AsyncWrite + Unpin),
 ) -> Option<TurnDone> {
@@ -245,39 +314,50 @@ async fn wait_turn(
         select! {
             biased;
             // The guard keeps a second Ctrl-C from sending a second stop.
-            _ = ctrl_c(), if !interrupted => {
+            () = interrupts.next(), if !interrupted => {
                 let _ = commands.send(Command::Stop).await;
                 interrupted = true;
             }
-            event = events.recv() => match event?.kind {
+            event = async {
+                match first.take() {
+                    None => events.recv().await,
+                    first => first,
+                }
+            } => match event?.kind {
                 EventKind::Text(delta) => {
-                    // A closed stdout (`| head`) must not end the turn, so write errors are dropped.
-                    let _ = out.write_all(delta.as_bytes()).await;
-                    let _ = out.flush().await;
+                    // After a stop the reader of stdout can be the one that hangs.
+                    if !interrupted && !write_unless(interrupts.next(), out, &delta).await {
+                        let _ = commands.send(Command::Stop).await;
+                        interrupted = true;
+                    }
                     wrote = true;
                     mid_line = !delta.ends_with('\n');
                 }
-                EventKind::Retrying { attempt, after, reason } => eprintln!(
+                EventKind::Retrying { attempt, after, reason } => say!(
                     "  retrying · attempt {attempt} failed ({reason:?}), next in {}s",
                     after.as_secs()
                 ),
+                EventKind::ShellEnd { id, how } => {
+                    end_line(&mut mid_line);
+                    say!("  {id} in the background · {how}");
+                }
                 EventKind::Todo(items) => {
                     let plan = todo_lines(&items).unwrap_or_else(|| "all steps done".to_owned());
-                    eprintln!("{}", indented(&plan));
+                    say!("{}", indented(&plan));
                 }
-                EventKind::CondenseStart => eprintln!("  condensing older turns…"),
-                EventKind::CondenseEnd => eprintln!("  condensed older turns"),
+                EventKind::CondenseStart => say!("  condensing older turns…"),
+                EventKind::CondenseEnd => say!("  condensed older turns"),
                 EventKind::Usage(step) => used.add(step.counts),
                 EventKind::Tool(tool) => {
                     end_line(&mut mid_line);
-                    eprintln!("{}", tool_line(&tool));
+                    say!("{}", tool_line(&tool));
                     if let Some(change) = tool.change.as_ref().filter(|_| !change_shown) {
-                        eprint!("{}", indented(&change.lines));
+                        ask!("{}", indented(&change.lines));
                     }
                     change_shown = false;
                 }
                 EventKind::NotSaved(why) => {
-                    eprintln!("  not saved, so it counts until you quit · {why}");
+                    say!("  not saved, so it counts until you quit · {why}");
                 }
                 // After a stop the agent has closed the question already.
                 EventKind::Approval(_) if interrupted => {}
@@ -286,8 +366,8 @@ async fn wait_turn(
                     change_shown = request.change.is_some();
                     let command = select! {
                         biased;
-                        _ = ctrl_c() => {
-                            eprintln!();
+                        () = interrupts.next() => {
+                            say!();
                             interrupted = true;
                             Command::Stop
                         }
@@ -297,12 +377,13 @@ async fn wait_turn(
                 }
                 EventKind::Failed(f) => failure = Some(f),
                 EventKind::TurnEnd { status, took, cut } => {
-                    if wrote {
-                        let _ = out.write_all(b"\n").await;
-                        let _ = out.flush().await;
+                    if wrote && interrupted {
+                        say!("");
+                    } else if wrote {
+                        interrupted = !write_unless(interrupts.next(), out, "\n").await;
                     }
                     let used = options.usage.then_some(used);
-                    eprintln!("{}", footer(status, took, cut, failure.as_deref(), used));
+                    say!("{}", footer(status, took, cut, failure.as_deref(), used));
                     return Some(TurnDone { failed: status == Status::Error, interrupted });
                 }
                 _ => {}
@@ -311,10 +392,27 @@ async fn wait_turn(
     }
 }
 
+/// Writes `text`, or gives up and returns false when `stop` comes first. A pipe that nobody reads can hold a write
+/// for ever. A closed stdout (`| head`) must not end the turn, so write errors are dropped.
+async fn write_unless(
+    stop: impl Future<Output = ()>,
+    out: &mut (impl AsyncWrite + Unpin),
+    text: &str,
+) -> bool {
+    select! {
+        biased;
+        () = stop => false,
+        _ = async {
+            out.write_all(text.as_bytes()).await?;
+            out.flush().await
+        } => true,
+    }
+}
+
 /// Close a half text line before a line on stderr: on a terminal both streams share the screen.
 fn end_line(mid_line: &mut bool) {
     if *mid_line && std::io::stdout().is_terminal() {
-        eprintln!();
+        say!();
     }
     *mid_line = false;
 }
@@ -486,6 +584,14 @@ mod tests {
             got.push(command);
         }
         got
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_a_write_that_nobody_reads() {
+        let (mut stuck, _reader) = tokio::io::duplex(1);
+        assert!(write_unless(std::future::pending(), &mut stuck, "a").await);
+        let stop = tokio::task::yield_now();
+        assert!(!write_unless(stop, &mut stuck, "bc").await);
     }
 
     #[tokio::test]

@@ -24,5 +24,6 @@ The screens of lazyrig. Today that is `plain`, the line frontend; the full-scree
 - `--yes` allows every call, dangerous ones too, and still shows each question. It remembers nothing.
 - Each turn ends with a footer: `* done in 3.2s`, or why it failed. `Options::usage` adds its tokens, with
   cached ones apart: `* done in 3.2s · 24 in, 7 out, 5 cached`.
-- Ctrl-C during a turn stops it; Ctrl-C at the prompt ends the session.
+- Ctrl-C ends the session, and stops the turn first when one runs. A closed terminal and `kill` do the same.
+- When a background command ends, a turn can start while you type. Your line stays and is read after it.
 - It names `core` only, never the agent: intent goes out as a `Command`, results come in as `Event`s.
