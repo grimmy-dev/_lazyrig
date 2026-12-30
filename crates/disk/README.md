@@ -17,7 +17,7 @@ caller on the runtime wraps one call in `spawn_blocking` and logs errors with it
 | `read` | `stamp` for the read-before-write check, `sniff` to tell text from image, PDF or binary, `lines` to stream a file without loading it |
 | `edit` | `replace` does an exact byte replace with no I/O; more than one match without `all` is refused |
 | `walk` | `tree` gives a sorted walk that hides dot and gitignored entries unless asked |
-| `search` | `grep` runs a parallel regex search on ripgrep's crates, keeps at most `max` lines and counts every match |
+| `search` | `grep` runs a parallel regex search on ripgrep's crates, keeps at most `max` lines and counts every match; the caller can keep files out |
 
 `$ROOT` is `$LAZYRIG_HOME` when set, otherwise `~/.lazyrig`.
 
@@ -26,7 +26,8 @@ caller on the runtime wraps one call in `spawn_blocking` and logs errors with it
 - A crash leaves the old file or the new file, never half of one.
 - A delete a user may want back goes to the trash, with no fallback to `remove_*`.
 - A link is followed on write and survives; a dangling link is an error and nothing is written.
-- `walk` and `search` share one walker, so a list and a search always see the same files.
+- `walk` and `search` share one walker, so a list and a search always see the same files. A glob only narrows that:
+  it never brings back a hidden or ignored file.
 - A bad name, pattern or glob fails at the boundary. A hostile regex fails at build time, not in memory.
 - Every error names what failed and the path it touched. A bad input is capped at 64 chars in the error.
 

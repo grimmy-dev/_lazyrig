@@ -63,6 +63,7 @@ fn bench(c: &mut Criterion) {
     let literal = Grep {
         pattern: "NEEDLE",
         glob: None,
+        keep: &|_| true,
         hidden: false,
         context: 0,
         max: 200,

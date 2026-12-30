@@ -11,7 +11,7 @@ use grep_searcher::{
     BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkContextKind, SinkMatch,
 };
 use ignore::WalkState;
-use ignore::overrides::OverrideBuilder;
+use ignore::overrides::{Override, OverrideBuilder};
 
 use crate::Result;
 use crate::error::invalid;
@@ -20,13 +20,20 @@ use crate::walk::walker;
 /// Size and DFA limit for a compiled pattern, so a hostile pattern fails at build time instead
 /// of eating memory.
 const REGEX_LIMIT: usize = 1024 * 1024;
+/// Most bytes kept of one line. A minified file is one line of megabytes.
+const LINE_KEPT: usize = 8 << 10;
+/// Longest line a worker holds while it searches. The rest of a file with a longer one is skipped.
+const LINE_HELD: usize = 8 << 20;
 
 /// One search request.
 pub struct Grep<'a> {
     /// A regex. Smart case: all lowercase matches any case, one capital makes it exact.
     pub pattern: &'a str,
-    /// One glob such as `*.rs`; only matching files are searched.
+    /// One glob such as `*.rs`, from `root`; only matching files are searched. A `!` in front turns it
+    /// around. It never brings back a file that `hidden` leaves out.
     pub glob: Option<&'a str>,
+    /// The caller's own check per file: one it gives `false` for is not opened.
+    pub keep: &'a (dyn Fn(&Path) -> bool + Sync),
     /// Same as [`crate::walk::tree`]: false skips dot and gitignored entries.
     pub hidden: bool,
     /// Lines kept before and after each match.
@@ -42,7 +49,7 @@ pub struct Grep<'a> {
 pub struct Line {
     /// Line number, from 1.
     pub n: u64,
-    /// The bytes without the `\n`; a `\r` stays.
+    /// The bytes without the `\n`, at most 8 KiB; a `\r` stays.
     pub text: Box<[u8]>,
     /// True for a context line, false for a match.
     pub is_context: bool,
@@ -68,11 +75,14 @@ pub struct Found {
     pub files_matched: usize,
     /// True when `matches` went past `max`, so some lines were left out.
     pub capped: bool,
+    /// Files that could not be read to the end, so they can hold more matches.
+    pub unfinished: usize,
 }
 
 /// Searches every file under `root` in parallel, with the same hidden and ignore rules as
-/// [`crate::walk::tree`]. Binary files are skipped. Workers keep lines until the shared count
-/// passes `max` and only count after that, so memory stays bounded on any repo.
+/// [`crate::walk::tree`]. Binary files are skipped, and so is the rest of a file from a line over 8 MiB.
+/// Workers keep lines until the shared count passes `max` and only count after that, so memory stays
+/// bounded on any repo.
 /// Blocking: a caller on the runtime runs it inside one `spawn_blocking`.
 ///
 /// # Errors
@@ -84,18 +94,20 @@ pub fn grep(root: &Path, g: &Grep) -> Result<Found> {
         .dfa_size_limit(REGEX_LIMIT)
         .build(g.pattern)
         .map_err(|_| invalid("pattern", g.pattern))?;
-    let mut builder = walker(root, g.hidden)?;
-    if let Some(glob) = g.glob {
-        let overrides = OverrideBuilder::new(root)
+    // Not `WalkBuilder::overrides`: those win over the hidden and ignore rules, so `*` finds `.env`.
+    let globs = match g.glob {
+        None => Override::empty(),
+        Some(glob) => OverrideBuilder::new(root)
             .add(glob)
             .and_then(|o| o.build())
-            .map_err(|_| invalid("glob", glob))?;
-        builder.overrides(overrides);
-    }
+            .map_err(|_| invalid("glob", glob))?,
+    };
+    let builder = walker(root, g.hidden)?;
 
     let hits = Mutex::new(Vec::new());
     let matches = AtomicUsize::new(0);
     let files_matched = AtomicUsize::new(0);
+    let unfinished = AtomicUsize::new(0);
     let max = g.max;
 
     // The outer closure runs once per thread: each worker owns its regex and searcher, and
@@ -107,9 +119,11 @@ pub fn grep(root: &Path, g: &Grep) -> Result<Found> {
             .line_number(true)
             .before_context(g.context)
             .after_context(g.context)
+            .heap_limit(Some(LINE_HELD))
             .build();
         // Borrow here so `move` takes the references, not the shared state.
-        let (hits, matches, files_matched) = (&hits, &matches, &files_matched);
+        let (globs, hits) = (&globs, &hits);
+        let (matches, files_matched, unfinished) = (&matches, &files_matched, &unfinished);
         Box::new(move |item| {
             if (g.stop)() {
                 return WalkState::Quit;
@@ -117,7 +131,13 @@ pub fn grep(root: &Path, g: &Grep) -> Result<Found> {
             let Ok(entry) = item else {
                 return WalkState::Continue;
             };
-            if !entry.file_type().is_some_and(|t| t.is_file()) {
+            let kind = entry.file_type();
+            let is_dir = kind.is_some_and(|t| t.is_dir());
+            // `root` itself was asked for by name, so no glob drops it.
+            if entry.depth() > 0 && globs.matched(entry.path(), is_dir).is_ignore() {
+                return WalkState::Skip;
+            }
+            if !kind.is_some_and(|t| t.is_file()) || !(g.keep)(entry.path()) {
                 return WalkState::Continue;
             }
             let mut sink = Collect {
@@ -128,12 +148,12 @@ pub fn grep(root: &Path, g: &Grep) -> Result<Found> {
                 had_match: false,
                 kept_last: false,
             };
-            // A file that vanished or cannot be read is skipped, like in `tree`.
+            // A file that fails half way keeps its lines: their matches are counted already.
             if searcher
                 .search_path(&regex, entry.path(), &mut sink)
                 .is_err()
             {
-                return WalkState::Continue;
+                unfinished.fetch_add(1, Ordering::Relaxed);
             }
             if sink.had_match {
                 files_matched.fetch_add(1, Ordering::Relaxed);
@@ -160,6 +180,7 @@ pub fn grep(root: &Path, g: &Grep) -> Result<Found> {
         matches,
         files_matched: files_matched.into_inner(),
         capped: matches > max,
+        unfinished: unfinished.into_inner(),
     })
 }
 
@@ -212,9 +233,11 @@ impl Sink for Collect<'_> {
     }
 }
 
-/// The line bytes without the `\n`. A `\r` stays, the same rule as [`crate::read::lines`].
+/// The line bytes without the `\n`, up to [`LINE_KEPT`]. A `\r` stays, the same rule as
+/// [`crate::read::lines`].
 fn line_text(bytes: &[u8]) -> Box<[u8]> {
-    bytes.strip_suffix(b"\n").unwrap_or(bytes).into()
+    let line = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    line[..line.len().min(LINE_KEPT)].into()
 }
 
 #[cfg(test)]
@@ -236,6 +259,7 @@ mod tests {
             &Grep {
                 pattern,
                 glob,
+                keep: &|path| !path.ends_with("private"),
                 hidden: false,
                 context,
                 max,
@@ -286,6 +310,61 @@ mod tests {
             .map(|l| (l.n, l.is_context))
             .collect();
         assert_eq!(kept, [(1, false), (2, true)]);
+    }
+
+    #[test]
+    fn a_glob_never_shows_hidden_or_ignored_files() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        for dir in [".git", "src", "target"] {
+            fs::create_dir(root.join(dir)).unwrap();
+        }
+        fs::write(root.join(".gitignore"), "target/\n*.log\n").unwrap();
+        for file in [".env", "a.log", "b.md", "src/c.rs", "target/d.rs"] {
+            fs::write(root.join(file), "hit\n").unwrap();
+        }
+        for (glob, want) in [
+            ("*", &["b.md", "src/c.rs"][..]),
+            (".env", &[]),
+            ("*.log", &[]),
+            ("src/*.rs", &["src/c.rs"]),
+            ("!src/", &["b.md"]),
+        ] {
+            let found = run(root, "hit", Some(glob), 0, 10).unwrap();
+            let paths: Vec<_> = found
+                .files
+                .iter()
+                .map(|f| f.path.strip_prefix(root).unwrap().to_str().unwrap())
+                .collect();
+            assert_eq!(paths, want, "{glob}");
+        }
+        // The root was asked for by name, so the glob does not drop it.
+        let file = run(&root.join("b.md"), "hit", Some("*.rs"), 0, 10).unwrap();
+        assert_eq!(file.matches, 1);
+    }
+
+    #[test]
+    fn a_file_the_caller_refuses_is_not_searched() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("private"), "hit\n").unwrap();
+        fs::write(tmp.path().join("open"), "hit\n").unwrap();
+        let found = run(tmp.path(), "hit", Some("*"), 0, 10).unwrap();
+        assert_eq!((found.matches, found.files_matched), (1, 1));
+        assert!(found.files[0].path.ends_with("open"));
+    }
+
+    #[test]
+    fn a_very_long_line_stays_bounded() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("min.js");
+        fs::write(&file, format!("hit{}", "x".repeat(100_000))).unwrap();
+        let found = run(tmp.path(), "hit", None, 0, 10).unwrap();
+        assert_eq!(found.files[0].lines[0].text.len(), LINE_KEPT);
+
+        fs::write(&file, format!("hit\nhit{}", "x".repeat(LINE_HELD + 1))).unwrap();
+        let found = run(tmp.path(), "hit", None, 0, 10).unwrap();
+        assert_eq!((found.matches, found.files[0].lines.len()), (1, 1));
+        assert_eq!(found.unfinished, 1);
     }
 
     #[test]
