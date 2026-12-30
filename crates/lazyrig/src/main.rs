@@ -14,7 +14,7 @@ use clap::Parser;
 use cli::{Cli, Command, KeyCommand, ProviderCommand};
 use lazyrig_disk::paths::{self, Project};
 use lazyrig_tui::plain;
-use tokio::sync::mpsc;
+use tokio::{runtime::Runtime, sync::mpsc};
 use tokio_util::sync::CancellationToken;
 
 /// Command slots between the frontend and the control task.
@@ -22,9 +22,20 @@ const COMMANDS: usize = 64;
 /// Exit code when a task of lazyrig itself broke.
 const CRASHED: u8 = 101;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let started = Instant::now();
+    let runtime = match Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(e) => return ExitCode::from(refuse(&e.into(), CRASHED)),
+    };
+    let code = runtime.block_on(run(started));
+    // Nothing can stop a read of stdin. To wait for it would hang the exit until the user presses Enter.
+    runtime.shutdown_background();
+    code
+}
+
+/// The whole run, from the flags to the exit code.
+async fn run(started: Instant) -> ExitCode {
     let cli = Cli::parse();
     let home = match paths::ensure_home() {
         Ok(home) => home,
