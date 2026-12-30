@@ -7,6 +7,7 @@ mod keys;
 mod logging;
 mod provider;
 mod sessions;
+mod setup;
 
 use std::{env, path::Path, process::ExitCode, time::Instant};
 
@@ -98,7 +99,9 @@ fn refuse(err: &anyhow::Error, code: u8) -> u8 {
 /// A one-shot job. Gives the exit code.
 async fn run_command(command: Command, home: &Path) -> u8 {
     let done = match command {
-        Command::Key(KeyCommand::Set { provider }) => keys::set(home, &provider).await,
+        Command::Key(KeyCommand::Set { provider }) => {
+            keys::set(home, &provider, 1, keys::typed_or_piped).await
+        }
         Command::Provider(ProviderCommand::Add { provider }) => {
             provider::add(home, &provider).await
         }
@@ -122,7 +125,7 @@ async fn chat(
         events,
         header,
         session,
-    } = match boot::boot(project, resume, &root, started) {
+    } = match boot::boot(project, resume, &root, started).await {
         Ok(booted) => booted,
         Err(e) => return refuse(&e, 2),
     };

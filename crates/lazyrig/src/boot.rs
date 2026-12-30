@@ -19,6 +19,8 @@ use lazyrig_tools::Tools;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::setup;
+
 /// Event slots between the agents and the frontend.
 const EVENTS: usize = 256;
 
@@ -44,20 +46,25 @@ pub(crate) fn config(home: &Path, project: Option<&Project>) -> anyhow::Result<C
     Ok(config)
 }
 
-/// Start a session of `project`, or go on with `resume`, on the model set in the config. `started` is when the
+/// Start a session of `project`, or go on with `resume`, on the model set in the config. With no provider at all it
+/// asks for one first. `started` is when the
 /// process began.
 ///
 /// # Errors
 /// Fails when the config or the project's data cannot be used, when no usable model is set, or when the session to
 /// go on with is not there or open elsewhere.
-pub(crate) fn boot(
+pub(crate) async fn boot(
     project: &Project,
     resume: Option<SessionId>,
     root: &CancellationToken,
     started: Instant,
 ) -> anyhow::Result<Booted> {
     let before = started.elapsed();
-    let config = config(&project.home, Some(project))?;
+    let mut config = self::config(&project.home, Some(project))?;
+    if setup::is_needed(&config) {
+        setup::run(&project.home).await?;
+        config = self::config(&project.home, Some(project))?;
+    }
     let Defaults::Ready(params) = config.defaults().clone() else {
         bail!(
             "no model is set. Declare a provider and a model in {}:\n\n  \

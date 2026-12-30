@@ -36,7 +36,14 @@ Each crate has a README with its rules.
 
 ## Use
 
-Declare a provider and a model in `~/.lazyrig/init.lua`:
+Start it in a project folder:
+
+```sh
+lazyrig --plain
+```
+
+The first start asks for a provider and its key. I test with Gemini. The key goes in the OS
+keyring, and the rest in `~/.lazyrig/init.lua`, where you can change it:
 
 ```lua
 providers.gemini = {
@@ -45,13 +52,6 @@ providers.gemini = {
 }
 
 model = "gemini/gemini-3.1-flash-lite"
-```
-
-Then save its key in the OS keyring, and start in a project folder:
-
-```sh
-lazyrig key set gemini
-lazyrig --plain
 ```
 
 [`crates/lazyrig`](crates/lazyrig/README.md) has the flags, the exit codes and the log.

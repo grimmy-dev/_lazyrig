@@ -29,7 +29,7 @@ pub(crate) async fn add(home: &Path, name: &ProviderName) -> anyhow::Result<()> 
     add_provider(home, &new)?;
     // Shown before the key prompt: this is where the key will go.
     eprintln!("{name} added to {INIT_FILE}: {}", record.base_url);
-    keys::set(home, name)
+    keys::set(home, name, 1, keys::typed_or_piped)
         .await
         .with_context(|| format!("{name} has no key yet, run `lazyrig key set {name}`"))
 }

@@ -9,6 +9,7 @@ session ended into an exit code. It is the only crate that names a concrete adap
 | `boot.rs` | read the config, open the project's store and start the session agent |
 | `logging.rs` | the log file and the panic line |
 | `keys.rs` | `key set`: read a key, check it, save it |
+| `setup.rs` | the first start: ask for a provider, its model and its key |
 | `provider.rs` | `provider add`: a registry record into `init.lua`, then its key |
 | `sessions.rs` | `-r`: list the project's sessions |
 | `control.rs` | turn frontend commands into agent calls |
@@ -22,12 +23,19 @@ the whole talk again, but not the old tool results, so it reads a file again bef
 
 ## Run
 
-Set a provider and a model in `~/.lazyrig/init.lua` first; [`config`](../config/README.md) has the format.
-Then save the key, which asks for it with no echo:
+The first start asks for a provider: Gemini, or the name, URL and model of any other that speaks the OpenAI chat
+completions format. It writes them to `~/.lazyrig/init.lua`, then asks for the key with no echo and saves it in the
+keyring. It asks on the terminal, so the lines of a piped script wait for the session. With no terminal it exits with 2.
+
+```sh
+printf 'hi\nthere\n' | cargo run -q -p lazyrig -- --plain
+```
+
+You can also write the file yourself, [`config`](../config/README.md) has the format. `key set` then saves the key, or a
+new one later:
 
 ```sh
 cargo run -q -p lazyrig -- key set gemini
-printf 'hi\nthere\n' | cargo run -q -p lazyrig -- --plain
 ```
 
 With a [registry](../providers/README.md#registry), one command writes the block and asks for the key. There is
