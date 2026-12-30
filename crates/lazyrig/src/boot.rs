@@ -11,6 +11,7 @@ use lazyrig_core::{
     event::Event, prompt::Retry, provider::EntityParams, scope::Scope, time::Timeouts,
 };
 use lazyrig_disk::paths::Project;
+use lazyrig_ports::Clock;
 use lazyrig_providers::Client;
 use lazyrig_store::{Session, Store};
 use lazyrig_ticker::Ticker;
@@ -80,12 +81,13 @@ pub(crate) fn boot(
         ?ready,
         "start"
     );
+    let clock: Arc<dyn Clock> = Arc::new(Ticker::new(Timeouts::default));
     Ok(start(
         Adapters {
             models: Arc::new(client),
             settings: Arc::new(config),
-            tools: Arc::new(Tools::new(project.dir.clone())),
-            clock: Arc::new(Ticker::new(Timeouts::default)),
+            tools: Arc::new(Tools::new(project.dir.clone(), Arc::clone(&clock))),
+            clock,
         },
         session,
         params,
@@ -220,11 +222,15 @@ mod tests {
         })
         .unwrap();
         let session = store.new_session(&params).unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(Ticker::new(Timeouts::default));
         let adapters = Adapters {
             models: Arc::new(client),
             settings: Arc::new(config),
-            tools: Arc::new(Tools::new(home.path().canonicalize().unwrap())),
-            clock: Arc::new(Ticker::new(Timeouts::default)),
+            tools: Arc::new(Tools::new(
+                home.path().canonicalize().unwrap(),
+                Arc::clone(&clock),
+            )),
+            clock,
         };
         let Booted {
             agent,

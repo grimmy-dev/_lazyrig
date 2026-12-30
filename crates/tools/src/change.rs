@@ -5,6 +5,8 @@ use std::{fmt::Write, time::Duration};
 use lazyrig_core::event::FileChange;
 use similar::{ChangeTag, TextDiff};
 
+use crate::text::shown;
+
 /// Unchanged lines around a change.
 const AROUND: usize = 3;
 /// Most lines shown.
@@ -61,21 +63,12 @@ pub(crate) fn between(before: &[u8], after: &[u8]) -> FileChange {
     }
 }
 
-/// Adds one line, cut when long. Characters that could steer the terminal or reorder the text are escaped.
+/// Adds one line, cut when long and safe to print.
 fn push_shown(out: &mut String, line: &str) {
-    let mut chars = line.trim_end_matches(['\r', '\n']).chars();
-    for c in chars.by_ref().take(LINE_MAX) {
-        let reorders = matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-        if reorders || c.is_control() && c != '\t' {
-            let _ = write!(out, "{}", c.escape_unicode());
-        } else {
-            out.push(c);
-        }
-    }
-    if chars.next().is_some() {
-        out.push('…');
-    }
-    out.push('\n');
+    let line = line.trim_end_matches(['\r', '\n']);
+    let end = line.char_indices().nth(LINE_MAX).map(|(end, _)| end);
+    out.push_str(&shown(&line[..end.unwrap_or(line.len())]));
+    out.push_str(if end.is_some() { "…\n" } else { "\n" });
 }
 
 #[cfg(test)]

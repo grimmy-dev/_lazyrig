@@ -118,10 +118,9 @@ impl Settings for FakeSettings {
 
 /// `save` has started.
 pub static SAVING: Notify = Notify::const_new();
-/// `save` may end.
-pub static SAVED: Notify = Notify::const_new();
 
-/// `look` says what it was asked. `peek` does the same, once the user allows it. `save` changes a file.
+/// `look` says what it was asked. `peek` does the same, once the user allows it. `save` runs until
+/// the turn stops.
 struct FakeTools;
 
 impl ToolRunner for FakeTools {
@@ -147,7 +146,7 @@ impl ToolRunner for FakeTools {
         }
     }
 
-    fn prepare<'a>(&'a self, call: &'a ToolCall) -> PrepareFuture<'a> {
+    fn prepare<'a>(&'a self, call: &'a ToolCall, stop: &'a CancellationToken) -> PrepareFuture<'a> {
         Box::pin(async {
             PreparedCall {
                 label: "here".into(),
@@ -157,11 +156,10 @@ impl ToolRunner for FakeTools {
                     why: "secret".into(),
                     change: None,
                 }),
-                must_finish: &*call.name == "save",
                 run: Box::pin(async {
                     if &*call.name == "save" {
                         SAVING.notify_one();
-                        SAVED.notified().await;
+                        stop.cancelled().await;
                     }
                     ToolOutput {
                         text: format!("saw {}", call.args),

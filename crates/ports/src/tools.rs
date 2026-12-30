@@ -6,6 +6,7 @@ use lazyrig_core::{
     event::{ApprovalRequest, FileChange},
     prompt::{ToolCall, ToolDef},
 };
+use tokio_util::sync::CancellationToken;
 
 /// A running tool call. Boxed so `ToolRunner` stays object safe.
 pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>>;
@@ -19,8 +20,6 @@ pub struct PreparedCall<'a> {
     pub label: Box<str>,
     /// What the user must allow first. With `None` it may run at once.
     pub ask: Option<ApprovalRequest>,
-    /// It changes files. Once started it must run to its end, so no change goes unreported.
-    pub must_finish: bool,
     /// The work. It starts at the first poll and touches exactly what `ask` names.
     pub run: ToolFuture<'a>,
 }
@@ -43,5 +42,8 @@ pub trait ToolRunner: Send + Sync {
 
     /// Check one call and get it ready. The name and arguments come from the model: nothing in them is
     /// checked yet. A bad call gives work that only says what is wrong.
-    fn prepare<'a>(&'a self, call: &'a ToolCall) -> PrepareFuture<'a>;
+    ///
+    /// When `stop` is cancelled, started work ends by itself, soon and cleanly. The caller waits for that,
+    /// so whatever the work changed is still reported.
+    fn prepare<'a>(&'a self, call: &'a ToolCall, stop: &'a CancellationToken) -> PrepareFuture<'a>;
 }

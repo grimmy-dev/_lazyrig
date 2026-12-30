@@ -11,6 +11,7 @@ what a tool does.
 | `edit_file` | `path`, `old`, `new`, `all?` | an exact piece of a file replaced, and the changed lines |
 | `write_file` | `path`, `content` | a new file, or the whole new content of an old one |
 | `delete` | `path` | a file or a folder moved to the OS trash |
+| `shell` | `cmd`, `timeout?` | the output of a command, errors in place, and how it ended |
 
 ## Rules
 
@@ -32,6 +33,19 @@ what a tool does.
 - When a turn stops, a running read, list or search stops too.
 - A tool bounds its own output.
 
+## `shell`
+
+- Every command asks, and the question shows all of it. There is no sandbox: after a yes it can do what you can.
+- It runs with `bash`, or `/bin/sh` without one, in the project folder, with your environment. A command such as
+  `env` therefore shows your variables to the model.
+- It has no input. A program that opens the terminal itself, such as `sudo` for a password, waits until you stop it
+  or the timer does.
+- On a stop, a timeout or its own end, everything it started gets a request to end, and after 2 s the kill. Two
+  things escape: a process that makes its own session, and all of them when lazyrig itself is killed with `kill -9`.
+- It ends after 30 minutes, or after 5 minutes without output. The model can only ask for less.
+
+## Bounds
+
 | Bound | Value |
 | --- | --- |
 | text per call | 32 KiB, up to a whole line |
@@ -40,6 +54,8 @@ what a tool does.
 | file size for `read_file`, `edit_file` and `write_file` over a file | 64 MiB |
 | `list_dir` entries | 500; with more, the deepest levels go first |
 | `search_files` matching lines | 200; the rest are counted |
+| `shell` command | 8 KiB |
+| `shell` output | the first 8 KiB and the last 24 KiB, in whole lines |
 | shown lines of a change | 40, each up to 200 chars; the rest are counted |
 
 ## Test

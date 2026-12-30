@@ -5,10 +5,12 @@ mod delete;
 mod edit_file;
 mod error;
 mod list_dir;
+mod output;
 mod project;
 mod read_file;
 mod search_files;
 mod seen;
+mod shell;
 mod text;
 mod write_file;
 
@@ -21,7 +23,7 @@ use lazyrig_core::{
     event::{ApprovalRequest, FileChange},
     prompt::{ToolCall, ToolDef},
 };
-use lazyrig_ports::{PrepareFuture, PreparedCall, ToolOutput, ToolRunner};
+use lazyrig_ports::{Clock, PrepareFuture, PreparedCall, ToolOutput, ToolRunner};
 use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
 
@@ -30,13 +32,14 @@ use project::Place;
 use seen::Seen;
 
 /// Every tool, in the order the model sees them.
-const DEFS: [ToolDef; 6] = [
+const DEFS: [ToolDef; 7] = [
     read_file::DEF,
     list_dir::DEF,
     search_files::DEF,
     edit_file::DEF,
     write_file::DEF,
     delete::DEF,
+    shell::DEF,
 ];
 /// Longest label, in chars.
 const LABEL_MAX: usize = 80;
@@ -45,15 +48,18 @@ const LABEL_MAX: usize = 80;
 pub struct Tools {
     /// The project folder. No tool leaves it without a yes from the user.
     root: PathBuf,
+    /// Ends a command that runs too long.
+    clock: Arc<dyn Clock>,
     seen: Arc<Seen>,
 }
 
 impl Tools {
     /// The tools for the project in `root`, a canonical path.
     #[must_use]
-    pub fn new(root: PathBuf) -> Self {
+    pub fn new(root: PathBuf, clock: Arc<dyn Clock>) -> Self {
         Self {
             root,
+            clock,
             seen: Arc::default(),
         }
     }
@@ -64,22 +70,32 @@ impl ToolRunner for Tools {
         &DEFS
     }
 
-    fn prepare<'a>(&'a self, call: &'a ToolCall) -> PrepareFuture<'a> {
+    fn prepare<'a>(&'a self, call: &'a ToolCall, stop: &'a CancellationToken) -> PrepareFuture<'a> {
         Box::pin(async move {
             let args = &call.args;
             match &*call.name {
-                "read_file" => self.prepare_as::<read_file::Args>("read_file", args).await,
-                "list_dir" => self.prepare_as::<list_dir::Args>("list_dir", args).await,
+                "read_file" => {
+                    self.prepare_as::<read_file::Args>("read_file", args, stop)
+                        .await
+                }
+                "list_dir" => {
+                    self.prepare_as::<list_dir::Args>("list_dir", args, stop)
+                        .await
+                }
                 "search_files" => {
-                    self.prepare_as::<search_files::Args>("search_files", args)
+                    self.prepare_as::<search_files::Args>("search_files", args, stop)
                         .await
                 }
-                "edit_file" => self.prepare_as::<edit_file::Args>("edit_file", args).await,
+                "edit_file" => {
+                    self.prepare_as::<edit_file::Args>("edit_file", args, stop)
+                        .await
+                }
                 "write_file" => {
-                    self.prepare_as::<write_file::Args>("write_file", args)
+                    self.prepare_as::<write_file::Args>("write_file", args, stop)
                         .await
                 }
-                "delete" => self.prepare_as::<delete::Args>("delete", args).await,
+                "delete" => self.prepare_as::<delete::Args>("delete", args, stop).await,
+                "shell" => shell::prepare(&self.root, &self.clock, args, stop),
                 _ => failed("", ToolError::UnknownTool),
             }
         })
@@ -88,7 +104,7 @@ impl ToolRunner for Tools {
 
 /// One tool, as the arguments of one call.
 trait Tool: DeserializeOwned + Send + 'static {
-    /// It changes files.
+    /// It changes files, so a stop does not cut it.
     const WRITES: bool = false;
 
     /// The file or folder it works on, as the model wrote it.
@@ -137,7 +153,12 @@ impl From<String> for Done {
 
 impl Tools {
     /// Reads the arguments and finds the path. The work it gives back uses that same path.
-    async fn prepare_as<'a, T: Tool>(&self, name: &'static str, args: &str) -> PreparedCall<'a> {
+    async fn prepare_as<'a, T: Tool>(
+        &self,
+        name: &'static str,
+        args: &str,
+        stop: &'a CancellationToken,
+    ) -> PreparedCall<'a> {
         let tool: T = match serde_json::from_str(args) {
             Ok(tool) => tool,
             Err(err) => return failed("", err.into()),
@@ -160,8 +181,15 @@ impl Tools {
         PreparedCall {
             label,
             ask,
-            must_finish: T::WRITES,
-            run: Box::pin(async move { output(blocking(move |stop| tool.run(&work, stop)).await) }),
+            run: Box::pin(async move {
+                let done = blocking(move |stop| tool.run(&work, stop));
+                output(if T::WRITES {
+                    done.await
+                } else {
+                    let done = stop.run_until_cancelled(done).await;
+                    done.unwrap_or(Err(ToolError::Stopped))
+                })
+            }),
         }
     }
 }
@@ -191,7 +219,7 @@ fn approval(
     })
 }
 
-/// Runs `work` off the runtime. When the turn stops, this future drops and `work` sees `stop` cancelled.
+/// Runs `work` off the runtime. When this future drops, `work` sees its token cancelled.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce(&CancellationToken) -> Result<T, ToolError> + Send + 'static,
 ) -> Result<T, ToolError> {
@@ -206,7 +234,6 @@ fn failed<'a>(label: &str, why: ToolError) -> PreparedCall<'a> {
     PreparedCall {
         label: printable(label),
         ask: None,
-        must_finish: false,
         run: Box::pin(async { output(Err(why)) }),
     }
 }
@@ -223,16 +250,21 @@ fn output(result: Result<Done, ToolError>) -> ToolOutput {
     }
 }
 
-/// `text` cut short and without control characters, so a model cannot steer the terminal.
+/// `text` on one line, cut short and without control characters, so a model cannot steer the terminal.
 fn printable(text: &str) -> Box<str> {
-    let clean = text.chars().filter(|c| !c.is_control());
+    let one_line = text
+        .chars()
+        .map(|c| if matches!(c, '\n' | '\t') { ' ' } else { c });
+    let clean = one_line.filter(|c| !c.is_control());
     clean.take(LABEL_MAX).collect::<String>().into()
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, os::unix::fs::symlink};
+    use std::{fs, os::unix::fs::symlink, sync::LazyLock};
 
+    use lazyrig_core::time::Timeouts;
+    use lazyrig_ticker::Ticker;
     use serde_json::json;
 
     use super::*;
@@ -246,10 +278,20 @@ mod tests {
         }
     }
 
+    fn tools_in(root: PathBuf) -> Tools {
+        Tools::new(root, Arc::new(Ticker::new(Timeouts::default)))
+    }
+
+    /// Prepares a call in a turn that nobody stops.
+    async fn prepare<'a>(tools: &'a Tools, call: &'a ToolCall) -> PreparedCall<'a> {
+        static NEVER: LazyLock<CancellationToken> = LazyLock::new(CancellationToken::new);
+        tools.prepare(call, &NEVER).await
+    }
+
     #[tokio::test]
     async fn a_bad_call_is_an_answer_not_a_crash() {
         let home = tempfile::tempdir().unwrap();
-        let tools = Tools::new(home.path().canonicalize().unwrap());
+        let tools = tools_in(home.path().canonicalize().unwrap());
         for (name, args, why) in [
             ("rm", "{}", "no such tool"),
             ("read_file", "not json", "arguments"),
@@ -258,7 +300,7 @@ mod tests {
             ("list_dir", r#"{"depth":-1}"#, "arguments"),
         ] {
             let call = call(name, args);
-            let ready = tools.prepare(&call).await;
+            let ready = prepare(&tools, &call).await;
             assert!(ready.ask.is_none(), "{name}");
             assert!(!ready.label.contains('\u{1b}'), "{:?}", ready.label);
             let out = ready.run.await;
@@ -279,7 +321,7 @@ mod tests {
         symlink(root.join(".env"), root.join("notes")).unwrap();
         let other = home.join("other");
         let other = other.to_str().unwrap();
-        let tools = Tools::new(root);
+        let tools = tools_in(root);
 
         let secret = Some("hidden or secret");
         for (name, args, target, why) in [
@@ -313,7 +355,7 @@ mod tests {
             ),
         ] {
             let call = call(name, args);
-            let ask = tools.prepare(&call).await.ask;
+            let ask = prepare(&tools, &call).await.ask;
             let got = ask.as_ref().map(|ask| (&*ask.target, &*ask.why));
             let target = format!("\"{target}\"");
             assert_eq!(got, why.map(|why| (&*target, why)), "{name} {args}");
@@ -328,14 +370,14 @@ mod tests {
 
         let home = tempfile::tempdir().unwrap();
         let root = home.path().canonicalize().unwrap();
-        let tools = Tools::new(root.clone());
+        let tools = tools_in(root.clone());
         let mut shown = Vec::new();
         for (link, name) in [("a", &b".env-\xFE"[..]), ("b", b".env-\xFF")] {
             let file = root.join(OsStr::from_bytes(name));
             fs::write(&file, "x").unwrap();
             symlink(&file, root.join(link)).unwrap();
             let call = call("read_file", &format!(r#"{{"path":"{link}"}}"#));
-            shown.push(tools.prepare(&call).await.ask.unwrap().target);
+            shown.push(prepare(&tools, &call).await.ask.unwrap().target);
         }
         assert_ne!(shown[0], shown[1]);
     }
@@ -347,10 +389,10 @@ mod tests {
         fs::write(root.join(".env"), "asked").unwrap();
         fs::write(root.join(".other"), "not asked").unwrap();
         symlink(root.join(".env"), root.join("link")).unwrap();
-        let tools = Tools::new(root.clone());
+        let tools = tools_in(root.clone());
         let call = call("read_file", r#"{"path":"link"}"#);
 
-        let ready = tools.prepare(&call).await;
+        let ready = prepare(&tools, &call).await;
         assert_eq!(&*ready.ask.unwrap().target, "\".env\"");
         // The link moves while the user thinks.
         fs::remove_file(root.join("link")).unwrap();
@@ -362,7 +404,7 @@ mod tests {
     /// Runs a call that must not ask, and gives its text.
     async fn run(tools: &Tools, name: &str, args: &serde_json::Value) -> String {
         let call = call(name, &args.to_string());
-        let ready = tools.prepare(&call).await;
+        let ready = prepare(tools, &call).await;
         assert!(ready.ask.is_none(), "{:?}", ready.ask);
         ready.run.await.text
     }
@@ -370,7 +412,7 @@ mod tests {
     fn project() -> (tempfile::TempDir, PathBuf, Tools) {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().canonicalize().unwrap();
-        (home, root.clone(), Tools::new(root))
+        (home, root.clone(), tools_in(root))
     }
 
     #[tokio::test]
@@ -441,8 +483,7 @@ mod tests {
         let (_home, root, tools) = project();
         let args = json!({"path": ".env", "content": "A=1\n"}).to_string();
         let call = call("write_file", &args);
-        let ready = tools.prepare(&call).await;
-        assert!(ready.must_finish);
+        let ready = prepare(&tools, &call).await;
         let change = ready.ask.unwrap().change.unwrap();
         assert_eq!(&*change.lines, "   1 + A=1\n");
         drop(ready.run);
@@ -462,7 +503,7 @@ mod tests {
         );
         for (path, why) in [("a", one), ("link", one), ("dir", all)] {
             let call = call("delete", &json!({"path": path}).to_string());
-            let ask = tools.prepare(&call).await.ask.unwrap();
+            let ask = prepare(&tools, &call).await.ask.unwrap();
             assert_eq!(&*ask.target, format!("\"{path}\""));
             assert_eq!(&*ask.why, why);
         }

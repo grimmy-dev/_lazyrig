@@ -79,12 +79,13 @@ impl Cut {
     }
 }
 
-/// What the user must allow before a tool call runs. Safe to print: no control characters.
+/// What the user must allow before a tool call runs. Safe to print: no control characters, but `target` can
+/// have line breaks and tabs.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ApprovalRequest {
     /// Tool name.
     pub tool: Box<str>,
-    /// What it would really open, not what the model wrote. Quoted, with odd characters escaped.
+    /// The quoted path it would really open, or the whole command it would run. Odd characters are escaped.
     pub target: Box<str>,
     /// Why it needs a yes.
     pub why: Box<str>,

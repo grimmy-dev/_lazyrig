@@ -39,3 +39,16 @@ pub(crate) fn push_line(out: &mut String, line: &[u8]) {
         Some((cut, _)) => writeln!(out, "{}… (line cut)", &text[..cut]),
     };
 }
+
+/// `text` whole, with every character escaped that is not visible as itself. Line breaks and tabs stay.
+pub(crate) fn shown(text: &str) -> String {
+    const PLAIN: [char; 5] = ['\n', '\t', '"', '\'', '\\'];
+    let mut out = String::with_capacity(text.len());
+    // `escape_debug` also escapes the plain ones, so they go around it.
+    for piece in text.split_inclusive(PLAIN) {
+        let body = piece.strip_suffix(PLAIN).unwrap_or(piece);
+        out.extend(body.escape_debug());
+        out.push_str(&piece[body.len()..]);
+    }
+    out
+}

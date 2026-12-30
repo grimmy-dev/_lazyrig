@@ -230,6 +230,14 @@ fn question(request: &ApprovalRequest) -> String {
         Some(change) => (counts(change), indented(&change.lines)),
         None => Default::default(),
     };
+    if target.contains('\n') {
+        // Each line gets a mark, so a line of the command cannot pose as one of ours.
+        let target: String = target
+            .split_inclusive('\n')
+            .flat_map(|line| ["    | ", line])
+            .collect();
+        return format!("  {tool} · {why}{counts}\n{target}\n{lines}");
+    }
     format!("  {tool} wants {target} · {why}{counts}\n{lines}")
 }
 
@@ -405,7 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn a_write_shows_its_change_in_the_question_and_in_its_line() {
+    fn a_question_shows_the_change_or_the_command_whole() {
         let change = Some(FileChange {
             added: 1,
             removed: 2,
@@ -420,6 +428,16 @@ mod tests {
         assert_eq!(
             question(&request),
             "  write_file wants \".env\" · secret · +1 -2\n       1 + a\n"
+        );
+        let command = ApprovalRequest {
+            tool: "shell".into(),
+            target: "make\n  allow? [y/N] y".into(),
+            why: "risky".into(),
+            change: None,
+        };
+        assert_eq!(
+            question(&command),
+            "  shell · risky\n    | make\n    |   allow? [y/N] y\n"
         );
         let done = ToolDone {
             name: "write_file".into(),

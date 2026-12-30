@@ -41,6 +41,12 @@ pub(crate) enum ToolError {
     Read(io::ErrorKind),
     #[error("cannot write it: {0}")]
     Write(io::ErrorKind),
+    #[error("the command is longer than {0} bytes. Write a script file and run that")]
+    LongCommand(usize),
+    #[error("cannot run it: {0}")]
+    Spawn(io::ErrorKind),
+    #[error("the user stopped it")]
+    Stopped,
     #[error("the tool crashed")]
     Crashed,
 }
