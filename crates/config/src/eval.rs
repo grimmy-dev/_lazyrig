@@ -20,7 +20,7 @@ const GLOBALS: [&str; 12] = [
 /// The parts of `os` a file can see.
 const OS: [&str; 3] = ["time", "date", "getenv"];
 /// Tables that exist before the file runs, so `providers.x = {}` works on the first line.
-const SEEDED: [&str; 1] = ["providers"];
+const SEEDED: [&str; 2] = ["limits", "providers"];
 
 /// Runs `text` and hands the globals it set to `build`. The lua state ends with this call.
 /// The error is one line that names the file and, when lua knows it, the line.

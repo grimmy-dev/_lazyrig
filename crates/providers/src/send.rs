@@ -16,6 +16,7 @@ use tokio::time::{sleep, timeout};
 use crate::{
     backoff,
     dialect::{self, Decoder},
+    digest::DigestFilter,
     error::http_error,
     sse::SseFramer,
 };
@@ -129,6 +130,7 @@ pub(crate) fn run(
                     let mut body = resp.bytes_stream();
                     let mut payloads = Vec::new();
                     let mut frames = Vec::new();
+                    let mut digest = DigestFilter::default();
                     let mut sent_text = false;
                     let mut bytes = 0;
                     loop {
@@ -137,12 +139,17 @@ pub(crate) fn run(
                             Ok(Some(Err(_))) => RetryReason::Network,
                             Ok(None) => {
                                 let end = decoder.end(&mut frames);
+                                digest.pass(&mut frames);
                                 for frame in frames.drain(..) {
                                     yield Ok(frame);
                                 }
                                 match end {
                                     // The decoder cannot count the text; the transport can.
                                     Err(ModelError::Truncated { .. }) => {
+                                        if let Some(text) = digest.give_up() {
+                                            bytes += text.len();
+                                            yield Ok(Frame::Text(text));
+                                        }
                                         yield Err(ModelError::Truncated { bytes });
                                     }
                                     Err(e) => yield Err(e),
@@ -151,15 +158,17 @@ pub(crate) fn run(
                                 return;
                             }
                             Ok(Some(Ok(chunk))) => {
-                                if let Err(e) = sse.push(&chunk, &mut payloads) {
-                                    yield Err(e);
-                                    return;
-                                }
+                                // Bad data ends the reply, but what came before it still goes out.
+                                let mut broken = sse.push(&chunk, &mut payloads).err();
                                 for payload in payloads.drain(..) {
                                     if let Err(e) = decoder.event(&payload, &mut frames) {
-                                        yield Err(e);
-                                        return;
+                                        broken = Some(e);
+                                        break;
                                     }
+                                }
+                                digest.pass(&mut frames);
+                                if broken.is_some() {
+                                    frames.extend(digest.give_up().map(Frame::Text));
                                 }
                                 for frame in frames.drain(..) {
                                     if let Frame::Text(text) = &frame {
@@ -168,10 +177,18 @@ pub(crate) fn run(
                                     }
                                     yield Ok(frame);
                                 }
+                                if let Some(e) = broken {
+                                    yield Err(e);
+                                    return;
+                                }
                                 continue;
                             }
                         };
                         if sent_text {
+                            if let Some(text) = digest.give_up() {
+                                bytes += text.len();
+                                yield Ok(Frame::Text(text));
+                            }
                             yield Err(ModelError::Truncated { bytes });
                             return;
                         }
@@ -340,5 +357,28 @@ mod tests {
             ),
             "{items:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn text_held_for_a_digest_comes_out_before_an_error() {
+        let start = "data: {\"choices\":[{\"delta\":{\"content\":\"answer ¤x\"}}]}\n\n";
+        // Bad data, and a stream that just ends.
+        for end in ["data: not json\n\n", ""] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(format!("{start}{end}")))
+                .mount(&server)
+                .await;
+            let got = collect(&server).await;
+            let text: String = got
+                .iter()
+                .filter_map(|frame| match frame {
+                    Ok(Frame::Text(text)) => Some(&**text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(text, "answer ¤x", "{end}");
+            assert!(got.last().unwrap().is_err(), "{end}");
+        }
     }
 }

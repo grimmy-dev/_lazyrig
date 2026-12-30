@@ -20,6 +20,12 @@ model = "gemini/gemini-3.1-flash-lite"
 | `.dialect` | a known dialect: `"chat-completions"` |
 | `.base_url` | `https://`, or `http://` on localhost; no user, password, `?` or `#` |
 | `model` | `"<provider>/<model id>"`, split at the first `/`; the provider must be declared |
+| `limits.auto_compaction_limit` | tokens of talk before old turns drop to one line each, 10000 to 2000000; `150000` when not set |
+
+lazyrig does not know a model's window yet. For one under 200k, set the limit to about three quarters of it.
+| `limits.auto_compaction_limit` | tokens of talk before its old turns are summed up, 1000 to 2000000; `100000` when not set |
+
+lazyrig does not know the window of a model yet. For one under 128k, set the limit to about three quarters of it.
 
 Keys never go in this file.
 
@@ -48,6 +54,8 @@ it was.
 | lua error | the whole file is dropped, one warning with the line |
 | bad provider block | that block is skipped, one warning with the key path |
 | bad `model` | no model is set, one warning |
+| bad limit | the default counts, one warning |
+| bad limit | the default counts, one warning |
 | unknown key | one warning |
 | `init.lua` unreadable or not UTF-8 | `Config::load` fails |
 | `AGENTS.md` unreadable, too large or a wrong link | it is not used, one warning |

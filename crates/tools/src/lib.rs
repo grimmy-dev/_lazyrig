@@ -9,6 +9,7 @@ mod list_dir;
 mod output;
 mod project;
 mod read_file;
+mod recall;
 mod search_files;
 mod seen;
 mod shell;
@@ -25,6 +26,7 @@ use lazyrig_core::{
     prompt::{ToolCall, ToolDef},
 };
 use lazyrig_ports::{Clock, PrepareFuture, PreparedCall, ToolOutput, ToolRunner};
+use lazyrig_store::Session;
 use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
 
@@ -33,7 +35,7 @@ use project::Place;
 use seen::Seen;
 
 /// Every tool, in the order the model sees them.
-const DEFS: [ToolDef; 7] = [
+const DEFS: [ToolDef; 8] = [
     read_file::DEF,
     list_dir::DEF,
     search_files::DEF,
@@ -41,6 +43,7 @@ const DEFS: [ToolDef; 7] = [
     write_file::DEF,
     delete::DEF,
     shell::DEF,
+    recall::DEF,
 ];
 /// Longest label, in chars.
 const LABEL_MAX: usize = 80;
@@ -51,16 +54,19 @@ pub struct Tools {
     root: PathBuf,
     /// Ends a command that runs too long.
     clock: Arc<dyn Clock>,
+    /// The talk these tools run for.
+    session: Arc<Session>,
     seen: Arc<Seen>,
 }
 
 impl Tools {
-    /// The tools for the project in `root`, a canonical path.
+    /// The tools of `session` for the project in `root`, a canonical path.
     #[must_use]
-    pub fn new(root: PathBuf, clock: Arc<dyn Clock>) -> Self {
+    pub fn new(root: PathBuf, clock: Arc<dyn Clock>, session: Arc<Session>) -> Self {
         Self {
             root,
             clock,
+            session,
             seen: Arc::default(),
         }
     }
@@ -97,6 +103,7 @@ impl ToolRunner for Tools {
                 }
                 "delete" => self.prepare_as::<delete::Args>("delete", args, stop).await,
                 "shell" => shell::prepare(&self.root, &self.clock, args, stop).await,
+                "recall" => recall::prepare(&self.session, args),
                 _ => failed("", ToolError::UnknownTool),
             }
         })
@@ -264,7 +271,14 @@ fn printable(text: &str) -> Box<str> {
 mod tests {
     use std::{fs, os::unix::fs::symlink, sync::LazyLock};
 
-    use lazyrig_core::time::Timeouts;
+    use lazyrig_core::{
+        ledger::{NewMessage, Role, ToolRecord, Turn},
+        provider::{EntityParams, Generation},
+        time::Timeouts,
+    };
+    use lazyrig_disk::paths::Project;
+    use lazyrig_ports::Ledger;
+    use lazyrig_store::Store;
     use lazyrig_ticker::Ticker;
     use serde_json::json;
 
@@ -280,7 +294,25 @@ mod tests {
     }
 
     fn tools_in(root: PathBuf) -> Tools {
-        Tools::new(root, Arc::new(Ticker::new(Timeouts::default)))
+        let (_home, session) = session();
+        Tools::new(root, Arc::new(Ticker::new(Timeouts::default)), session)
+    }
+
+    /// A new session, in a folder that is there as long as the first value.
+    fn session() -> (tempfile::TempDir, Arc<Session>) {
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::open(&Project {
+            home: home.path().to_path_buf(),
+            dir: home.path().to_path_buf(),
+            key: "p-1".into(),
+        });
+        let params = EntityParams {
+            provider: "p".parse().unwrap(),
+            model: "m1".into(),
+            generation: Generation::default(),
+        };
+        let session = store.unwrap().new_session(&params).unwrap();
+        (home, Arc::new(session))
     }
 
     /// Prepares a call in a turn that nobody stops.
@@ -510,6 +542,83 @@ mod tests {
         }
         let got = run(&tools, "delete", &json!({"path": "."})).await;
         assert!(got.contains("does not hold the project"), "{got}");
+    }
+
+    #[tokio::test]
+    async fn recall_gives_an_old_turn_back() {
+        let (_home, session) = session();
+        let long = "line\n".repeat(8000);
+        for (turn, role, content) in [
+            (Turn::New, Role::User, "fix the bug"),
+            (Turn::Same, Role::Assistant, "fixed in lexer.rs"),
+            (Turn::New, Role::User, &long),
+        ] {
+            let (content, digest) = (content.to_owned(), None);
+            let (usage, duration) = (None, None);
+            session
+                .append(NewMessage {
+                    turn,
+                    role,
+                    content,
+                    digest,
+                    usage,
+                    duration,
+                })
+                .unwrap();
+            if role == Role::Assistant {
+                let (name, args, failed) = ("edit_file", r#"{"path":"lexer.rs"}"#, false);
+                let (duration, bytes) = (1, 1);
+                session
+                    .record_tool(ToolRecord {
+                        name,
+                        args,
+                        failed,
+                        duration,
+                        bytes,
+                    })
+                    .unwrap();
+            }
+        }
+        let clock = Arc::new(Ticker::new(Timeouts::default));
+        let tools = Tools::new("/".into(), clock, session);
+
+        let got = run(&tools, "recall", &json!({"id": "c0000000"})).await;
+        let want = "[c0000000]\nuser: fix the bug\nassistant: fixed in lexer.rs\ntools_used(1):\n\
+                    edit_file {\"path\":\"lexer.rs\"}\n";
+        assert_eq!(got, want);
+
+        // A long one comes in parts that fit together.
+        let first = run(&tools, "recall", &json!({"id": "c0000001"})).await;
+        assert!(first.len() < text::TEXT_MAX + 100, "{}", first.len());
+        let (body, next) = first
+            .rsplit_once("(more lines follow, continue with offset=")
+            .unwrap();
+        let next: usize = next.trim_end_matches(')').parse().unwrap();
+        assert_eq!(body.lines().count() + 1, next);
+        let rest = run(&tools, "recall", &json!({"id": "c0000001", "offset": next})).await;
+        assert!(
+            rest.starts_with("line\n") && !rest.contains("more lines"),
+            "{rest}"
+        );
+
+        // One very long line loses nothing either.
+        let line = NewMessage {
+            turn: Turn::New,
+            role: Role::User,
+            content: format!("{}end", "é".repeat(5000)),
+            digest: None,
+            usage: None,
+            duration: None,
+        };
+        tools.session.append(line).unwrap();
+        let got = run(&tools, "recall", &json!({"id": "c0000002"})).await;
+        assert_eq!(got.matches('é').count(), 5000);
+        assert!(got.ends_with("end\n") && !got.contains("line cut"));
+
+        for id in ["c0000009", "t0000000", "x"] {
+            let got = run(&tools, "recall", &json!({"id": id})).await;
+            assert!(got.contains("no such turn"), "{got}");
+        }
     }
 
     #[tokio::test]

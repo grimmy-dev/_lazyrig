@@ -125,11 +125,16 @@ pub enum StopReason {
     Refusal,
 }
 
-/// One decoded stream frame. Order: text deltas, calls, then `Usage` once, then `Done`.
+/// Stands on both sides of a digest: one line at the end of a reply that says what the turn was about.
+pub const DIGEST_MARK: char = '¤';
+
+/// One decoded stream frame. Order: text deltas, the digest, calls, then `Usage` once, then `Done`.
 #[derive(PartialEq, Debug)]
 pub enum Frame {
     /// Text delta.
     Text(Box<str>),
+    /// The digest of the reply, without its marks. It is not in the text.
+    Digest(Box<str>),
     /// A whole tool call.
     Call(Box<ToolCall>),
     /// An attempt failed before any text; the client waits `after`, then tries again.

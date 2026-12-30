@@ -15,8 +15,8 @@ use lazyrig_core::provider::ProviderRecord;
 use lazyrig_ports::Settings;
 
 pub use add::{AddError, NewProvider, add_provider};
-pub use sections::Defaults;
 use sections::Sections;
+pub use sections::{Defaults, Limits};
 
 /// The settings file under `$ROOT`. Lua errors name it too.
 pub const INIT_FILE: &str = "init.lua";
@@ -35,6 +35,7 @@ pub struct ConfigError {
 pub struct Config {
     providers: Arc<[ProviderRecord]>,
     defaults: Defaults,
+    limits: Limits,
     system: Arc<str>,
     warnings: Vec<String>,
 }
@@ -66,6 +67,7 @@ impl Config {
         Self {
             providers: sections.providers.into(),
             defaults: sections.defaults,
+            limits: sections.limits,
             system: Arc::default(),
             warnings,
         }
@@ -75,6 +77,12 @@ impl Config {
     #[must_use]
     pub fn defaults(&self) -> &Defaults {
         &self.defaults
+    }
+
+    /// How much a session may use.
+    #[must_use]
+    pub fn limits(&self) -> Limits {
+        self.limits
     }
 
     /// What was wrong in the files, one line each. Names keys, never values, except a bad `model`.

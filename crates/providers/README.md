@@ -21,6 +21,9 @@ config reload does not change a running turn. No usable key means no request is 
 does not, because a restricted key can work for chat and still not list models. A provider with a public
 model list, such as OpenRouter, accepts any key here.
 
+A reply ends with a digest, `¤asked → done¤`. The transport takes it off the text and gives it as its own frame, so no
+frontend shows it.
+
 ## Log
 
 Each request writes one `model request` line when it ends, also when it is stopped halfway: time to the key,

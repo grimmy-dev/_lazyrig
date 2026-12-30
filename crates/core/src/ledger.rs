@@ -48,7 +48,7 @@ pub struct ToolRecord<'a> {
     pub bytes: usize,
 }
 
-/// One line to append. The store rejects `usage` or `duration` on a `User` line.
+/// One line to append. The store rejects `digest`, `usage` or `duration` on a `User` line.
 #[derive(Clone, PartialEq, Debug)]
 pub struct NewMessage {
     /// Conv to join.
@@ -57,6 +57,8 @@ pub struct NewMessage {
     pub role: Role,
     /// Text, markers included.
     pub content: String,
+    /// What the turn was about, in one line. Assistant only.
+    pub digest: Option<Box<str>>,
     /// Assistant only.
     pub usage: Option<Usage>,
     /// Turn length in millis. Assistant only.

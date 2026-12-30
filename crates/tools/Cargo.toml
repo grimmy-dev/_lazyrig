@@ -13,6 +13,7 @@ publish.workspace = true
 lazyrig-core.workspace = true
 lazyrig-disk.workspace = true
 lazyrig-ports.workspace = true
+lazyrig-store.workspace = true
 parking_lot.workspace = true
 rustix = { workspace = true, features = ["process"] }
 serde.workspace = true

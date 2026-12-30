@@ -11,6 +11,7 @@ what a tool does.
 | `edit_file` | `path`, `old`, `new`, `all?` | an exact piece of a file replaced, and the changed lines |
 | `write_file` | `path`, `content` | a new file, or the whole new content of an old one |
 | `delete` | `path` | a file or a folder moved to the OS trash |
+| `recall` | `id`, `offset?` | an old turn of this session in full, with its tool calls but not their output |
 | `shell` | `cmd`, `timeout?` | the output of a command, errors in place, and how it ended |
 
 ## Rules

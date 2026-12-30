@@ -21,8 +21,21 @@ pub struct Line {
     pub id: i64,
     /// Author.
     pub role: Role,
+    /// The turn it belongs to.
+    pub conv: ConvId,
+    /// What the turn was about, on its assistant line.
+    pub digest: Option<String>,
     /// Text, markers included.
     pub content: String,
+}
+
+/// One turn, in full.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct StoredTurn {
+    /// Its lines, oldest first.
+    pub lines: Vec<Line>,
+    /// Name and arguments of each tool call, oldest first. Long arguments are cut.
+    pub tools: Vec<(String, String)>,
 }
 
 impl Session {
@@ -33,19 +46,50 @@ impl Session {
     pub fn lines_after(&self, last: i64) -> Result<Vec<Line>, StoreError> {
         let conn = self.db.lock();
         let mut query = conn.prepare_cached(
-            "SELECT id, role, content FROM messages WHERE session = ?1 AND id > ?2 ORDER BY id",
+            "SELECT id, role, conv, digest, content FROM messages
+             WHERE session = ?1 AND id > ?2 ORDER BY id",
         )?;
-        let mut rows = query.query(params![self.id.to_string(), last])?;
-        let mut lines = Vec::new();
-        while let Some(row) = rows.next()? {
-            lines.push(Line {
-                id: row.get(0)?,
-                role: parse_role(row.get_ref(1)?.as_str().unwrap_or_default())?,
-                content: row.get(2)?,
-            });
-        }
-        Ok(lines)
+        read_lines(query.query(params![self.id.to_string(), last])?)
     }
+
+    /// One turn of this session, or `None` when it has no such turn.
+    ///
+    /// # Errors
+    /// Fails when the database cannot be read or holds an unknown role.
+    pub fn turn(&self, id: ConvId) -> Result<Option<StoredTurn>, StoreError> {
+        let key = params![self.id.to_string(), conv_number(id)];
+        let conn = self.db.lock();
+        let mut query = conn.prepare(
+            "SELECT id, role, conv, digest, content FROM messages
+             WHERE session = ?1 AND conv = ?2 ORDER BY id",
+        )?;
+        let lines = read_lines(query.query(key)?)?;
+        if lines.is_empty() {
+            return Ok(None);
+        }
+        let mut query = conn.prepare(
+            "SELECT name, substr(args, 1, 200) FROM tools
+             WHERE session = ?1 AND conv = ?2 ORDER BY id",
+        )?;
+        let tools = query.query_map(key, |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let tools = tools.collect::<Result<_, _>>()?;
+        Ok(Some(StoredTurn { lines, tools }))
+    }
+}
+
+/// Reads rows of id, role, conv, digest and content.
+fn read_lines(mut rows: rusqlite::Rows<'_>) -> Result<Vec<Line>, StoreError> {
+    let mut lines = Vec::new();
+    while let Some(row) = rows.next()? {
+        lines.push(Line {
+            id: row.get(0)?,
+            role: parse_role(row.get_ref(1)?.as_str().unwrap_or_default())?,
+            conv: conv_id(row.get(2)?).map_err(|_| StoreError::Corrupt("conv number"))?,
+            digest: row.get(3)?,
+            content: row.get(4)?,
+        });
+    }
+    Ok(lines)
 }
 
 impl Ledger for Session {
@@ -96,8 +140,9 @@ impl Ledger for Session {
 
 /// The rules a line must keep, checked before any write.
 fn check(msg: &NewMessage) -> Result<(), LedgerError> {
-    if msg.role == Role::User && (msg.usage.is_some() || msg.duration.is_some()) {
-        let why = "a user line has no usage and no duration";
+    let has_reply_facts = msg.digest.is_some() || msg.usage.is_some() || msg.duration.is_some();
+    if msg.role == Role::User && has_reply_facts {
+        let why = "a user line has no digest, no usage and no duration";
         return Err(LedgerError::Invalid(why.into()));
     }
     let bytes = msg.content.len();
@@ -135,8 +180,8 @@ fn insert(session: &Session, msg: &NewMessage) -> rusqlite::Result<Result<ConvId
     let usage = msg.usage.as_ref();
     tx.prepare_cached(
         "INSERT INTO messages (session, conv, role, at, duration, provider, model,
-                               input, output, cache_read, cache_write, content)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                               input, output, cache_read, cache_write, digest, content)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
     )?
     .execute(params![
         id,
@@ -150,6 +195,7 @@ fn insert(session: &Session, msg: &NewMessage) -> rusqlite::Result<Result<ConvId
         usage.map(|u| u.counts.output),
         usage.map(|u| u.counts.cache_read),
         usage.map(|u| u.counts.cache_write),
+        msg.digest,
         msg.content,
     ])?;
     tx.prepare_cached("UPDATE sessions SET updated_at = ?2 WHERE id = ?1")?
@@ -171,6 +217,12 @@ fn conv_id(conv: i64) -> Result<ConvId, LedgerError> {
         .filter(|_| rest == 0)
         .and_then(|text| text.parse().ok())
         .ok_or_else(|| LedgerError::Corrupt("conv number out of range".into()))
+}
+
+/// The number behind an id from [`conv_id`].
+fn conv_number(id: ConvId) -> i64 {
+    // Seven base 36 digits always fit.
+    i64::from_str_radix(&id.to_string()[1..], 36).unwrap_or(-1)
 }
 
 /// The role as stored.
@@ -212,6 +264,7 @@ mod tests {
             turn,
             role,
             content: content.to_owned(),
+            digest: None,
             usage: None,
             duration: None,
         }
@@ -244,6 +297,39 @@ mod tests {
             ]
         );
         assert_eq!(session.lines_after(lines[1].id).unwrap(), lines[2..]);
+    }
+
+    #[test]
+    fn a_turn_comes_back_whole_with_its_digest_and_tools() {
+        let home = tempfile::tempdir().unwrap();
+        let store = store(home.path());
+        let (session, other) = (start(&store), start(&store));
+        other.append(line(Turn::New, Role::User, "other")).unwrap();
+        // Past one digit, so the id is more than its last one.
+        for n in 0..40 {
+            session
+                .append(line(Turn::New, Role::User, &format!("q{n}")))
+                .unwrap();
+        }
+        let tool = ToolRecord {
+            name: "look",
+            args: &"x".repeat(300),
+            failed: false,
+            duration: 1,
+            bytes: 1,
+        };
+        session.record_tool(tool).unwrap();
+        let mut reply = line(Turn::Same, Role::Assistant, "a39");
+        reply.digest = Some("q → a".into());
+        let id = session.append(reply).unwrap();
+
+        let turn = session.turn(id).unwrap().unwrap();
+        let texts: Vec<_> = turn.lines.iter().map(|l| (l.conv, &*l.content)).collect();
+        assert_eq!(texts, [(id, "q39"), (id, "a39")]);
+        assert_eq!(turn.lines[1].digest.as_deref(), Some("q → a"));
+        assert_eq!(turn.tools, [("look".to_owned(), "x".repeat(200))]);
+        assert_eq!(session.turn("czzzzzzz".parse().unwrap()).unwrap(), None);
+        assert_eq!(other.turn(id).unwrap(), None);
     }
 
     #[test]
@@ -331,7 +417,12 @@ mod tests {
             let got = session.append(line(turn, Role::Assistant, "a"));
 
             assert!(matches!(got, Err(LedgerError::Corrupt(_))), "{got:?}");
-            assert_eq!(session.lines_after(0).unwrap().len(), 1);
+            let sql = "SELECT count(*) FROM messages";
+            let count = store
+                .db
+                .lock()
+                .query_row(sql, [], |row| row.get::<_, i64>(0));
+            assert_eq!(count.unwrap(), 1);
         }
     }
 

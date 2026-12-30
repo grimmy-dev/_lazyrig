@@ -35,6 +35,7 @@ pub(crate) async fn run(w: &mut Worker, text: String, cancel: &CancellationToken
         turn: Turn::New,
         role: Role::User,
         content: text,
+        digest: None,
         usage: None,
         duration: None,
     };
@@ -166,6 +167,8 @@ fn model_failure(err: ModelError, provider: ProviderName) -> Failure {
 #[derive(Default)]
 struct Reply {
     text: String,
+    /// From the last step.
+    digest: Option<Box<str>>,
     usage: UsageDelta,
 }
 
@@ -194,6 +197,8 @@ async fn call_model(w: &mut Worker, cancel: &CancellationToken, reply: &mut Repl
 
     for _ in 0..STEPS_MAX {
         let mut step = Step::default();
+        // The digest of an earlier step tells of a turn that was not done.
+        reply.digest = None;
         let end = model_step(w, record, &system, cancel, reply, &mut step).await;
         reply.usage.add(step.usage);
         match end {
@@ -251,6 +256,7 @@ async fn model_step(
                     reply.text.push_str(&delta);
                     w.emit(EventKind::Text(delta)).await;
                 }
+                Some(Ok(Frame::Digest(digest))) => reply.digest = Some(digest),
                 Some(Ok(Frame::Call(call))) => step.parts.push(Part::Call(*call)),
                 Some(Ok(Frame::Usage(counts))) => {
                     step.usage = counts;
@@ -415,6 +421,8 @@ async fn finish(w: &mut Worker, outcome: Outcome, reply: Reply, tick: TickId) {
         turn: Turn::Same,
         role: Role::Assistant,
         content,
+        // A turn that did not finish has not done what its digest says.
+        digest: reply.digest.filter(|_| matches!(outcome, Outcome::Done)),
         usage,
         duration: Some(millis(took)),
     };

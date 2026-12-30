@@ -31,6 +31,7 @@ async fn reply_streams_into_events_and_the_ledger() {
     let script = vec![
         Ok(Frame::Text("hel".into())),
         Ok(Frame::Text("lo".into())),
+        Ok(Frame::Digest("greet → greeted".into())),
         Ok(Frame::Usage(usage)),
         Ok(Frame::Done(StopReason::End)),
     ];
@@ -66,13 +67,18 @@ async fn reply_streams_into_events_and_the_ledger() {
         "{kinds:?}"
     );
     assert_eq!(ledger.contents(), ["hi", "hello"]);
-    assert_eq!(ledger.lines.lock().unwrap()[1].duration, Some(1500));
+    let line = ledger.lines.lock().unwrap()[1].clone();
+    assert_eq!(line.duration, Some(1500));
+    assert_eq!(line.digest.as_deref(), Some("greet → greeted"));
     agent.close().await.unwrap();
 }
 
 #[tokio::test]
 async fn stop_keeps_the_text() {
-    let script = vec![Ok(Frame::Text("par".into()))];
+    let script = vec![
+        Ok(Frame::Digest("half → done".into())),
+        Ok(Frame::Text("par".into())),
+    ];
     let (rig, mut events, setup, ledger) = fakes::setup(vec![script], true);
     let agent = Agent::start_session(rig, setup, &CancellationToken::new());
 
@@ -93,6 +99,7 @@ async fn stop_keeps_the_text() {
         "{kind:?}"
     );
     assert_eq!(ledger.contents(), ["hi", "par\n[cancelled by user]"]);
+    assert_eq!(ledger.lines.lock().unwrap()[1].digest, None);
     agent.close().await.unwrap();
 }
 
@@ -325,6 +332,18 @@ async fn a_stop_reaches_the_running_tool_and_its_end_is_reported() {
         assert_eq!(*status, Status::Cancelled, "after {steps_before} steps");
         agent.close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn the_digest_of_a_tool_step_is_not_the_one_of_the_turn() {
+    let mut step = tool_step("one");
+    step.insert(1, Ok(Frame::Digest("half → way".into())));
+    let (rig, mut events, setup, ledger) = fakes::setup(vec![step], false);
+    let agent = Agent::start_session(rig, setup, &CancellationToken::new());
+    agent.send("hi".to_owned()).unwrap();
+    turn(&mut events).await;
+    assert_eq!(ledger.lines.lock().unwrap()[1].digest, None);
+    agent.close().await.unwrap();
 }
 
 #[tokio::test]

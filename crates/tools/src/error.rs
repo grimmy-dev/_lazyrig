@@ -45,6 +45,10 @@ pub(crate) enum ToolError {
     LongCommand(usize),
     #[error("cannot run it: {0}")]
     Spawn(io::ErrorKind),
+    #[error("there is no such turn, take an id from ARCHIVE")]
+    NoSuchTurn,
+    #[error("the session cannot be read")]
+    Session(#[from] lazyrig_store::StoreError),
     #[error("the user stopped it")]
     Stopped,
     #[error("the tool crashed")]

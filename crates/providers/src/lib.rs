@@ -4,6 +4,7 @@
 mod backoff;
 mod client;
 mod dialect;
+mod digest;
 mod error;
 pub mod registry;
 mod send;

@@ -1616,6 +1616,7 @@ dependencies = [
  "lazyrig-core",
  "lazyrig-disk",
  "lazyrig-ports",
+ "lazyrig-store",
  "lazyrig-ticker",
  "parking_lot 0.13.0",
  "rustix",

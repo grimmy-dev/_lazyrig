@@ -5,7 +5,7 @@ use std::{path::Path, process, sync::Arc, time::Instant};
 use anyhow::bail;
 use lazyrig_agent::{Adapters, Agent, Rig, Setup};
 use lazyrig_auth::Auth;
-use lazyrig_config::{Config, Defaults, INIT_FILE};
+use lazyrig_config::{Config, Defaults, INIT_FILE, Limits};
 use lazyrig_context::SessionContext;
 use lazyrig_core::{
     event::Event, prompt::Retry, provider::EntityParams, scope::Scope, time::Timeouts,
@@ -78,6 +78,7 @@ pub(crate) fn boot(
             resumed => resumed?,
         },
     };
+    let session = Arc::new(session);
     let ready = started.elapsed();
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -95,15 +96,21 @@ pub(crate) fn boot(
         "start"
     );
     let clock: Arc<dyn Clock> = Arc::new(Ticker::new(Timeouts::default));
+    let limits = config.limits();
     let mut booted = start(
         Adapters {
             models: Arc::new(client),
             settings: Arc::new(config),
-            tools: Arc::new(Tools::new(project.dir.clone(), Arc::clone(&clock))),
+            tools: Arc::new(Tools::new(
+                project.dir.clone(),
+                Arc::clone(&clock),
+                Arc::clone(&session),
+            )),
             clock,
         },
         session,
         params,
+        limits,
         root,
     );
     if resume.is_some() {
@@ -115,8 +122,9 @@ pub(crate) fn boot(
 /// Start the session agent on these adapters.
 fn start(
     adapters: Adapters,
-    session: Session,
+    session: Arc<Session>,
     params: EntityParams,
+    limits: Limits,
     root: &CancellationToken,
 ) -> Booted {
     let (events_tx, events) = mpsc::channel(EVENTS);
@@ -129,12 +137,14 @@ fn start(
         params.model
     );
 
-    let session = Arc::new(session);
     let setup = Setup {
         scope: Scope::Session,
         params,
         ledger: Arc::clone(&session) as _,
-        ctx: Box::new(SessionContext::new(Arc::clone(&session))),
+        ctx: Box::new(SessionContext::new(
+            Arc::clone(&session),
+            limits.auto_compaction_limit,
+        )),
     };
     let agent = Agent::start_session(rig, setup, root);
     Booted {
@@ -240,7 +250,7 @@ mod tests {
             key: "p-1".into(),
         })
         .unwrap();
-        let session = store.new_session(&params).unwrap();
+        let session = Arc::new(store.new_session(&params).unwrap());
         let clock: Arc<dyn Clock> = Arc::new(Ticker::new(Timeouts::default));
         let adapters = Adapters {
             models: Arc::new(client),
@@ -248,6 +258,7 @@ mod tests {
             tools: Arc::new(Tools::new(
                 home.path().canonicalize().unwrap(),
                 Arc::clone(&clock),
+                Arc::clone(&session),
             )),
             clock,
         };
@@ -256,7 +267,7 @@ mod tests {
             events,
             header,
             session,
-        } = start(adapters, session, params, &root);
+        } = start(adapters, session, params, Limits::default(), &root);
         let options = plain::Options {
             header,
             usage: true,

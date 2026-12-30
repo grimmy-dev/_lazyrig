@@ -1,5 +1,7 @@
 //! What each key means and which values pass. Reads the lua tables; keeps none of them.
 
+use std::ops::RangeInclusive;
+
 use lazyrig_core::provider::{Dialect, EntityParams, Generation, ProviderName, ProviderRecord};
 use mlua::{Table, Value};
 use url::{Host, Url};
@@ -11,9 +13,30 @@ const MODEL_ID_MAX: usize = 128;
 /// Longest key or model shown in a warning, in chars.
 const SHOWN_MAX: usize = 64;
 /// Keys of the file.
-const KEYS: [&str; 2] = ["model", "providers"];
+const KEYS: [&str; 3] = ["limits", "model", "providers"];
 /// Keys of one provider block.
 const PROVIDER_KEYS: [&str; 2] = ["base_url", "dialect"];
+
+/// Keys of `limits`.
+const LIMIT_KEYS: [&str; 1] = ["auto_compaction_limit"];
+/// Allowed values of `auto_compaction_limit`.
+const COMPACTION_RANGE: RangeInclusive<u32> = 10_000..=2_000_000;
+
+/// How much a session may use.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Limits {
+    /// Tokens of talk before its old turns become one line each.
+    pub auto_compaction_limit: u32,
+}
+
+impl Default for Limits {
+    /// Needs a model with a window of about 200k. For a smaller one the user sets less.
+    fn default() -> Self {
+        Self {
+            auto_compaction_limit: 150_000,
+        }
+    }
+}
 
 /// What a new session runs on.
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -30,6 +53,7 @@ pub enum Defaults {
 pub(crate) struct Sections {
     pub providers: Vec<ProviderRecord>,
     pub defaults: Defaults,
+    pub limits: Limits,
     /// The file sets `model`, good or bad.
     pub has_model: bool,
 }
@@ -51,11 +75,42 @@ pub(crate) fn read(env: &Table, warnings: &mut Vec<String>) -> mlua::Result<Sect
             }
         },
     };
+    let limits = limits(env, &mut warn)?;
     Ok(Sections {
         providers,
         defaults,
+        limits,
         has_model,
     })
+}
+
+/// The `limits` table. A bad value keeps the default.
+fn limits(env: &Table, warn: &mut impl FnMut(String)) -> mlua::Result<Limits> {
+    let mut limits = Limits::default();
+    let table = match env.raw_get("limits")? {
+        Value::Nil => return Ok(limits),
+        Value::Table(table) => table,
+        other => {
+            warn(format!(
+                "limits: expected a table, got {}",
+                other.type_name()
+            ));
+            return Ok(limits);
+        }
+    };
+    unknown_keys(&table, "limits.", &LIMIT_KEYS, warn)?;
+    match table.raw_get("auto_compaction_limit")? {
+        Value::Nil => {}
+        Value::Integer(n) if u32::try_from(n).is_ok_and(|n| COMPACTION_RANGE.contains(&n)) => {
+            limits.auto_compaction_limit = u32::try_from(n).unwrap_or(u32::MAX);
+        }
+        _ => warn(format!(
+            "limits.auto_compaction_limit: expected a whole number from {} to {}",
+            COMPACTION_RANGE.start(),
+            COMPACTION_RANGE.end()
+        )),
+    }
+    Ok(limits)
 }
 
 /// The `providers` blocks, sorted by name: lua gives them in no fixed order.
@@ -305,6 +360,36 @@ mod tests {
                 warning.starts_with(&format!("init.lua: {want}")),
                 "{lua}: {warning}"
             );
+        }
+    }
+
+    #[test]
+    fn a_limit_is_a_whole_number_in_its_range() {
+        let limit = |lua: &str| {
+            let (sections, warnings) = parse(lua);
+            (sections.limits.auto_compaction_limit, warnings.concat())
+        };
+        assert_eq!(limit(""), (150_000, String::new()));
+        assert_eq!(
+            limit("limits.auto_compaction_limit = 30000"),
+            (30_000, String::new())
+        );
+        for (lua, want) in [
+            ("limits = 5", "limits: expected a table"),
+            ("limits.auto = 5", "limits.auto: unknown key"),
+            (
+                "limits.auto_compaction_limit = 9999",
+                "from 10000 to 2000000",
+            ),
+            ("limits.auto_compaction_limit = 5000000000", "from 10000 to"),
+            (
+                "limits.auto_compaction_limit = '30000'",
+                "expected a whole number",
+            ),
+        ] {
+            let (value, warning) = limit(lua);
+            assert_eq!(value, 150_000, "{lua}");
+            assert!(warning.contains(want), "{lua}: {warning}");
         }
     }
 

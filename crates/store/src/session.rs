@@ -259,6 +259,7 @@ pub(crate) mod tests {
             turn,
             role,
             content: text.to_owned(),
+            digest: None,
             usage: None,
             duration: None,
         };

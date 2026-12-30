@@ -21,7 +21,7 @@ use db::Db;
 pub use error::StoreError;
 pub use id::{InvalidSessionId, SessionId};
 pub use list::Listed;
-pub use messages::Line;
+pub use messages::{Line, StoredTurn};
 pub use session::Session;
 
 /// The sessions of one project.
