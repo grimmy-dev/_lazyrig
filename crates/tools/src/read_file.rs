@@ -6,14 +6,14 @@ use lazyrig_core::prompt::ToolDef;
 use lazyrig_disk::read::{self, Sniff};
 use serde::Deserialize;
 
-use crate::{error::ToolError, project::open_path};
+use crate::{
+    error::ToolError,
+    project::open_path,
+    text::{TEXT_MAX, push_line},
+};
 
 /// Most lines of one call.
 const LINES_MAX: u64 = 2000;
-/// Most chars kept of one line.
-const LINE_MAX: usize = 2000;
-/// Most bytes of one call. It stops after a whole line.
-const TEXT_MAX: usize = 32 << 10;
 /// Largest file. A file can be one long line, and a line is held in memory.
 const FILE_MAX: u64 = 64 << 20;
 
@@ -28,26 +28,14 @@ pub(crate) const DEF: ToolDef = ToolDef {
 
 /// Arguments from the model.
 #[derive(Deserialize)]
-struct Args {
-    path: String,
+pub(crate) struct Args {
+    pub(crate) path: String,
     offset: Option<u64>,
     limit: Option<u64>,
 }
 
-/// Runs one call. Gives the path as asked, and the text or why there is none.
-pub(crate) async fn run(root: &Path, args: &str) -> (String, Result<String, ToolError>) {
-    let args: Args = match serde_json::from_str(args) {
-        Ok(args) => args,
-        Err(e) => return (String::new(), Err(e.into())),
-    };
-    let label = args.path.clone();
-    let root = root.to_owned();
-    let read = tokio::task::spawn_blocking(move || window(&root, &args)).await;
-    (label, read.unwrap_or(Err(ToolError::Crashed)))
-}
-
 /// The lines asked for, each as `number<tab>text`.
-fn window(root: &Path, args: &Args) -> Result<String, ToolError> {
+pub(crate) fn window(root: &Path, args: &Args) -> Result<String, ToolError> {
     let path = open_path(root, &args.path)?;
     let meta = fs::metadata(&path)?;
     // Also keeps out a pipe, which would block the read forever.
@@ -72,7 +60,8 @@ fn window(root: &Path, args: &Args) -> Result<String, ToolError> {
             next = Some(n);
             return ControlFlow::Break(());
         }
-        push_line(&mut out, n, line);
+        let _ = write!(out, "{n}\t");
+        push_line(&mut out, line);
         ControlFlow::Continue(())
     })?;
 
@@ -85,15 +74,6 @@ fn window(root: &Path, args: &Args) -> Result<String, ToolError> {
         };
     }
     Ok(out)
-}
-
-/// Adds one line, cut when it is very long.
-fn push_line(out: &mut String, n: u64, line: &[u8]) {
-    let text = String::from_utf8_lossy(line);
-    let _ = match text.char_indices().nth(LINE_MAX) {
-        None => writeln!(out, "{n}\t{text}"),
-        Some((cut, _)) => writeln!(out, "{n}\t{}… (line cut)", &text[..cut]),
-    };
 }
 
 #[cfg(test)]

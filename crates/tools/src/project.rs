@@ -13,13 +13,19 @@ const DATA_TYPES: [&str; 8] = ["json", "toml", "yaml", "yml", "ini", "csv", "xml
 pub(crate) fn open_path(root: &Path, asked: &str) -> Result<PathBuf, ToolError> {
     // Links are followed first, so the checks see the file that would be opened.
     let real = root.join(asked).canonicalize()?;
+    check(root, &real)?;
+    Ok(real)
+}
+
+/// Why the file at `real`, a path with no links, may not be opened.
+pub(crate) fn check(root: &Path, real: &Path) -> Result<(), ToolError> {
     let Ok(inside) = real.strip_prefix(root) else {
         return Err(ToolError::Outside);
     };
     if is_hidden(inside) || is_secret(inside) {
         return Err(ToolError::Secret);
     }
-    Ok(real)
+    Ok(())
 }
 
 /// Any part of the path starts with a dot.
