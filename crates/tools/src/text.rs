@@ -52,3 +52,34 @@ pub(crate) fn shown(text: &str) -> String {
     }
     out
 }
+
+/// The lines of `text` from number `first` on, up to the bound of a call, and the number of the next one when
+/// there are more. A very long line counts as several, so nothing of it is cut.
+pub(crate) fn window(text: &str, first: usize) -> (String, Option<usize>) {
+    let mut out = String::new();
+    for (i, line) in text.lines().flat_map(pieces).enumerate().skip(first - 1) {
+        if out.len() >= TEXT_MAX {
+            return (out, Some(i + 1));
+        }
+        push_line(&mut out, line.as_bytes());
+    }
+    (out, None)
+}
+
+/// How many lines `text` has for [`window`].
+pub(crate) fn count_lines(text: &str) -> usize {
+    text.lines().flat_map(pieces).count()
+}
+
+/// `line` in pieces of at most [`LINE_MAX`] chars. An empty line is one piece.
+fn pieces(line: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(line);
+    std::iter::from_fn(move || {
+        let line = rest.take()?;
+        let Some((end, _)) = line.char_indices().nth(LINE_MAX) else {
+            return Some(line);
+        };
+        rest = Some(&line[end..]);
+        Some(&line[..end])
+    })
+}

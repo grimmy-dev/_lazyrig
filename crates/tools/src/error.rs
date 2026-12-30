@@ -45,8 +45,16 @@ pub(crate) enum ToolError {
     LongCommand(usize),
     #[error("cannot run it: {0}")]
     Spawn(io::ErrorKind),
-    #[error("there is no such turn, take an id from ARCHIVE")]
-    NoSuchTurn,
+    #[error("there is no such id here, take one from ARCHIVE or from a tool result")]
+    NoSuchId,
+    #[error("the URL is refused: {0}")]
+    Refused(#[from] crate::fetch_url::Refused),
+    #[error("cannot reach it: {0}")]
+    Network(Box<str>),
+    #[error("no answer in {0} s")]
+    Slow(u64),
+    #[error("the page cannot be read")]
+    Unreadable,
     #[error("the session cannot be read")]
     Session(#[from] lazyrig_store::StoreError),
     #[error("the user stopped it")]

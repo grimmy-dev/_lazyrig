@@ -10,7 +10,8 @@ them back for each turn.
 $ROOT/projects/<project key>/
 ├── sessions.db             sessions and messages, mode 0600
 └── sessions/<session id>/
-    └── .lock               held while the session is open; its text is the holder's pid
+    ├── .lock               held while the session is open; its text is the holder's pid
+    └── tools/<id>.txt      the output of one tool call, mode 0600
 ```
 
 | Call | Does |
@@ -20,7 +21,8 @@ $ROOT/projects/<project key>/
 | `Store::resume` | takes the lock of an old session and goes on; `Busy` names the process that holds it |
 | `Store::sessions` | the last used sessions with their first words, for a list |
 | `Ledger::append` | saves one line in one transaction; `Turn::New` starts a conv, `Turn::Same` joins the last one |
-| `Ledger::record_tool` | saves the name, arguments, result size and time of a tool call, not its output |
+| `Ledger::record_tool` | saves the name, arguments, result size and time of a tool call, and the id of its kept output |
+| `Session::spool` | keeps the output of a call as it comes, up to 16 MiB, with known secrets masked; `Session::output` reads it back |
 | `Ledger::save_fold` | replaces the summary that stands for the oldest turns; `Session::fold` reads it |
 | `Session::turn` | one turn in full, by its id, with the name and arguments of its tool calls |
 | `Session::lines_after` | the lines after a given one, so a turn reads only what is new |

@@ -7,7 +7,9 @@ mod fold;
 mod id;
 mod list;
 mod messages;
+mod redact;
 mod session;
+mod spool;
 
 use std::{
     path::PathBuf,
@@ -22,8 +24,9 @@ use db::Db;
 pub use error::StoreError;
 pub use id::{InvalidSessionId, SessionId};
 pub use list::Listed;
-pub use messages::{Line, StoredTurn};
+pub use messages::{Line, StoredCall, StoredTurn};
 pub use session::Session;
+pub use spool::Spool;
 
 /// The sessions of one project.
 pub struct Store {

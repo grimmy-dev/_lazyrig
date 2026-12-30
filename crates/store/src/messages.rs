@@ -1,13 +1,13 @@
 //! The lines of a session: append one, read the new ones.
 
 use lazyrig_core::{
-    id::ConvId,
+    id::{ConvId, ToolId},
     ledger::{ArchiveFold, NewMessage, Role, ToolRecord, Turn},
 };
 use lazyrig_ports::{Ledger, LedgerError};
 use rusqlite::{ErrorCode, OptionalExtension, params};
 
-use crate::{Session, StoreError, now_ms};
+use crate::{Session, StoreError, id::numbered, now_ms};
 
 /// Largest line, in bytes. Above any model's context window.
 const LINE_MAX: usize = 1 << 20;
@@ -34,8 +34,19 @@ pub struct Line {
 pub struct StoredTurn {
     /// Its lines, oldest first.
     pub lines: Vec<Line>,
-    /// Name and arguments of each tool call, oldest first. Long arguments are cut.
-    pub tools: Vec<(String, String)>,
+    /// Its tool calls, oldest first.
+    pub tools: Vec<StoredCall>,
+}
+
+/// One finished tool call.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct StoredCall {
+    /// The tool.
+    pub name: String,
+    /// Its arguments, cut when they are long.
+    pub args: String,
+    /// Its kept output, for [`Session::output`].
+    pub output: Option<ToolId>,
 }
 
 impl Session {
@@ -68,11 +79,20 @@ impl Session {
             return Ok(None);
         }
         let mut query = conn.prepare(
-            "SELECT name, substr(args, 1, 200) FROM tools
+            "SELECT name, substr(args, 1, 200), output FROM tools
              WHERE session = ?1 AND conv = ?2 ORDER BY id",
         )?;
-        let tools = query.query_map(key, |row| Ok((row.get(0)?, row.get(1)?)))?;
-        let tools = tools.collect::<Result<_, _>>()?;
+        let tools = query.query_map(key, |row| {
+            let output: Option<String> = row.get(2)?;
+            Ok((row.get(0)?, row.get(1)?, output))
+        })?;
+        let tools = tools.map(|row| {
+            let (name, args, output) = row?;
+            let output = output.map(|id| id.parse()).transpose();
+            let output = output.map_err(|_| StoreError::Corrupt("output id"))?;
+            Ok(StoredCall { name, args, output })
+        });
+        let tools = tools.collect::<Result<_, StoreError>>()?;
         Ok(Some(StoredTurn { lines, tools }))
     }
 }
@@ -115,8 +135,8 @@ impl Ledger for Session {
             .db
             .lock()
             .prepare_cached(
-                "INSERT INTO tools (session, conv, name, status, at, duration, bytes, args)
-                 SELECT session, conv, ?2, ?3, ?4, ?5, ?6, ?7 FROM messages
+                "INSERT INTO tools (session, conv, name, status, at, duration, bytes, args, output)
+                 SELECT session, conv, ?2, ?3, ?4, ?5, ?6, ?7, ?8 FROM messages
                  WHERE session = ?1 ORDER BY id DESC LIMIT 1",
             )
             .and_then(|mut insert| {
@@ -128,6 +148,7 @@ impl Ledger for Session {
                     tool.duration,
                     i64::try_from(tool.bytes).unwrap_or(i64::MAX),
                     args,
+                    tool.output.as_ref().map(ToolId::as_str),
                 ])
             })
             .map_err(ledger_error)?;
@@ -214,16 +235,9 @@ fn insert(session: &Session, msg: &NewMessage) -> rusqlite::Result<Result<ConvId
 
 /// The conv's number as an id: `0` is `c0000000`.
 fn conv_id(conv: i64) -> Result<ConvId, LedgerError> {
-    let mut text = *b"c0000000";
-    let mut rest = u64::try_from(conv).unwrap_or(u64::MAX);
-    for digit in text[1..].iter_mut().rev() {
-        *digit = b"0123456789abcdefghijklmnopqrstuvwxyz"[(rest % 36) as usize];
-        rest /= 36;
-    }
-    std::str::from_utf8(&text)
-        .ok()
-        .filter(|_| rest == 0)
-        .and_then(|text| text.parse().ok())
+    let number = u64::try_from(conv).ok();
+    number
+        .and_then(|number| numbered(b'c', number))
         .ok_or_else(|| LedgerError::Corrupt("conv number out of range".into()))
 }
 
@@ -325,6 +339,7 @@ mod tests {
             failed: false,
             duration: 1,
             bytes: 1,
+            output: Some("t0000003".parse().unwrap()),
         };
         session.record_tool(tool).unwrap();
         let mut reply = line(Turn::Same, Role::Assistant, "a39");
@@ -335,7 +350,12 @@ mod tests {
         let texts: Vec<_> = turn.lines.iter().map(|l| (l.conv, &*l.content)).collect();
         assert_eq!(texts, [(id, "q39"), (id, "a39")]);
         assert_eq!(turn.lines[1].digest.as_deref(), Some("q → a"));
-        assert_eq!(turn.tools, [("look".to_owned(), "x".repeat(200))]);
+        let call = StoredCall {
+            name: "look".to_owned(),
+            args: "x".repeat(200),
+            output: tool.output,
+        };
+        assert_eq!(turn.tools, [call]);
         assert_eq!(session.turn("czzzzzzz".parse().unwrap()).unwrap(), None);
         assert_eq!(other.turn(id).unwrap(), None);
     }
@@ -352,6 +372,7 @@ mod tests {
             failed: true,
             duration: 3,
             bytes: 10,
+            output: None,
         };
         assert!(matches!(
             session.record_tool(tool),
@@ -405,6 +426,7 @@ mod tests {
             failed: false,
             duration: 0,
             bytes: 0,
+            output: None,
         };
         assert!(matches!(
             session.record_tool(tool),

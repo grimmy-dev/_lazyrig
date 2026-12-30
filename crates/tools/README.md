@@ -11,8 +11,9 @@ what a tool does.
 | `edit_file` | `path`, `old`, `new`, `all?` | an exact piece of a file replaced, and the changed lines |
 | `write_file` | `path`, `content` | a new file, or the whole new content of an old one |
 | `delete` | `path` | a file or a folder moved to the OS trash |
-| `recall` | `id`, `offset?` | an old turn of this session in full, with its tool calls but not their output |
+| `recall` | `id`, `offset?` | an old turn of this session in full, or the whole output of a `shell` or `fetch_url` call |
 | `shell` | `cmd`, `timeout?` | the output of a command, errors in place, and how it ended |
+| `fetch_url` | `url` | a web page as markdown, or a text file, and how to read on |
 
 ## Rules
 
@@ -57,6 +58,22 @@ what a tool does.
   things escape: a process that makes its own session, and all of them when lazyrig itself is killed with `kill -9`.
 - It ends after 30 minutes, or after 5 minutes without output. The model can only ask for less.
 
+- A command that worked and printed more than 40 lines gives back the last 40. A failed one gives its start and its end.
+  The whole stays in the session, and `recall` reads it.
+- Common tokens, `password=` values and private keys are masked before the output is stored or sent. A secret of
+  another shape is not found.
+
+## `fetch_url`
+
+- Every fetch asks, and the question shows the whole URL, because a URL can carry data out. "Always" covers that URL;
+  widen it by hand in `permissions.lua`, such as `https://docs.rs/*`.
+- It opens `https` anywhere on the internet, and `http` only on `localhost`, `127.0.0.1` and `[::1]`. An address of your
+  own network is refused, also behind a name or a redirect. So it uses no proxy.
+- It sends no cookie, no login and nothing of yours but your IP address.
+- A page is read again from the session for 15 minutes. It still asks.
+- What a page says goes to the model as data. A page can still try to talk it into something, so read the next question
+  with care.
+
 ## Bounds
 
 | Bound | Value |
@@ -69,6 +86,7 @@ what a tool does.
 | `search_files` matching lines | 200; the rest are counted |
 | `shell` command | 8 KiB |
 | `shell` output | the first 8 KiB and the last 24 KiB, in whole lines |
+| `fetch_url` | URL 2 KiB, page 5 MiB, 30 s, 5 redirects, 256 levels of nested tags |
 | shown lines of a change | 40, each up to 200 chars; the rest are counted |
 
 ## Test

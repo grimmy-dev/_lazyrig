@@ -2,7 +2,11 @@
 
 use std::sync::Arc;
 
-use crate::{id::ConvId, prompt::UsageDelta, provider::ProviderName};
+use crate::{
+    id::{ConvId, ToolId},
+    prompt::UsageDelta,
+    provider::ProviderName,
+};
 
 /// Who wrote a ledger line.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -59,6 +63,8 @@ pub struct ToolRecord<'a> {
     pub duration: u32,
     /// Size of the text it gave back.
     pub bytes: usize,
+    /// The whole output, when the tool kept it.
+    pub output: Option<ToolId>,
 }
 
 /// One line to append. The store rejects `digest`, `usage` or `duration` on a `User` line.

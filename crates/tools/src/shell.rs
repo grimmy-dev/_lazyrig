@@ -17,6 +17,7 @@ use lazyrig_core::{
     time::{Expiry, WatchKind},
 };
 use lazyrig_ports::{Clock, PreparedCall, ToolOutput};
+use lazyrig_store::{Session, Spool};
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde::Deserialize;
 use tokio::{
@@ -53,7 +54,8 @@ pub(crate) const DEF: ToolDef = ToolDef {
     description: "Run a command with bash in the project folder, and get its output and exit code. Each \
                   call starts fresh: a cd or a variable lasts one call. There is no input, so a command \
                   that asks something fails. Everything it starts ends with it, so no servers in the \
-                  background. The middle of a very long output is left out. The user is asked first, \
+                  background. A command that worked \
+                  gives its last 40 lines, and a very long output loses its middle: recall gives all of it. The user is asked first, \
                   except for plain reads such as ls, cat, grep, git status and git diff of named files, alone or in a \
                   pipe. To read, search or change files, use the other tools.",
     params: r#"{"type":"object","properties":{"cmd":{"type":"string","description":"The command"},"timeout":{"type":"integer","description":"Most seconds it may run"}},"required":["cmd"]}"#,
@@ -70,6 +72,7 @@ struct Args {
 pub(crate) async fn prepare<'a>(
     root: &Path,
     clock: &Arc<dyn Clock>,
+    session: &Arc<Session>,
     args: &str,
     stop: &'a CancellationToken,
 ) -> PreparedCall<'a> {
@@ -80,7 +83,7 @@ pub(crate) async fn prepare<'a>(
     if args.cmd.len() > COMMAND_MAX {
         return failed(&args.cmd, ToolError::LongCommand(COMMAND_MAX));
     }
-    let (root, clock) = (root.to_owned(), Arc::clone(clock));
+    let (root, clock, session) = (root.to_owned(), Arc::clone(clock), Arc::clone(session));
     let checked = blocking(move |_| {
         let why = harmless::reason_to_ask(&args.cmd, &root);
         Ok((args, root, why))
@@ -100,7 +103,7 @@ pub(crate) async fn prepare<'a>(
                 .then(|| args.cmd.as_str().into()),
         }),
         run: Box::pin(async move {
-            match run(root, &*clock, &args, stop).await {
+            match run(root, &*clock, session.spool(), &args, stop).await {
                 Ok(output) => output,
                 Err(err) => failed("", ToolError::Spawn(err.kind())).run.await,
             }
@@ -112,6 +115,7 @@ pub(crate) async fn prepare<'a>(
 async fn run(
     root: PathBuf,
     clock: &dyn Clock,
+    spool: Spool,
     args: &Args,
     stop: &CancellationToken,
 ) -> io::Result<ToolOutput> {
@@ -140,7 +144,7 @@ async fn run(
         ended.clone(),
     );
     let pulse = watch.pulse();
-    let mut output = Output::default();
+    let mut output = Output::kept_in(spool);
     let mut buf = vec![0; READ_BUF];
     let mut read = async |output: &mut Output| match reader.read(&mut buf).await {
         Ok(n) => {
@@ -188,12 +192,14 @@ async fn run(
         (None, None) => "ended: the user stopped it".to_owned(),
     };
     let took = watch.finish().as_secs_f64();
-    let mut text = output.into_text();
+    let passed = status.is_some_and(|status| status.success());
+    let (mut text, kept) = output.finish(passed);
     let _ = write!(text, "{end} · {took:.1}s");
     Ok(ToolOutput {
         text,
-        failed: !status.is_some_and(|status| status.success()),
+        failed: !passed,
         change: None,
+        kept,
     })
 }
 
@@ -256,6 +262,7 @@ mod tests {
     use tokio::time::sleep;
 
     use super::*;
+    use crate::tests::session;
 
     /// A call that no timer ends.
     async fn call<'a>(home: &TempDir, cmd: &str, stop: &'a CancellationToken) -> PreparedCall<'a> {
@@ -270,7 +277,8 @@ mod tests {
     ) -> PreparedCall<'a> {
         let clock: Arc<dyn Clock> = Arc::new(Ticker::new(move || timeouts));
         let args = serde_json::json!({ "cmd": cmd }).to_string();
-        prepare(home.path(), &clock, &args, stop).await
+        let (_store, session) = session();
+        prepare(home.path(), &clock, &session, &args, stop).await
     }
 
     /// The text without the time at its end.
@@ -314,6 +322,72 @@ mod tests {
         ] {
             let got = call(&home, cmd, &stop).await.run.await;
             assert_eq!((text(&got), got.failed), (want, failed), "{cmd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn long_output_is_short_for_the_model_and_whole_in_the_session() {
+        let home = tempfile::tempdir().unwrap();
+        let (_store, session) = session();
+        let clock: Arc<dyn Clock> = Arc::new(Ticker::new(Timeouts::default));
+        let stop = CancellationToken::new();
+        let whole = |id| String::from_utf8(session.output(id).unwrap().unwrap()).unwrap();
+        for (cmd, starts, ends, lines) in [
+            // It worked: only the end counts.
+            (
+                "seq 100",
+                "61\n62\n",
+                "\n100\n(… 60 lines above · recall t0000000)\nexit 0",
+                100,
+            ),
+            ("seq 40", "1\n2\n", "\n40\nexit 0", 40),
+            ("seq 100; exit 1", "1\n2\n", "\n100\nexit 1", 100),
+            (
+                "seq 20000",
+                "19961\n",
+                "(… 19960 lines above · recall t0000003)\nexit 0",
+                20_000,
+            ),
+            ("seq 20000; exit 1", "1\n2\n", "\n20000\nexit 1", 20_000),
+        ] {
+            let args = serde_json::json!({ "cmd": cmd }).to_string();
+            let call = prepare(home.path(), &clock, &session, &args, &stop).await;
+            let got = call.run.await;
+            let got_text = text(&got);
+            assert!(
+                got_text.starts_with(starts) && got_text.ends_with(ends),
+                "{cmd}: {got_text}"
+            );
+            assert_eq!(whole(got.kept.unwrap()).lines().count(), lines);
+            // The place to read on is the first line that was left out.
+            if cmd == "seq 20000; exit 1" {
+                let mark = "left out here, recall t0000004 offset=";
+                let (head, rest) = got_text.split_once(mark).unwrap();
+                let next: usize = rest.split_once(')').unwrap().0.parse().unwrap();
+                assert_eq!(head.lines().count(), next);
+            }
+        }
+
+        // Lines that are longer than what is shown of them.
+        for (cmd, want) in [
+            (
+                "yes | head -50; head -c 99999 /dev/zero | tr '\\0' x",
+                "xxx\n(… 50 lines above · recall",
+            ),
+            (
+                "head -c 100000 /dev/zero | tr '\\0' x; exit 1",
+                "recall t0000006 offset=5)",
+            ),
+            ("seq 40; printf 41", "2\n3\n"),
+        ] {
+            let args = serde_json::json!({ "cmd": cmd }).to_string();
+            let call = prepare(home.path(), &clock, &session, &args, &stop).await;
+            let got = call.run.await.text;
+            assert!(
+                got.contains(want) && !got.starts_with("1\n"),
+                "{cmd}: {}",
+                &got[got.len() - 200..]
+            );
         }
     }
 

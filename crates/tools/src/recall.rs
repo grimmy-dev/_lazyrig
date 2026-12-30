@@ -1,24 +1,24 @@
-//! `recall`: an old turn of this session in full.
+//! `recall`: an old turn of this session, or the output of a tool call, in full.
 
 use std::{fmt::Write, sync::Arc};
 
-use lazyrig_core::{id::ConvId, ledger::Role, prompt::ToolDef};
+use lazyrig_core::{
+    id::{ConvId, ToolId},
+    ledger::Role,
+    prompt::ToolDef,
+};
 use lazyrig_ports::PreparedCall;
 use lazyrig_store::{Session, StoredTurn};
 use serde::Deserialize;
 
-use crate::{
-    blocking,
-    error::ToolError,
-    failed, output, printable,
-    text::{LINE_MAX, TEXT_MAX, push_line},
-};
+use crate::{blocking, error::ToolError, failed, output, output::clean, printable, text::window};
 
 /// What the model sees.
 pub(crate) const DEF: ToolDef = ToolDef {
     name: "recall",
-    description: "Get an older turn of this talk back in full, by its id from ARCHIVE: what the user said, \
-                  what you replied and which tools you called. Says how to continue when there is more.",
+    description: "Get something back in full by its id. An id from ARCHIVE gives that turn: what the user said, \
+                  what you replied and which tools you called. An id from a tool result, such as t0000002, \
+                  gives the whole output of that call. Says how to continue when there is more.",
     params: r#"{"type":"object","properties":{"id":{"type":"string","description":"The id, such as c0000004"},"offset":{"type":"integer","description":"First line to read, from 1"}},"required":["id"]}"#,
 };
 
@@ -29,6 +29,12 @@ struct Args {
     offset: Option<usize>,
 }
 
+/// What an id stands for.
+enum Id {
+    Turn(ConvId),
+    Output(ToolId),
+}
+
 /// Checks a call. It needs no yes: the talk is what the model saw already.
 pub(crate) fn prepare<'a>(session: &Arc<Session>, args: &str) -> PreparedCall<'a> {
     let args: Args = match serde_json::from_str(args) {
@@ -36,8 +42,11 @@ pub(crate) fn prepare<'a>(session: &Arc<Session>, args: &str) -> PreparedCall<'a
         Err(err) => return failed("", err.into()),
     };
     let label = printable(&args.id);
-    let Ok(id) = args.id.trim().parse::<ConvId>() else {
-        return failed(&args.id, ToolError::NoSuchTurn);
+    let id = args.id.trim();
+    let id = match (id.parse(), id.parse()) {
+        (Ok(turn), _) => Id::Turn(turn),
+        (_, Ok(output)) => Id::Output(output),
+        _ => return failed(id, ToolError::NoSuchId),
     };
     let session = Arc::clone(session);
     PreparedCall {
@@ -45,8 +54,14 @@ pub(crate) fn prepare<'a>(session: &Arc<Session>, args: &str) -> PreparedCall<'a
         ask: None,
         run: Box::pin(async move {
             let read = blocking(move |_| {
-                let turn = session.turn(id)?.ok_or(ToolError::NoSuchTurn)?;
-                Ok(window(&render(id, &turn), args.offset.unwrap_or(1).max(1)).into())
+                let text = match id {
+                    Id::Turn(id) => session.turn(id)?.map(|turn| render(id, &turn)),
+                    Id::Output(id) => session
+                        .output(id)?
+                        .map(|bytes| clean(&String::from_utf8_lossy(&bytes))),
+                };
+                let text = text.ok_or(ToolError::NoSuchId)?;
+                Ok(part(&text, args.offset.unwrap_or(1).max(1)).into())
             });
             output(read.await)
         }),
@@ -65,39 +80,24 @@ fn render(id: ConvId, turn: &StoredTurn) -> String {
     }
     if !turn.tools.is_empty() {
         let _ = writeln!(text, "tools_used({}):", turn.tools.len());
-        for (name, args) in &turn.tools {
-            let _ = writeln!(text, "{name} {}", args.replace('\n', " "));
+        for call in &turn.tools {
+            let _ = write!(text, "{} {}", call.name, call.args.replace('\n', " "));
+            let _ = match call.output {
+                Some(id) => writeln!(text, " → {id}"),
+                None => writeln!(text),
+            };
         }
     }
     text
 }
 
-/// The lines of `text` from number `first` on, up to the bound of a call. A very long line counts as several,
-/// so nothing of it is cut.
-fn window(text: &str, first: usize) -> String {
-    let mut out = String::new();
-    for (i, line) in text.lines().flat_map(pieces).enumerate().skip(first - 1) {
-        if out.len() >= TEXT_MAX {
-            let _ = write!(out, "(more lines follow, continue with offset={})", i + 1);
-            return out;
-        }
-        push_line(&mut out, line.as_bytes());
-    }
-    if out.is_empty() {
-        return format!("(the turn ends before line {first})");
+/// The lines of `text` from number `first` on, and how to continue.
+fn part(text: &str, first: usize) -> String {
+    let (mut out, next) = window(text, first);
+    if let Some(next) = next {
+        let _ = write!(out, "(more lines follow, continue with offset={next})");
+    } else if out.is_empty() {
+        return format!("(it ends before line {first})");
     }
     out
-}
-
-/// `line` in pieces of at most [`LINE_MAX`] chars. An empty line is one piece.
-fn pieces(line: &str) -> impl Iterator<Item = &str> {
-    let mut rest = Some(line);
-    std::iter::from_fn(move || {
-        let line = rest.take()?;
-        let Some((end, _)) = line.char_indices().nth(LINE_MAX) else {
-            return Some(line);
-        };
-        rest = Some(&line[end..]);
-        Some(&line[..end])
-    })
 }

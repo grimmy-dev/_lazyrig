@@ -4,6 +4,7 @@ use std::{future::Future, pin::Pin};
 
 use lazyrig_core::{
     event::{ApprovalRequest, FileChange},
+    id::ToolId,
     prompt::{ToolCall, ToolDef},
 };
 use tokio_util::sync::CancellationToken;
@@ -33,6 +34,8 @@ pub struct ToolOutput {
     pub failed: bool,
     /// What it changed, for the user's screen.
     pub change: Option<FileChange>,
+    /// Where the whole output is kept, when `text` can be a part of it.
+    pub kept: Option<ToolId>,
 }
 
 /// Runs tool calls. The tools crate implements it.

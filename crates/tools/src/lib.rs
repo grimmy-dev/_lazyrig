@@ -1,13 +1,16 @@
 //! The tools a model can use. Everything in a call comes from the model, so each tool checks its own input.
 
+mod address;
 mod change;
 mod danger;
 mod delete;
 mod edit_file;
 mod error;
+mod fetch_url;
 mod harmless;
 mod list_dir;
 mod output;
+mod page;
 mod project;
 mod read_file;
 mod recall;
@@ -32,11 +35,12 @@ use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
 
 use error::ToolError;
+use fetch_url::Pages;
 use project::Place;
 use seen::Seen;
 
 /// Every tool, in the order the model sees them.
-const DEFS: [ToolDef; 8] = [
+const DEFS: [ToolDef; 9] = [
     read_file::DEF,
     list_dir::DEF,
     search_files::DEF,
@@ -44,6 +48,7 @@ const DEFS: [ToolDef; 8] = [
     write_file::DEF,
     delete::DEF,
     shell::DEF,
+    fetch_url::DEF,
     recall::DEF,
 ];
 /// Longest label, in chars.
@@ -58,6 +63,7 @@ pub struct Tools {
     /// The talk these tools run for.
     session: Arc<Session>,
     seen: Arc<Seen>,
+    pages: Arc<Pages>,
 }
 
 impl Tools {
@@ -69,6 +75,7 @@ impl Tools {
             clock,
             session,
             seen: Arc::default(),
+            pages: Arc::default(),
         }
     }
 }
@@ -103,7 +110,8 @@ impl ToolRunner for Tools {
                         .await
                 }
                 "delete" => self.prepare_as::<delete::Args>("delete", args, stop).await,
-                "shell" => shell::prepare(&self.root, &self.clock, args, stop).await,
+                "shell" => shell::prepare(&self.root, &self.clock, &self.session, args, stop).await,
+                "fetch_url" => fetch_url::prepare(&self.session, &self.pages, args, stop),
                 "recall" => recall::prepare(&self.session, args),
                 _ => failed("", ToolError::UnknownTool),
             }
@@ -275,6 +283,7 @@ fn output(result: Result<Done, ToolError>) -> ToolOutput {
         text,
         failed,
         change,
+        kept: None,
     }
 }
 
@@ -288,7 +297,7 @@ fn printable(text: &str) -> Box<str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{fs, os::unix::fs::symlink, sync::LazyLock};
 
     use lazyrig_core::{
@@ -319,7 +328,7 @@ mod tests {
     }
 
     /// A new session, in a folder that is there as long as the first value.
-    fn session() -> (tempfile::TempDir, Arc<Session>) {
+    pub(crate) fn session() -> (tempfile::TempDir, Arc<Session>) {
         let home = tempfile::tempdir().unwrap();
         let store = Store::open(&Project {
             home: home.path().to_path_buf(),
@@ -604,6 +613,7 @@ mod tests {
                         failed,
                         duration,
                         bytes,
+                        output: Some("t0000004".parse().unwrap()),
                     })
                     .unwrap();
             }
@@ -613,7 +623,7 @@ mod tests {
 
         let got = run(&tools, "recall", &json!({"id": "c0000000"})).await;
         let want = "[c0000000]\nuser: fix the bug\nassistant: fixed in lexer.rs\ntools_used(1):\n\
-                    edit_file {\"path\":\"lexer.rs\"}\n";
+                    edit_file {\"path\":\"lexer.rs\"} → t0000004\n";
         assert_eq!(got, want);
 
         // A long one comes in parts that fit together.
@@ -646,7 +656,7 @@ mod tests {
 
         for id in ["c0000009", "t0000000", "x"] {
             let got = run(&tools, "recall", &json!({"id": id})).await;
-            assert!(got.contains("no such turn"), "{got}");
+            assert!(got.contains("no such id"), "{got}");
         }
     }
 

@@ -16,12 +16,13 @@ use crate::{StoreError, error::io};
 /// How long a call waits for another lazyrig's write.
 const BUSY_MAX: Duration = Duration::from_secs(5);
 /// Newest schema this build knows: the version of the last step.
-const VERSION: i32 = 3;
+const VERSION: i32 = 4;
 /// Schema steps by version. The file's `user_version` is the last one it has.
-const STEPS: [(i32, &str); 3] = [
+const STEPS: [(i32, &str); 4] = [
     (1, include_str!("schema.sql")),
     (2, include_str!("schema_2.sql")),
-    (VERSION, include_str!("schema_3.sql")),
+    (3, include_str!("schema_3.sql")),
+    (VERSION, include_str!("schema_4.sql")),
 ];
 
 /// The open database.

@@ -23,7 +23,9 @@ const LOCK_FILE: &str = ".lock";
 pub struct Session {
     pub(crate) db: Arc<Db>,
     pub(crate) id: SessionId,
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
+    /// Number of the next kept output. `None` until the first one.
+    pub(crate) next_output: Mutex<Option<u64>>,
     /// Set only when a close went all the way through.
     pub(crate) closed: Mutex<bool>,
     /// The kernel frees the lock when this closes, however the process ends.
@@ -86,6 +88,7 @@ impl Session {
             db: Arc::clone(db),
             id,
             dir,
+            next_output: Mutex::new(None),
             closed: Mutex::new(false),
             _lock: lock,
         }

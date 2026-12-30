@@ -333,6 +333,7 @@ async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Re
                 text: why.to_owned(),
                 failed: true,
                 change: None,
+                kept: None,
             },
         };
         let took = clock.stop(tick).unwrap_or_default();
@@ -340,6 +341,7 @@ async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Re
             text,
             failed,
             change,
+            kept,
         } = done;
 
         let bytes = text.len();
@@ -351,6 +353,7 @@ async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Re
             failed,
             duration: millis(took),
             bytes,
+            output: kept,
         };
         if let Err(err) = w.ledger.record_tool(record) {
             let detail = err.to_string().into();

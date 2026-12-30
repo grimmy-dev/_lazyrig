@@ -12,12 +12,13 @@ last.
 What works now:
 
 - A chat with any provider that speaks the OpenAI chat completions format. I use it with Gemini.
-- Eight tools: read, list, search, edit, write and delete files, run shell commands, and recall an old turn.
+- Nine tools: read, list, search, edit, write and delete files, run shell commands, read web pages, and recall an old turn
+  or output.
 - A question before anything outside the project, private or risky. "Always" remembers the answer for the project.
 - Sessions that are saved as they go, and that `-r` goes on with.
 - Long sessions: old turns shrink to one line each, and the oldest ones to one summary.
 
-What comes next: web pages, todos and memory for the model, skills, subagents, MCP servers, then the full-screen view.
+What comes next: todos and memory for the model, skills, subagents, MCP servers, then the full-screen view.
 
 ## Layout
 

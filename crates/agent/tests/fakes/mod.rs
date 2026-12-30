@@ -217,6 +217,7 @@ impl ToolRunner for FakeTools {
                         text: format!("saw {}", call.args),
                         failed: false,
                         change: None,
+                        kept: None,
                     }
                 }),
             }

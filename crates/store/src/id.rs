@@ -1,4 +1,4 @@
-//! The id of a session.
+//! The id of a session, and the short ids that are only a number.
 
 use std::{fmt, str::FromStr};
 
@@ -13,6 +13,19 @@ impl SessionId {
     pub(crate) fn mint() -> Self {
         Self(Uuid::now_v7())
     }
+}
+
+/// `number` as an id: `0` with the prefix `c` is `c0000000`. `None` when it has more than seven digits.
+pub(crate) fn numbered<T: FromStr>(prefix: u8, number: u64) -> Option<T> {
+    let mut text = *b"?0000000";
+    text[0] = prefix;
+    let mut rest = number;
+    for digit in text[1..].iter_mut().rev() {
+        *digit = b"0123456789abcdefghijklmnopqrstuvwxyz"[(rest % 36) as usize];
+        rest /= 36;
+    }
+    let text = std::str::from_utf8(&text).ok().filter(|_| rest == 0)?;
+    text.parse().ok()
 }
 
 /// Text that is no session id.
