@@ -10,6 +10,7 @@ use lazyrig_core::{
     event::{
         Answer, ApprovalRequest, CredError, Cut, Event, EventKind, Failure, FileChange, ToolDone,
     },
+    ledger::todo_lines,
     prompt::UsageDelta,
     status::Status,
 };
@@ -260,6 +261,10 @@ async fn wait_turn(
                     "  retrying · attempt {attempt} failed ({reason:?}), next in {}s",
                     after.as_secs()
                 ),
+                EventKind::Todo(items) => {
+                    let plan = todo_lines(&items).unwrap_or_else(|| "all steps done".to_owned());
+                    eprintln!("{}", indented(&plan));
+                }
                 EventKind::CondenseStart => eprintln!("  condensing older turns…"),
                 EventKind::CondenseEnd => eprintln!("  condensed older turns"),
                 EventKind::Usage(step) => used.add(step.counts),

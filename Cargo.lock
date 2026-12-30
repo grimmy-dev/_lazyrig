@@ -1620,6 +1620,7 @@ dependencies = [
  "lazyrig-ports",
  "parking_lot 0.13.0",
  "rusqlite",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tracing",

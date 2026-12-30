@@ -10,6 +10,7 @@ mod messages;
 mod redact;
 mod session;
 mod spool;
+mod todo;
 
 use std::{
     path::PathBuf,

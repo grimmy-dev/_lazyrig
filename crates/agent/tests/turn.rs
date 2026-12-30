@@ -200,7 +200,7 @@ async fn a_tool_result_reaches_the_next_step() {
     let kinds = turn(&mut events).await;
 
     let mut screen = String::new();
-    let mut tools = 0;
+    let (mut tools, mut plans) = (0, 0);
     for kind in &kinds {
         match kind {
             EventKind::Text(text) => screen.push_str(text),
@@ -208,12 +208,14 @@ async fn a_tool_result_reaches_the_next_step() {
                 tools += 1;
                 assert_eq!((&*tool.name, &*tool.label), ("look", "here"));
             }
+            // Right after the call that changed it.
+            EventKind::Todo(_) => plans += tools,
             _ => {}
         }
     }
     // The fake model ends with the last result, so the loop fed it back.
     assert_eq!(screen, "one\n\ntwo\n\nsaw {}");
-    assert_eq!(tools, 2);
+    assert_eq!((tools, plans), (2, 3));
     assert_eq!(ledger.contents(), ["hi", "one\n\ntwo\n\nsaw {}"]);
     let usage = ledger.lines.lock().unwrap()[1].usage.clone().unwrap();
     assert_eq!(usage.counts.input, 6);

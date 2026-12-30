@@ -5,6 +5,7 @@ use std::{future::Future, pin::Pin};
 use lazyrig_core::{
     event::{ApprovalRequest, FileChange},
     id::ToolId,
+    ledger::TodoItem,
     prompt::{ToolCall, ToolDef},
 };
 use tokio_util::sync::CancellationToken;
@@ -36,6 +37,8 @@ pub struct ToolOutput {
     pub change: Option<FileChange>,
     /// Where the whole output is kept, when `text` can be a part of it.
     pub kept: Option<ToolId>,
+    /// The whole plan, when the call changed it.
+    pub todo: Option<Vec<TodoItem>>,
 }
 
 /// Runs tool calls. The tools crate implements it.

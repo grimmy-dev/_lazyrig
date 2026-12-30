@@ -5,7 +5,7 @@ use std::{fmt::Write, sync::Arc};
 
 use lazyrig_core::{
     id::ConvId,
-    ledger::{ArchiveFold, Role},
+    ledger::{ArchiveFold, Role, todo_lines},
     prompt::{DIGEST_MARK, Msg, Part, Step, ToolResult},
 };
 use lazyrig_ports::{Context, ContextError, FoldRequest};
@@ -15,6 +15,7 @@ use lazyrig_store::{Line, Session, StoreError};
 const FORMAT: &str = "## FORMAT
 ARCHIVE: older turns, one per line: <id> <digest>. <id>…<id> <summary> stands for all turns from the first \
 id to the last. Get a full turn back with the recall tool.
+TODO: your steps; [>] is the current one. Mark each as done when it is.
 End every final reply with ¤<what was asked> → <what was done or found>¤ on one line. The user does not see \
 that line.";
 /// Asks for the summary of a fold.
@@ -45,6 +46,8 @@ pub struct SessionContext {
     archived: Vec<Turn>,
     /// The turns that are sent in full, oldest first. The last one is running.
     turns: Vec<Turn>,
+    /// The running turn's user message ends with the plan.
+    has_plan: bool,
     /// Last line read.
     last: i64,
     /// Tokens of the last step's prompt, as the provider counted them. `0` before the first step.
@@ -73,6 +76,7 @@ impl SessionContext {
             fold: None,
             archived: Vec::new(),
             turns: Vec::new(),
+            has_plan: false,
             last: 0,
             prompt: 0,
             added: 0,
@@ -82,6 +86,25 @@ impl SessionContext {
     /// Where the steps of the running turn start.
     fn steps_at(&self) -> usize {
         1 + self.turns.iter().map(|turn| turn.messages).sum::<usize>()
+    }
+
+    /// Puts the plan last, after what the user said: it changes often, and all before it can be cached.
+    fn add_plan(&mut self, plan: &str) {
+        if let Some(Msg::User(parts)) = self.messages.last_mut() {
+            let text = format!("\n## TODO\n{plan}");
+            parts.push(Part::Text { text });
+            self.has_plan = true;
+        }
+    }
+
+    /// Takes the plan of the last turn out again.
+    fn drop_plan(&mut self) {
+        if self.has_plan
+            && let Some(Msg::User(parts)) = self.messages.last_mut()
+        {
+            parts.pop();
+        }
+        self.has_plan = false;
     }
 
     /// Adds one stored line to its turn.
@@ -225,6 +248,7 @@ impl Context for SessionContext {
         let lines = self.session.lines_after(self.last).map_err(source)?;
         // The last turn's steps are in its stored line now.
         self.messages.truncate(self.steps_at());
+        self.drop_plan();
         (self.prompt, self.added) = (0, 0);
         for line in lines {
             self.last = line.id;
@@ -233,11 +257,16 @@ impl Context for SessionContext {
         if let Some(fold) = self.session.fold().map_err(source)? {
             self.use_fold(fold);
         }
-        self.archive();
-        match self.to_fold() {
-            Some(request) => Err(ContextError::HeadTooBig(Box::new(request))),
-            None => Ok(()),
+        // Before the size is checked: it takes room too.
+        let plan = self.session.todo().map_err(source)?;
+        if let Some(plan) = todo_lines(&plan) {
+            self.add_plan(&plan);
         }
+        self.archive();
+        if let Some(request) = self.to_fold() {
+            return Err(ContextError::HeadTooBig(Box::new(request)));
+        }
+        Ok(())
     }
 
     fn step(&mut self, step: Step) {
@@ -332,7 +361,7 @@ fn source(err: StoreError) -> ContextError {
 #[cfg(test)]
 mod tests {
     use lazyrig_core::{
-        ledger::{NewMessage, Turn as Join},
+        ledger::{NewMessage, TodoItem, Turn as Join},
         prompt::UsageDelta,
         provider::{EntityParams, Generation},
     };
@@ -432,6 +461,38 @@ mod tests {
         // The model sees its digest, so it goes on writing them.
         assert_eq!(texts(&ctx), ["q1", "a1\n¤q1 → a1¤", "q2", "q3"]);
         assert_eq!(head(&ctx), "");
+    }
+
+    #[test]
+    fn the_plan_stands_last_and_only_in_the_running_turn() {
+        let (_home, session) = session();
+        let mut ctx = SessionContext::new(Arc::clone(&session), 1000);
+        let plan = |done: bool| {
+            let items = [("a", true), ("b", done)];
+            let items = items.map(|(text, done)| TodoItem {
+                text: text.into(),
+                done,
+            });
+            session.save_todo(&items).unwrap();
+        };
+        let last = |ctx: &SessionContext| match ctx.messages().last() {
+            Some(Msg::User(parts)) => parts.clone(),
+            other => panic!("{other:?}"),
+        };
+        let text = |text: &str| Part::Text { text: text.into() };
+        plan(false);
+        for n in ["1", "2"] {
+            ask(&session, n);
+            ctx.build().unwrap();
+            assert_eq!(last(&ctx), [text(n), text("\n## TODO\n1 [x] a\n2 [>] b")]);
+            ctx.step(Step::default());
+            reply(&session, "ok", None);
+        }
+        plan(true);
+        ask(&session, "3");
+        ctx.build().unwrap();
+        // One part each, so no old plan is left.
+        assert_eq!(texts(&ctx), ["1", "ok", "2", "ok", "3"]);
     }
 
     #[test]

@@ -334,6 +334,7 @@ async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Re
                 failed: true,
                 change: None,
                 kept: None,
+                todo: None,
             },
         };
         let took = clock.stop(tick).unwrap_or_default();
@@ -342,6 +343,7 @@ async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Re
             failed,
             change,
             kept,
+            todo,
         } = done;
 
         let bytes = text.len();
@@ -367,6 +369,9 @@ async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Re
             change,
         })))
         .await;
+        if let Some(items) = todo {
+            w.emit(EventKind::Todo(items.into())).await;
+        }
         results.push(ToolResult {
             call_id: call.id.clone(),
             text,

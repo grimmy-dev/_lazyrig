@@ -14,6 +14,8 @@ what a tool does.
 | `recall` | `id`, `offset?` | an old turn of this session in full, or the whole output of a `shell` or `fetch_url` call |
 | `shell` | `cmd`, `timeout?` | the output of a command, errors in place, and how it ended |
 | `fetch_url` | `url` | a web page as markdown, or a text file, and how to read on |
+| `write_todos` | `items` | the plan for the work: done steps stay, the rest is replaced |
+| `complete_todos` | `ids` | the plan with those steps done |
 
 ## Rules
 
@@ -33,6 +35,7 @@ what a tool does.
 - A file is changed only when the model has read it and nobody changed it since. The check compares time and size.
 - A write is whole or not at all, and a started one finishes even when the turn stops, so every change is shown.
 - A search says how many files it could not read to the end, so its count is never taken as complete.
+- The plan has at most 20 steps and is saved with the session. When every step is done, the next one starts a new plan.
 - When a turn stops, a running read, list or search stops too.
 - A tool bounds its own output.
 

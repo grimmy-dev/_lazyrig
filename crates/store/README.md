@@ -24,6 +24,7 @@ $ROOT/projects/<project key>/
 | `Ledger::record_tool` | saves the name, arguments, result size and time of a tool call, and the id of its kept output |
 | `Session::spool` | keeps the output of a call as it comes, up to 16 MiB, with known secrets masked; `Session::output` reads it back |
 | `Ledger::save_fold` | replaces the summary that stands for the oldest turns; `Session::fold` reads it |
+| `Session::todo`, `save_todo` | the model's step list |
 | `Session::turn` | one turn in full, by its id, with the name and arguments of its tool calls |
 | `Session::lines_after` | the lines after a given one, so a turn reads only what is new |
 | `Session::close` | marks the session closed; one with no message leaves nothing on disk |

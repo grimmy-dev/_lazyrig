@@ -312,6 +312,7 @@ fn answer(head: &str, text: &str, kept: Option<ToolId>, failed: bool) -> ToolOut
         failed,
         change: None,
         kept,
+        todo: None,
     }
 }
 

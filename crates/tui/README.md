@@ -18,6 +18,7 @@ The screens of lazyrig. Today that is `plain`, the line frontend; the full-scree
 - A tool call that needs permission shows what it really wants, a command whole, and asks `allow? [y/N/always]`. Only
   `y`, `yes`, `a` or `always` allows it. `always` is left out for a call that must ask each time. A no ends the turn
   after the other calls of that step.
+- When the model changes its plan, all of it follows: `1 [x] read the lexer`, `2 [>] split it`.
 - A piped stdin never answers. The question then goes to the terminal that started lazyrig. With no terminal, as in
   CI, the call is refused and the turn goes on.
 - `--yes` allows every call, dangerous ones too, and still shows each question. It remembers nothing.

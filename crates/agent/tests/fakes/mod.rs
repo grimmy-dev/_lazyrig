@@ -218,6 +218,7 @@ impl ToolRunner for FakeTools {
                         failed: false,
                         change: None,
                         kept: None,
+                        todo: (&*call.name == "look").then(Vec::new),
                     }
                 }),
             }

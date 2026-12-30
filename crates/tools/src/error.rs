@@ -55,6 +55,10 @@ pub(crate) enum ToolError {
     Slow(u64),
     #[error("the page cannot be read")]
     Unreadable,
+    #[error("a list has at most {0} steps")]
+    ManySteps(usize),
+    #[error("there is no step {id}, the list has {steps}")]
+    NoSuchStep { id: usize, steps: usize },
     #[error("the session cannot be read")]
     Session(#[from] lazyrig_store::StoreError),
     #[error("the user stopped it")]

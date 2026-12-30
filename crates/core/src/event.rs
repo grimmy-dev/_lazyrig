@@ -3,7 +3,11 @@
 use std::time::Duration;
 
 use crate::{
-    id::ConvId, ledger::Usage, prompt::RetryReason, provider::ProviderName, scope::Scope,
+    id::ConvId,
+    ledger::{TodoItem, Usage},
+    prompt::RetryReason,
+    provider::ProviderName,
+    scope::Scope,
     status::Status,
 };
 
@@ -41,6 +45,8 @@ pub enum EventKind {
     NotSaved(Box<str>),
     /// A tool call ended.
     Tool(Box<ToolDone>),
+    /// The model changed its plan. Holds all of it.
+    Todo(Box<[TodoItem]>),
     /// The oldest turns are being summed up, before the first model call of a turn.
     CondenseStart,
     /// The end of `CondenseStart`, however it went.

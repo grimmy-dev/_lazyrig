@@ -18,6 +18,7 @@ mod search_files;
 mod seen;
 mod shell;
 mod text;
+mod todo;
 mod write_file;
 
 use std::{
@@ -40,7 +41,7 @@ use project::Place;
 use seen::Seen;
 
 /// Every tool, in the order the model sees them.
-const DEFS: [ToolDef; 9] = [
+const DEFS: [ToolDef; 11] = [
     read_file::DEF,
     list_dir::DEF,
     search_files::DEF,
@@ -50,6 +51,8 @@ const DEFS: [ToolDef; 9] = [
     shell::DEF,
     fetch_url::DEF,
     recall::DEF,
+    todo::WRITE,
+    todo::COMPLETE,
 ];
 /// Longest label, in chars.
 const LABEL_MAX: usize = 80;
@@ -113,6 +116,8 @@ impl ToolRunner for Tools {
                 "shell" => shell::prepare(&self.root, &self.clock, &self.session, args, stop).await,
                 "fetch_url" => fetch_url::prepare(&self.session, &self.pages, args, stop),
                 "recall" => recall::prepare(&self.session, args),
+                "write_todos" => todo::prepare_write(&self.session, args),
+                "complete_todos" => todo::prepare_complete(&self.session, args),
                 _ => failed("", ToolError::UnknownTool),
             }
         })
@@ -284,6 +289,7 @@ fn output(result: Result<Done, ToolError>) -> ToolOutput {
         failed,
         change,
         kept: None,
+        todo: None,
     }
 }
 

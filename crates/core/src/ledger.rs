@@ -50,6 +50,31 @@ pub struct ArchiveFold {
     pub text: Box<str>,
 }
 
+/// One step of the model's plan.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TodoItem {
+    /// What to do, on one line.
+    pub text: Box<str>,
+    /// It is finished.
+    pub done: bool,
+}
+
+/// The plan as the model and the user see it: `[x]` is done and `[>]` is the step at hand. `None` when nothing
+/// is left to do.
+#[must_use]
+pub fn todo_lines(items: &[TodoItem]) -> Option<String> {
+    let active = items.iter().position(|item| !item.done)?;
+    let lines = items.iter().enumerate().map(|(i, item)| {
+        let mark = match item.done {
+            true => 'x',
+            false if i == active => '>',
+            false => ' ',
+        };
+        format!("{} [{mark}] {}", i + 1, item.text)
+    });
+    Some(lines.collect::<Vec<_>>().join("\n"))
+}
+
 /// One finished tool call to record.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct ToolRecord<'a> {
