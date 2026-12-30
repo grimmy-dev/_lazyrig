@@ -13,7 +13,7 @@ use lazyrig_core::{
 use lazyrig_disk::paths::Project;
 use lazyrig_ports::Clock;
 use lazyrig_providers::Client;
-use lazyrig_store::{Session, Store};
+use lazyrig_store::{Session, SessionId, Store, StoreError};
 use lazyrig_ticker::Ticker;
 use lazyrig_tools::Tools;
 use tokio::sync::mpsc;
@@ -43,12 +43,15 @@ pub(crate) fn config(home: &Path) -> anyhow::Result<Config> {
     Ok(config)
 }
 
-/// Start one session of `project` on the model set in the config. `started` is when the process began.
+/// Start a session of `project`, or go on with `resume`, on the model set in the config. `started` is when the
+/// process began.
 ///
 /// # Errors
-/// Fails when the config or the project's data cannot be used, or when no usable model is set.
+/// Fails when the config or the project's data cannot be used, when no usable model is set, or when the session to
+/// go on with is not there or open elsewhere.
 pub(crate) fn boot(
     project: &Project,
+    resume: Option<SessionId>,
     root: &CancellationToken,
     started: Instant,
 ) -> anyhow::Result<Booted> {
@@ -66,12 +69,21 @@ pub(crate) fn boot(
     let config_done = started.elapsed();
     let client = Client::new(Arc::new(Auth::new()), Retry::default())?;
     let client_done = started.elapsed();
-    let session = Store::open(project)?.new_session(&params)?;
+    let store = Store::open(project)?;
+    let session = match resume {
+        None => store.new_session(&params)?,
+        // On the model of now: the old one can be gone.
+        Some(id) => match store.resume(id, &params) {
+            Err(e @ StoreError::NotFound(_)) => bail!("{e}. `lazyrig -r` lists them"),
+            resumed => resumed?,
+        },
+    };
     let ready = started.elapsed();
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         pid = process::id(),
         session = %session.id(),
+        resumed = resume.is_some(),
         provider = %params.provider,
         model = &*params.model,
         ?before,
@@ -82,7 +94,7 @@ pub(crate) fn boot(
         "start"
     );
     let clock: Arc<dyn Clock> = Arc::new(Ticker::new(Timeouts::default));
-    Ok(start(
+    let mut booted = start(
         Adapters {
             models: Arc::new(client),
             settings: Arc::new(config),
@@ -92,7 +104,11 @@ pub(crate) fn boot(
         session,
         params,
         root,
-    ))
+    );
+    if resume.is_some() {
+        booted.header.push_str(" · resumed");
+    }
+    Ok(booted)
 }
 
 /// Start the session agent on these adapters.

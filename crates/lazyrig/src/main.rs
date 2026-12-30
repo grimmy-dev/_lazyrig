@@ -6,6 +6,7 @@ mod control;
 mod keys;
 mod logging;
 mod provider;
+mod sessions;
 
 use std::{env, path::Path, process::ExitCode, time::Instant};
 
@@ -13,6 +14,7 @@ use anyhow::Context;
 use clap::Parser;
 use cli::{Cli, Command, KeyCommand, ProviderCommand};
 use lazyrig_disk::paths::{self, Project};
+use lazyrig_store::SessionId;
 use lazyrig_tui::plain;
 use tokio::{runtime::Runtime, sync::mpsc};
 use tokio_util::sync::CancellationToken;
@@ -53,11 +55,15 @@ async fn run(started: Instant) -> ExitCode {
     let code = match (cli.command, &project) {
         // Needs home only, so it works in a folder that is gone.
         (Some(command), _) => run_command(command, &home).await,
+        (None, Ok(project)) if cli.resume == Some(None) => match sessions::list(project) {
+            Ok(()) => 0,
+            Err(e) => refuse(&e, 2),
+        },
         (None, _) if !cli.plain => {
             eprintln!("only --plain is built yet");
             2
         }
-        (None, Ok(project)) => chat(project, cli.usage, started).await,
+        (None, Ok(project)) => chat(project, cli.resume.flatten(), cli.usage, started).await,
         (None, Err(e)) => refuse(e, 2),
     };
 
@@ -96,15 +102,15 @@ async fn run_command(command: Command, home: &Path) -> u8 {
     }
 }
 
-/// A plain session, from boot to close. Gives the exit code.
-async fn chat(project: &Project, usage: bool, started: Instant) -> u8 {
+/// A plain session, new or resumed, from boot to close. Gives the exit code.
+async fn chat(project: &Project, resume: Option<SessionId>, usage: bool, started: Instant) -> u8 {
     let root = CancellationToken::new();
     let boot::Booted {
         agent,
         events,
         header,
         session,
-    } = match boot::boot(project, &root, started) {
+    } = match boot::boot(project, resume, &root, started) {
         Ok(booted) => booted,
         Err(e) => return refuse(&e, 2),
     };
@@ -127,6 +133,12 @@ async fn chat(project: &Project, usage: bool, started: Instant) -> u8 {
         }
     }
 
+    // An empty session is gone after the close.
+    match session.is_empty() {
+        Ok(true) => {}
+        Ok(false) => eprintln!("to go on: lazyrig --plain -r {}", session.id()),
+        Err(e) => tracing::error!("cannot tell if the session is empty: {e}"),
+    }
     // The agent is gone, so no line can follow. The replies are saved already: no exit code for this.
     if let Err(e) = session.close() {
         tracing::error!("session did not close: {e}");

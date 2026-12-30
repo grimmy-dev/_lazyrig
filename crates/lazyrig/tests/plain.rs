@@ -99,6 +99,62 @@ fn without_a_keyring_the_turn_fails_and_only_the_log_has_details() {
     assert!(!log.contains("question"), "{log}");
 }
 
+// The turns fail without a keyring, and that is enough: the user's line is saved before the model is asked.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_can_be_listed_and_opened_again() {
+    let home = home(
+        r#"
+        providers.p = { dialect = "chat-completions", base_url = "https://p.invalid" }
+        model = "p/m1"
+    "#,
+    );
+    let out = run(lazyrig(home.path(), &["-r"]), b"");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert!(stderr(&out).contains("no sessions"), "{out:?}");
+
+    let out = run(lazyrig(home.path(), &["--plain"]), b"first\tquestion\n");
+    let first = stderr(&out);
+    let (_, id) = first.split_once("lazyrig --plain -r ").expect(&first);
+    let id = id.trim_end();
+
+    let out = run(
+        lazyrig(home.path(), &["--plain", "-r", id]),
+        b"second question\n",
+    );
+    let second = stderr(&out);
+    assert!(second.contains("p/m1 · resumed"), "{second}");
+    assert!(
+        second.ends_with(&format!("lazyrig --plain -r {id}\n")),
+        "{second}"
+    );
+
+    // Still one session, under its first line.
+    let out = run(lazyrig(home.path(), &["-r"]), b"");
+    let list = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(list, format!("{id}  just now  first question\n"));
+}
+
+#[test]
+fn an_unknown_session_exits_2_and_says_what_to_do() {
+    let home = home(
+        "providers.p = { dialect = 'chat-completions', base_url = 'https://p.invalid' }\nmodel = 'p/m1'",
+    );
+    let unknown = "01a2c5e9-440f-727e-924e-c91335bac9d2";
+    for (id, why) in [
+        (
+            unknown,
+            "no session 01a2c5e9-440f-727e-924e-c91335bac9d2. `lazyrig -r` lists them",
+        ),
+        ("nope", "not a session id"),
+    ] {
+        let out = run(lazyrig(home.path(), &["--plain", "-r", id]), b"hi\n");
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(stderr(&out).contains(why), "{out:?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn provider_add_writes_the_block_and_a_refused_key_is_not_printed() {
     let server = MockServer::start().await;

@@ -5,6 +5,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::SessionId;
+
 /// Why a store call failed.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -22,6 +24,17 @@ pub enum StoreError {
     /// A row holds a value lazyrig never writes.
     #[error("the session database holds an unknown {0}")]
     Corrupt(&'static str),
+    /// The project has no such session.
+    #[error("this project has no session {0}")]
+    NotFound(SessionId),
+    /// Another process holds the session.
+    #[error("session {id} is open in another lazyrig{}", .pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default())]
+    Busy {
+        /// The session.
+        id: SessionId,
+        /// Its holder, when known.
+        pid: Option<u32>,
+    },
     /// A newer lazyrig wrote the file. This one does not touch it.
     #[error(
         "the session database has version {found}, this lazyrig reads up to {known}; update lazyrig"

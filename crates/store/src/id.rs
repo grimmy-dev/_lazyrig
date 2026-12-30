@@ -1,6 +1,6 @@
 //! The id of a session.
 
-use std::fmt;
+use std::{fmt, str::FromStr};
 
 use uuid::Uuid;
 
@@ -12,6 +12,21 @@ impl SessionId {
     /// A fresh id.
     pub(crate) fn mint() -> Self {
         Self(Uuid::now_v7())
+    }
+}
+
+/// Text that is no session id.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
+#[error("not a session id")]
+pub struct InvalidSessionId;
+
+impl FromStr for SessionId {
+    type Err = InvalidSessionId;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Uuid::try_parse(text)
+            .map(Self)
+            .map_err(|_| InvalidSessionId)
     }
 }
 

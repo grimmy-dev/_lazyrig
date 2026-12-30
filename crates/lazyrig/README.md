@@ -10,10 +10,15 @@ session ended into an exit code. It is the only crate that names a concrete adap
 | `logging.rs` | the log file and the panic line |
 | `keys.rs` | `key set`: read a key, check it, save it |
 | `provider.rs` | `provider add`: a registry record into `init.lua`, then its key |
+| `sessions.rs` | `-r`: list the project's sessions |
 | `control.rs` | turn frontend commands into agent calls |
 
 Each run is a new session, saved in `~/.lazyrig/projects/<project>/sessions.db`. A run with no message leaves
-no session. There is no way to open an old one yet.
+no session.
+
+`lazyrig -r` lists the last 20 sessions of the current folder, and `lazyrig --plain -r <id>` goes on with one. Each
+run ends with that command on stderr. A resumed session runs on the model that `init.lua` has now. The model sees
+the whole talk again, but not the old tool results, so it reads a file again before it changes it.
 
 ## Run
 
@@ -43,7 +48,7 @@ With no answer, such as offline, it says so and saves the key.
 | --- | --- |
 | 0 | ok |
 | 1 | the last turn failed, or `key set` or `provider add` failed |
-| 2 | bad flags, unreadable config or data, or no model set |
+| 2 | bad flags, unreadable config or data, no model set, or a session that is not there or open elsewhere |
 | 101 | the agent task panicked |
 | 130 | Ctrl-C |
 

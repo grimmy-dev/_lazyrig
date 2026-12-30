@@ -1,6 +1,7 @@
 //! Command line flags.
 
 use lazyrig_core::provider::ProviderName;
+use lazyrig_store::SessionId;
 
 /// lazyrig's flags.
 #[derive(clap::Parser)]
@@ -9,6 +10,11 @@ pub(crate) struct Cli {
     /// Line frontend: one stdin line per turn, the reply on stdout.
     #[arg(long)]
     pub plain: bool,
+
+    /// Go on with a session of this project. Without an id, list them.
+    #[arg(short, long, value_name = "ID")]
+    #[expect(clippy::option_option, reason = "how clap tells `-r` from `-r <id>`")]
+    pub resume: Option<Option<SessionId>>,
 
     /// Show the tokens of each turn.
     #[arg(short, long, requires = "plain")]

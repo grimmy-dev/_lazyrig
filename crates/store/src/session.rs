@@ -1,8 +1,8 @@
 //! One open session: its row, its folder and the lock that keeps other processes out.
 
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Write},
+    fs::{self, File, OpenOptions, TryLockError},
+    io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process,
@@ -50,13 +50,7 @@ impl Session {
             Ok(lock)
         });
         match made {
-            Ok(lock) => Ok(Self {
-                db: Arc::clone(db),
-                id,
-                dir,
-                closed: Mutex::new(false),
-                _lock: lock,
-            }),
+            Ok(lock) => Ok(Self::held(db, id, dir, lock)),
             Err(e) => {
                 // The caller gets the first error; a failed cleanup must not hide it.
                 if let Err(cleanup) = remove_empty(&dir) {
@@ -65,6 +59,46 @@ impl Session {
                 Err(e)
             }
         }
+    }
+
+    /// Takes the lock first, then the row: a session that its holder deletes meanwhile is not found.
+    pub(crate) fn resume(
+        db: &Arc<Db>,
+        sessions: &Path,
+        id: SessionId,
+        params: &EntityParams,
+    ) -> Result<Self, StoreError> {
+        let dir = sessions.join(id.to_string());
+        let lock = relock(id, &dir.join(LOCK_FILE))?;
+        let found = db.lock().execute(
+            "UPDATE sessions SET status = 'active', ended_at = NULL, provider = ?2, model = ?3
+             WHERE id = ?1 AND kind = 'session'",
+            params![id.to_string(), params.provider.as_str(), params.model],
+        )?;
+        if found == 0 {
+            return Err(StoreError::NotFound(id));
+        }
+        Ok(Self::held(db, id, dir, lock))
+    }
+
+    fn held(db: &Arc<Db>, id: SessionId, dir: PathBuf, lock: File) -> Self {
+        Self {
+            db: Arc::clone(db),
+            id,
+            dir,
+            closed: Mutex::new(false),
+            _lock: lock,
+        }
+    }
+
+    /// Whether it has no message, so a close leaves nothing of it.
+    ///
+    /// # Errors
+    /// Fails when the database cannot be read.
+    pub fn is_empty(&self) -> Result<bool, StoreError> {
+        let sql = "SELECT NOT EXISTS (SELECT 1 FROM messages WHERE session = ?1)";
+        let conn = self.db.lock();
+        Ok(conn.query_row(sql, [self.id.to_string()], |row| row.get(0))?)
     }
 
     /// Its id.
@@ -130,6 +164,29 @@ fn lock(path: &Path) -> Result<File, StoreError> {
     take().map_err(error::io(path))
 }
 
+/// Locks the file of an existing session, and puts this pid into it.
+fn relock(id: SessionId, path: &Path) -> Result<File, StoreError> {
+    let mut file = match OpenOptions::new().read(true).write(true).open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(StoreError::NotFound(id)),
+        opened => opened.map_err(error::io(path))?,
+    };
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            let mut pid = String::new();
+            // Only to help the user, so a holder that has not written it yet is fine.
+            let _ = file.read_to_string(&mut pid);
+            let pid = pid.parse().ok();
+            return Err(StoreError::Busy { id, pid });
+        }
+        Err(TryLockError::Error(e)) => return Err(error::io(path)(e)),
+    }
+    file.set_len(0)
+        .and_then(|()| write!(file, "{}", process::id()))
+        .map_err(error::io(path))?;
+    Ok(file)
+}
+
 /// Removes a session folder that holds only the lock. Anything else in it makes this fail, not vanish.
 fn remove_empty(dir: &Path) -> io::Result<()> {
     match fs::remove_file(dir.join(LOCK_FILE)) {
@@ -141,8 +198,12 @@ fn remove_empty(dir: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use lazyrig_core::provider::Generation;
+    use lazyrig_core::{
+        ledger::{NewMessage, Role, Turn},
+        provider::Generation,
+    };
     use lazyrig_disk::paths::Project;
+    use lazyrig_ports::Ledger;
 
     use super::*;
     use crate::Store;
@@ -187,6 +248,95 @@ pub(crate) mod tests {
 
         assert!(rows(&store).is_empty());
         assert!(!dir.exists());
+    }
+
+    fn say(session: &Session, role: Role, text: &str) {
+        let turn = match role {
+            Role::User => Turn::New,
+            Role::Assistant => Turn::Same,
+        };
+        let line = NewMessage {
+            turn,
+            role,
+            content: text.to_owned(),
+            usage: None,
+            duration: None,
+        };
+        session.append(line).unwrap();
+    }
+
+    #[test]
+    fn a_closed_session_goes_on_where_it_ended() {
+        let home = tempfile::tempdir().unwrap();
+        let store = store(home.path());
+        let session = start(&store);
+        let id = session.id();
+        say(&session, Role::User, "q1");
+        say(&session, Role::Assistant, "a1");
+        drop(session);
+
+        let now = EntityParams {
+            provider: "q".parse().unwrap(),
+            model: "m2".into(),
+            generation: Generation::default(),
+        };
+        let session = store.resume(id.to_string().parse().unwrap(), &now).unwrap();
+        assert_eq!(rows(&store), ["active"]);
+        // One holder at a time, also inside one process.
+        let busy = store.resume(id, &now).map(drop);
+        let Err(StoreError::Busy { pid, .. }) = busy else {
+            panic!("{busy:?}");
+        };
+        assert_eq!(pid, Some(process::id()));
+        say(&session, Role::User, "q2");
+        let texts: Vec<_> = session.lines_after(0).unwrap();
+        let texts: Vec<_> = texts.iter().map(|line| &*line.content).collect();
+        assert_eq!(texts, ["q1", "a1", "q2"]);
+        let model: String = store
+            .db
+            .lock()
+            .query_row("SELECT provider || '/' || model FROM sessions", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(model, "q/m2");
+
+        drop(session);
+        assert_eq!(rows(&store), ["closed"]);
+    }
+
+    #[test]
+    fn an_unknown_session_is_not_made() {
+        let home = tempfile::tempdir().unwrap();
+        let store = store(home.path());
+        let params = EntityParams {
+            provider: "p".parse().unwrap(),
+            model: "m1".into(),
+            generation: Generation::default(),
+        };
+        let got = store.resume(SessionId::mint(), &params).map(drop);
+        assert!(matches!(got, Err(StoreError::NotFound(_))), "{got:?}");
+        assert!(!home.path().join("projects/p-1/sessions").exists());
+    }
+
+    #[test]
+    fn the_list_has_the_last_used_first_and_no_empty_one() {
+        let home = tempfile::tempdir().unwrap();
+        let store = store(home.path());
+        let (old, new, empty) = (start(&store), start(&store), start(&store));
+        say(&new, Role::User, "new one");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        say(&old, Role::User, &"é".repeat(500));
+        say(&old, Role::User, "later");
+
+        let list = store.sessions(9).unwrap();
+
+        let got: Vec<_> = list.iter().map(|s| (s.id, &*s.first_line)).collect();
+        let long = "é".repeat(200);
+        assert_eq!(got, [(old.id(), &*long), (new.id(), "new one")]);
+        assert!(list[0].used_at >= list[1].used_at);
+        assert_eq!(store.sessions(1).unwrap().len(), 1);
+        assert!(!old.is_empty().unwrap() && empty.is_empty().unwrap());
     }
 
     #[test]

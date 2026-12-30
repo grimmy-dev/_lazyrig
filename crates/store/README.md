@@ -17,6 +17,8 @@ $ROOT/projects/<project key>/
 | --- | --- |
 | `Store::open` | opens the project's data, creates it on first use |
 | `Store::new_session` | makes the folder, takes the lock, writes the row |
+| `Store::resume` | takes the lock of an old session and goes on; `Busy` names the process that holds it |
+| `Store::sessions` | the last used sessions with their first words, for a list |
 | `Ledger::append` | saves one line in one transaction; `Turn::New` starts a conv, `Turn::Same` joins the last one |
 | `Ledger::record_tool` | saves the name, arguments, result size and time of a tool call, not its output |
 | `Session::lines_after` | the lines after a given one, so a turn reads only what is new |

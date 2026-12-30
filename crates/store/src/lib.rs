@@ -4,6 +4,7 @@
 mod db;
 mod error;
 mod id;
+mod list;
 mod messages;
 mod session;
 
@@ -18,7 +19,8 @@ use lazyrig_disk::paths::Project;
 
 use db::Db;
 pub use error::StoreError;
-pub use id::SessionId;
+pub use id::{InvalidSessionId, SessionId};
+pub use list::Listed;
 pub use messages::Line;
 pub use session::Session;
 
@@ -48,6 +50,14 @@ impl Store {
     /// Fails when the folder or the row cannot be written. Nothing is left behind.
     pub fn new_session(&self, params: &EntityParams) -> Result<Session, StoreError> {
         Session::create(&self.db, &self.sessions, params)
+    }
+
+    /// Opens session `id` again, to go on with `params`, and locks it for this process.
+    ///
+    /// # Errors
+    /// `NotFound` when the project has no such session, `Busy` when another process holds it.
+    pub fn resume(&self, id: SessionId, params: &EntityParams) -> Result<Session, StoreError> {
+        Session::resume(&self.db, &self.sessions, id, params)
     }
 }
 
