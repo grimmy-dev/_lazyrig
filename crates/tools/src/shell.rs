@@ -27,7 +27,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{error::ToolError, failed, output::Output, printable, text::shown};
+use crate::{blocking, error::ToolError, failed, harmless, output::Output, printable, text::shown};
 
 /// Longest command, in bytes. The user must read all of it before a yes.
 const COMMAND_MAX: usize = 8 << 10;
@@ -51,8 +51,9 @@ pub(crate) const DEF: ToolDef = ToolDef {
     description: "Run a command with bash in the project folder, and get its output and exit code. Each \
                   call starts fresh: a cd or a variable lasts one call. There is no input, so a command \
                   that asks something fails. Everything it starts ends with it, so no servers in the \
-                  background. The middle of a very long output is left out. The user is always asked \
-                  first. To read, search or change files, use the other tools.",
+                  background. The middle of a very long output is left out. The user is asked first, \
+                  except for plain reads such as ls, cat, grep, git status and git diff of named files, alone or in a \
+                  pipe. To read, search or change files, use the other tools.",
     params: r#"{"type":"object","properties":{"cmd":{"type":"string","description":"The command"},"timeout":{"type":"integer","description":"Most seconds it may run"}},"required":["cmd"]}"#,
 };
 
@@ -63,8 +64,8 @@ struct Args {
     timeout: Option<u64>,
 }
 
-/// Checks a call. The question shows the whole command.
-pub(crate) fn prepare<'a>(
+/// Checks a call. The question shows the whole command and why it asks; a harmless one has no question.
+pub(crate) async fn prepare<'a>(
     root: &Path,
     clock: &Arc<dyn Clock>,
     args: &str,
@@ -78,12 +79,20 @@ pub(crate) fn prepare<'a>(
         return failed(&args.cmd, ToolError::LongCommand(COMMAND_MAX));
     }
     let (root, clock) = (root.to_owned(), Arc::clone(clock));
+    let checked = blocking(move |_| {
+        let why = harmless::reason_to_ask(&args.cmd, &root);
+        Ok((args, root, why))
+    });
+    let (args, root, why) = match checked.await {
+        Ok(checked) => checked,
+        Err(err) => return failed("", err),
+    };
     PreparedCall {
         label: printable(&args.cmd),
-        ask: Some(ApprovalRequest {
+        ask: why.map(|why| ApprovalRequest {
             tool: DEF.name.into(),
             target: shown(&args.cmd).into(),
-            why: "can change anything you can".into(),
+            why: why.into(),
             change: None,
         }),
         run: Box::pin(async move {
@@ -245,11 +254,11 @@ mod tests {
     use super::*;
 
     /// A call that no timer ends.
-    fn call<'a>(home: &TempDir, cmd: &str, stop: &'a CancellationToken) -> PreparedCall<'a> {
-        call_with(home, cmd, stop, Timeouts::default())
+    async fn call<'a>(home: &TempDir, cmd: &str, stop: &'a CancellationToken) -> PreparedCall<'a> {
+        call_with(home, cmd, stop, Timeouts::default()).await
     }
 
-    fn call_with<'a>(
+    async fn call_with<'a>(
         home: &TempDir,
         cmd: &str,
         stop: &'a CancellationToken,
@@ -257,7 +266,7 @@ mod tests {
     ) -> PreparedCall<'a> {
         let clock: Arc<dyn Clock> = Arc::new(Ticker::new(move || timeouts));
         let args = serde_json::json!({ "cmd": cmd }).to_string();
-        prepare(home.path(), &clock, &args, stop)
+        prepare(home.path(), &clock, &args, stop).await
     }
 
     /// The text without the time at its end.
@@ -299,7 +308,7 @@ mod tests {
             ("cat; printf $NO_COLOR$PAGER", "1cat\nexit 0", false),
             ("kill -9 $$", "killed by signal 9", true),
         ] {
-            let got = call(&home, cmd, &stop).run.await;
+            let got = call(&home, cmd, &stop).await.run.await;
             assert_eq!((text(&got), got.failed), (want, failed), "{cmd}");
         }
     }
@@ -317,7 +326,7 @@ mod tests {
         ] {
             let home = tempfile::tempdir().unwrap();
             let stop = CancellationToken::new();
-            let mut run = call(&home, cmd, &stop).run;
+            let mut run = call(&home, cmd, &stop).await.run;
             let pid = tokio::select! {
                 got = &mut run => panic!("{got:?}"),
                 pid = pid_in(&home, "pid") => pid,
@@ -339,7 +348,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let stop = CancellationToken::new();
         let got = call(&home, "sleep 100 & echo $! > pid; echo started", &stop);
-        let got = got.run.await;
+        let got = got.await.run.await;
         assert_eq!((text(&got), got.failed), ("started\nexit 0", false));
         assert_gone(pid_in(&home, "pid").await).await;
     }
@@ -366,7 +375,7 @@ mod tests {
                 ..Timeouts::default()
             };
             let got = call_with(&home, "echo a; sleep 100", &stop, timeouts);
-            let got = got.run.await;
+            let got = got.await.run.await;
             assert_eq!((text(&got), got.failed), (want, true));
         }
     }
@@ -376,7 +385,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let stop = CancellationToken::new();
         let cmd = format!("touch made; echo \"{}\"\n\u{202e}rm\r", "x".repeat(500));
-        let ready = call(&home, &cmd, &stop);
+        let ready = call(&home, &cmd, &stop).await;
         let target = ready.ask.unwrap().target;
         assert!(ready.label.starts_with("touch made; echo"));
         let want = format!("touch made; echo \"{}\"\n\\u{{202e}}rm\\r", "x".repeat(500));
@@ -384,10 +393,10 @@ mod tests {
         drop(ready.run);
         assert!(!home.path().join("made").exists());
 
-        assert_eq!(&*call(&home, "a\n\tb", &stop).label, "a  b");
+        assert_eq!(&*call(&home, "a\n\tb", &stop).await.label, "a  b");
 
         // Too long to read is too long to allow.
-        let long = call(&home, &"x".repeat(COMMAND_MAX + 1), &stop);
+        let long = call(&home, &"x".repeat(COMMAND_MAX + 1), &stop).await;
         assert!(long.ask.is_none());
         assert!(long.run.await.text.contains("longer than 8192 bytes"));
     }

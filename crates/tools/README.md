@@ -35,7 +35,14 @@ what a tool does.
 
 ## `shell`
 
-- Every command asks, and the question shows all of it. There is no sandbox: after a yes it can do what you can.
+- A command asks first, and the question shows all of it and why it asks. There is no sandbox: after a yes it can do
+  what you can.
+- Plain reads run without a question: `cat`, `du`, `echo`, `find`, `grep`, `head`, `ls`, `pwd`, `sort`, `tail`, `uniq`,
+  `wc`, `which`, and `git` `branch`, `diff`, `log` and `status`. They may be joined with `|`, `&&`, `||` and `;`.
+- That list is strict. A flag it does not know, a `$`, a `*` outside quotes, a redirect to a file or a subshell asks.
+  A path follows the rule of the file tools, so `cat .env` asks. The list is in `harmless.rs`.
+- `git diff` runs without a question for plain files that it names, or with a flag such as `--stat`. Otherwise it could
+  show a private file that you committed.
 - It runs with `bash`, or `/bin/sh` without one, in the project folder, with your environment. A command such as
   `env` therefore shows your variables to the model.
 - It has no input. A program that opens the terminal itself, such as `sudo` for a password, waits until you stop it

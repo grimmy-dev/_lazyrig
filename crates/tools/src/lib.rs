@@ -4,6 +4,7 @@ mod change;
 mod delete;
 mod edit_file;
 mod error;
+mod harmless;
 mod list_dir;
 mod output;
 mod project;
@@ -95,7 +96,7 @@ impl ToolRunner for Tools {
                         .await
                 }
                 "delete" => self.prepare_as::<delete::Args>("delete", args, stop).await,
-                "shell" => shell::prepare(&self.root, &self.clock, args, stop),
+                "shell" => shell::prepare(&self.root, &self.clock, args, stop).await,
                 _ => failed("", ToolError::UnknownTool),
             }
         })
