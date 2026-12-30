@@ -23,9 +23,6 @@ model = "gemini/gemini-3.1-flash-lite"
 | `limits.auto_compaction_limit` | tokens of talk before old turns drop to one line each, 10000 to 2000000; `150000` when not set |
 
 lazyrig does not know a model's window yet. For one under 200k, set the limit to about three quarters of it.
-| `limits.auto_compaction_limit` | tokens of talk before its old turns are summed up, 1000 to 2000000; `100000` when not set |
-
-lazyrig does not know the window of a model yet. For one under 128k, set the limit to about three quarters of it.
 
 Keys never go in this file.
 

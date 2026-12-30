@@ -64,10 +64,14 @@ twice, so a later failure ends the step as `Truncated`.
 | any other status | fail at once |
 | stall or read error before text | retry |
 | stall or read error after text | `Truncated` |
-| no reply head within the request budget | fail at once |
+| no byte of a reply for 30 s | drop the request and retry, once per call |
+| no reply head within the request budget | fail |
 
 Each retry first sends a `Retrying` frame, then waits a random time under a ceiling that doubles per
 attempt. A wait that does not fit in the request budget fails the call instead.
+
+A silent request is dropped only once. The next one can use all the time that is left, so a model that
+thinks for more than 30 s still answers.
 
 ## Bounds
 
@@ -75,6 +79,7 @@ attempt. A wait that does not fit in the request budget fails the call instead.
 | --- | --- |
 | attempts | 4 |
 | request budget, first send to reply head | 120 s |
+| silence before the one drop | 30 s |
 | gap between two body chunks | 120 s |
 | one SSE event | 16 MiB |
 | error body read | 64 KiB |

@@ -1,7 +1,7 @@
 //! One model call over HTTP: attempts, timeouts and the frame stream. A retry happens only before the
 //! first text frame, so no text reaches the screen twice.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -66,24 +66,24 @@ async fn capped(mut resp: Response, max: usize) -> Vec<u8> {
     body
 }
 
-/// Sends one attempt and waits for a 2xx head within the time left of `retry.request`.
+/// Sends one attempt and waits at most `wait` for a 2xx head.
 async fn open(
     http: &reqwest::Client,
     dialect: Dialect,
     req: &Request,
     retry: &Retry,
-    started: Instant,
+    wait: Duration,
 ) -> Result<Response, Failed> {
-    let left = retry.request.saturating_sub(started.elapsed());
+    let started = Instant::now();
     let send = http
         .post(&req.url)
         .headers(req.headers.clone())
         .body(req.body.clone())
         .send();
-    let resp = match timeout(left, send).await {
+    let resp = match timeout(wait, send).await {
         Err(_) => {
-            let err = http_error(&req.provider, None, "no reply in time", false, None);
-            return Err(Failed::Fatal(err));
+            let err = http_error(&req.provider, None, "no reply in time", true, None);
+            return Err(Failed::Retry(err, RetryReason::Timeout));
         }
         // `without_url`: the URL can hold a key.
         Ok(Err(e)) => {
@@ -111,6 +111,29 @@ async fn open(
     }
 }
 
+/// The stream is over: adds its last frames, and gives the error when the reply is not whole. `bytes` is the
+/// text sent so far.
+fn finish(
+    decoder: &mut Decoder,
+    digest: &mut DigestFilter,
+    frames: &mut Vec<Frame>,
+    mut bytes: usize,
+) -> Option<ModelError> {
+    let end = decoder.end(frames);
+    digest.pass(frames);
+    match end {
+        // The decoder cannot count the text; the transport can.
+        Err(ModelError::Truncated { .. }) => {
+            if let Some(text) = digest.give_up() {
+                bytes += text.len();
+                frames.push(Frame::Text(text));
+            }
+            Some(ModelError::Truncated { bytes })
+        }
+        other => other.err(),
+    }
+}
+
 /// Runs a call: attempts with backoff until the first text, then streams frames to the end.
 pub(crate) fn run(
     http: reqwest::Client,
@@ -121,8 +144,14 @@ pub(crate) fn run(
     Box::pin(async_stream::stream! {
         let started = Instant::now();
         let attempts = retry.attempts.max(1);
+        let mut dropped = false;
         for attempt in 1..=attempts {
-            let failed = match open(&http, dialect, &req, &retry, started).await {
+            let opened = Instant::now();
+            let left = retry.request.saturating_sub(started.elapsed());
+            // Only once: a model that thinks for long must get to answer.
+            let droppable = !dropped && attempt < attempts;
+            let wait = if droppable { left.min(retry.silence) } else { left };
+            let failed = match open(&http, dialect, &req, &retry, wait).await {
                 Err(failed) => failed,
                 Ok(resp) => {
                     let mut sse = SseFramer::default();
@@ -133,27 +162,23 @@ pub(crate) fn run(
                     let mut digest = DigestFilter::default();
                     let mut sent_text = false;
                     let mut bytes = 0;
+                    let mut gap = if droppable {
+                        retry.silence.saturating_sub(opened.elapsed())
+                    } else {
+                        retry.idle
+                    };
                     loop {
-                        let stalled = match timeout(retry.idle, body.next()).await {
+                        let wait = std::mem::replace(&mut gap, retry.idle);
+                        let stalled = match timeout(wait, body.next()).await {
                             Err(_) => RetryReason::Timeout,
                             Ok(Some(Err(_))) => RetryReason::Network,
                             Ok(None) => {
-                                let end = decoder.end(&mut frames);
-                                digest.pass(&mut frames);
+                                let broken = finish(&mut decoder, &mut digest, &mut frames, bytes);
                                 for frame in frames.drain(..) {
                                     yield Ok(frame);
                                 }
-                                match end {
-                                    // The decoder cannot count the text; the transport can.
-                                    Err(ModelError::Truncated { .. }) => {
-                                        if let Some(text) = digest.give_up() {
-                                            bytes += text.len();
-                                            yield Ok(Frame::Text(text));
-                                        }
-                                        yield Err(ModelError::Truncated { bytes });
-                                    }
-                                    Err(e) => yield Err(e),
-                                    Ok(()) => {}
+                                if let Some(e) = broken {
+                                    yield Err(e);
                                 }
                                 return;
                             }
@@ -205,11 +230,8 @@ pub(crate) fn run(
                 }
                 Failed::Retry(err, reason) => (err, reason),
             };
-            let hint = match &err {
-                ModelError::Http { retry_after, .. } => *retry_after,
-                _ => None,
-            };
-            let wait = backoff::delay(&retry, attempt, hint);
+            dropped |= reason == RetryReason::Timeout;
+            let wait = backoff::delay(&retry, attempt, &err);
             if attempt == attempts || !backoff::fits(wait, started, &retry) {
                 yield Err(err);
                 return;
@@ -226,6 +248,10 @@ mod tests {
     use std::time::Duration;
 
     use lazyrig_core::prompt::StopReason;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
     use super::*;
@@ -237,8 +263,11 @@ mod tests {
         "data: [DONE]\n\n",
     );
 
+    const SILENCE: Duration = Duration::from_millis(200);
+
     fn fast() -> Retry {
         Retry {
+            silence: SILENCE,
             base: Duration::from_millis(5),
             cap: Duration::from_millis(5),
             ..Retry::default()
@@ -246,9 +275,13 @@ mod tests {
     }
 
     async fn collect(server: &MockServer) -> Vec<Result<Frame, ModelError>> {
+        collect_from(server.uri()).await
+    }
+
+    async fn collect_from(url: String) -> Vec<Result<Frame, ModelError>> {
         let req = Request {
             provider: "test".parse().unwrap(),
-            url: server.uri(),
+            url,
             headers: HeaderMap::new(),
             body: Bytes::new(),
         };
@@ -357,6 +390,63 @@ mod tests {
             ),
             "{items:?}"
         );
+    }
+
+    /// True when the call was dropped once for its silence, then gave the whole reply.
+    fn dropped_once(items: &[Result<Frame, ModelError>]) -> bool {
+        matches!(
+            items,
+            [
+                Ok(Frame::Retrying {
+                    attempt: 1,
+                    reason: RetryReason::Timeout,
+                    ..
+                }),
+                Ok(Frame::Text(_)),
+                Ok(Frame::Usage(_)),
+                Ok(Frame::Done(StopReason::End)),
+            ]
+        )
+    }
+
+    #[tokio::test]
+    async fn a_silent_request_is_dropped_once_and_a_slow_model_still_answers() {
+        let server = MockServer::start().await;
+        // Every reply is slower than the silence, so a second drop would never get one.
+        let slow = ResponseTemplate::new(200)
+            .set_body_string(REPLY)
+            .set_delay(SILENCE * 3);
+        Mock::given(method("POST"))
+            .respond_with(slow)
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let items = collect(&server).await;
+
+        assert!(dropped_once(&items), "{items:?}");
+    }
+
+    #[tokio::test]
+    async fn a_reply_with_a_head_and_no_body_is_dropped_too() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = async {
+            let mut open = Vec::new();
+            for body in ["", REPLY] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = socket.read(&mut [0; 1024]).await.unwrap();
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", REPLY.len());
+                socket.write_all((head + body).as_bytes()).await.unwrap();
+                // A closed socket is a network error, not silence.
+                open.push(socket);
+            }
+            open
+        };
+
+        let (_open, items) = tokio::join!(server, collect_from(url));
+
+        assert!(dropped_once(&items), "{items:?}");
     }
 
     #[tokio::test]

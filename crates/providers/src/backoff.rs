@@ -3,11 +3,16 @@
 use std::time::{Duration, Instant};
 
 use lazyrig_core::prompt::Retry;
+use lazyrig_ports::ModelError;
 
 /// The wait after a failed `attempt`: the server's hint, else full jitter under a doubling ceiling.
-pub(crate) fn delay(retry: &Retry, attempt: u8, hint: Option<Duration>) -> Duration {
-    if let Some(hint) = hint {
-        return hint;
+pub(crate) fn delay(retry: &Retry, attempt: u8, err: &ModelError) -> Duration {
+    if let ModelError::Http {
+        retry_after: Some(hint),
+        ..
+    } = err
+    {
+        return *hint;
     }
     let shift = u32::from(attempt.saturating_sub(1).min(16));
     let ceil = retry.base.saturating_mul(1 << shift).min(retry.cap);

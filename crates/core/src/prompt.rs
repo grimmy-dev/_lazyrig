@@ -178,6 +178,8 @@ pub struct Retry {
     pub cap: Duration,
     /// Whole budget from the first send to the response head, waits included.
     pub request: Duration,
+    /// Longest wait for the first byte of a reply before the request is dropped and sent again. Once per call.
+    pub silence: Duration,
     /// Longest gap between two body chunks.
     pub idle: Duration,
 }
@@ -189,6 +191,7 @@ impl Default for Retry {
             base: Duration::from_secs(1),
             cap: Duration::from_secs(30),
             request: Duration::from_secs(120),
+            silence: Duration::from_secs(30),
             idle: Duration::from_secs(120),
         }
     }
