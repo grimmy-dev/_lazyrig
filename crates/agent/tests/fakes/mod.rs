@@ -85,6 +85,7 @@ struct FakeModels {
 
 impl Models for FakeModels {
     fn send(&self, call: ModelCall<'_>) -> FrameStream<'_> {
+        assert_eq!(call.system, SYSTEM);
         let script = self.scripts.lock().unwrap().pop_front();
         let script = script.unwrap_or_else(|| match call.messages {
             [.., Msg::Assistant(parts), Msg::Tool(results)] => {
@@ -104,9 +105,16 @@ impl Models for FakeModels {
     }
 }
 
+/// The system prompt of every call. The fake model checks it.
+const SYSTEM: &str = "be brief";
+
 struct FakeSettings;
 
 impl Settings for FakeSettings {
+    fn system(&self) -> Arc<str> {
+        SYSTEM.into()
+    }
+
     fn providers(&self) -> Arc<[ProviderRecord]> {
         Arc::new([ProviderRecord {
             name: "gemini".parse().unwrap(),

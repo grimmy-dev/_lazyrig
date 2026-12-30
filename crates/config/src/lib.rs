@@ -1,7 +1,8 @@
-//! The user's lua settings, checked and typed. A bad value costs one warning and that value, never the session.
+//! The user's lua settings, checked and typed, and the project's instructions for the model. A bad value costs one warning and that value, never the session.
 
 mod add;
 mod eval;
+mod instructions;
 mod sections;
 
 use std::{
@@ -34,16 +35,22 @@ pub struct ConfigError {
 pub struct Config {
     providers: Arc<[ProviderRecord]>,
     defaults: Defaults,
+    system: Arc<str>,
     warnings: Vec<String>,
 }
 
 impl Config {
-    /// Reads `init.lua` in `home`. A missing file gives empty settings.
+    /// Reads `init.lua` in `home`. A missing file gives empty settings. With a `project`, a canonical path, it
+    /// also reads the instructions for the model; without one the system prompt is empty.
     ///
     /// # Errors
-    /// [`ConfigError`] when the file exists but cannot be read as UTF-8 text.
-    pub fn load(home: &Path) -> Result<Self, ConfigError> {
-        Ok(Self::parse(&read_init(home)?))
+    /// [`ConfigError`] when `init.lua` exists but cannot be read as UTF-8 text.
+    pub fn load(home: &Path, project: Option<&Path>) -> Result<Self, ConfigError> {
+        let mut config = Self::parse(&read_init(home)?);
+        if let Some(dir) = project {
+            config.system = instructions::system(dir, &mut config.warnings).into();
+        }
+        Ok(config)
     }
 
     /// Settings from lua text. A lua error drops the whole file: half a config is worse than none.
@@ -59,6 +66,7 @@ impl Config {
         Self {
             providers: sections.providers.into(),
             defaults: sections.defaults,
+            system: Arc::default(),
             warnings,
         }
     }
@@ -69,7 +77,7 @@ impl Config {
         &self.defaults
     }
 
-    /// What was wrong in the file, one line each. Names keys, never values, except a bad `model`.
+    /// What was wrong in the files, one line each. Names keys, never values, except a bad `model`.
     #[must_use]
     pub fn warnings(&self) -> &[String] {
         &self.warnings
@@ -79,6 +87,10 @@ impl Config {
 impl Settings for Config {
     fn providers(&self) -> Arc<[ProviderRecord]> {
         Arc::clone(&self.providers)
+    }
+
+    fn system(&self) -> Arc<str> {
+        Arc::clone(&self.system)
     }
 }
 
@@ -99,13 +111,13 @@ mod tests {
     #[test]
     fn a_missing_file_is_empty_and_a_binary_one_fails() {
         let home = tempfile::tempdir().unwrap();
-        let config = Config::load(home.path()).unwrap();
+        let config = Config::load(home.path(), None).unwrap();
         assert!(config.providers().is_empty());
         assert_eq!(*config.defaults(), Defaults::Unset);
         assert!(config.warnings().is_empty(), "{:?}", config.warnings());
 
         fs::write(home.path().join(INIT_FILE), b"\xff\xfe").unwrap();
-        assert!(Config::load(home.path()).is_err());
+        assert!(Config::load(home.path(), None).is_err());
     }
 
     #[test]

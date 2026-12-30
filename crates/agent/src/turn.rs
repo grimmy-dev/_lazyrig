@@ -190,10 +190,11 @@ async fn call_model(w: &mut Worker, cancel: &CancellationToken, reply: &mut Repl
     let Some(record) = enabled.iter().find(|record| record.name == provider) else {
         return Outcome::Failed(Failure::NoProvider { provider });
     };
+    let system = w.rig.adapters.settings.system();
 
     for _ in 0..STEPS_MAX {
         let mut step = Step::default();
-        let end = model_step(w, record, cancel, reply, &mut step).await;
+        let end = model_step(w, record, &system, cancel, reply, &mut step).await;
         reply.usage.add(step.usage);
         match end {
             StepEnd::Turn(outcome) => return outcome,
@@ -211,6 +212,7 @@ async fn call_model(w: &mut Worker, cancel: &CancellationToken, reply: &mut Repl
 async fn model_step(
     w: &mut Worker,
     record: &ProviderRecord,
+    system: &str,
     cancel: &CancellationToken,
     reply: &mut Reply,
     step: &mut Step,
@@ -222,6 +224,7 @@ async fn model_step(
     let call = ModelCall {
         provider: record,
         model: &w.params.model,
+        system,
         messages: w.ctx.messages(),
         tools: tools.defs(),
         generation: w.params.generation,

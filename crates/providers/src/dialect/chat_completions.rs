@@ -93,7 +93,7 @@ struct FunctionDef<'a> {
 pub(super) fn encode(call: &ModelCall<'_>) -> Result<Request, ModelError> {
     let body = Body {
         model: call.model,
-        messages: messages(call.messages)?,
+        messages: messages(call.system, call.messages)?,
         tools: tools(call.tools)?,
         stream: true,
         stream_options: StreamOptions {
@@ -143,9 +143,18 @@ pub(super) fn authorize(
     Ok(())
 }
 
-/// The messages of the call. Each tool result is a message of its own on this wire.
-fn messages(msgs: &[Msg]) -> Result<Vec<Message<'_>>, ModelError> {
-    let mut out = Vec::with_capacity(msgs.len());
+/// The messages of the call. On this wire the system prompt is the first one, and each tool result is one of
+/// its own.
+fn messages<'a>(system: &'a str, msgs: &'a [Msg]) -> Result<Vec<Message<'a>>, ModelError> {
+    let mut out = Vec::with_capacity(msgs.len() + 1);
+    if !system.is_empty() {
+        out.push(Message {
+            role: "system",
+            content: Some(Cow::Borrowed(system)),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        });
+    }
     for msg in msgs {
         match msg {
             Msg::User(parts) => out.push(message("user", parts)?),
@@ -542,6 +551,7 @@ mod tests {
         let call = ModelCall {
             provider: &record,
             model: "m1",
+            system: "be brief",
             messages: &messages,
             tools: &[ToolDef {
                 name: "look",
@@ -567,6 +577,7 @@ mod tests {
             serde_json::json!({
                 "model": "m1",
                 "messages": [
+                    { "role": "system", "content": "be brief" },
                     { "role": "user", "content": "hi" },
                     { "role": "assistant", "content": "ab" },
                     { "role": "assistant", "tool_calls": [{

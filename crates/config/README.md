@@ -1,9 +1,9 @@
 # lazyrig-config
 
-The user's lua settings, checked and typed. It implements the `Settings` port, so the agent reads provider
-records and never sees lua.
+The user's lua settings, checked and typed, and the project's instructions for the model. It implements the `Settings`
+port, so the agent reads provider records and a system prompt and never sees lua or a file.
 
-It reads one file, `$ROOT/init.lua`, once at start:
+The settings are one file, `$ROOT/init.lua`, read once at start:
 
 ```lua
 providers.gemini = {
@@ -23,6 +23,17 @@ model = "gemini/gemini-3.1-flash-lite"
 
 Keys never go in this file.
 
+## Instructions for the model
+
+The system prompt is built once at start: `src/system.md`, the name of the project folder, and the project's
+`AGENTS.md`, or its `CLAUDE.md` when there is none. lazyrig reads no personal instruction file of yours.
+
+- The file can only be a link to one of those two names inside the project. Else a cloned repository could send
+  another file of yours, such as a key, to the provider.
+- A file over 64 KiB is not used, because half of the rules can say the opposite of all of them.
+- An `@other.md` line is not followed.
+- The model can write the file like any other. It counts from the next start.
+
 ## Adding a provider
 
 `add_provider` puts one block at the end of the file and changes no line of yours. It sets `model` only when
@@ -38,7 +49,8 @@ it was.
 | bad provider block | that block is skipped, one warning with the key path |
 | bad `model` | no model is set, one warning |
 | unknown key | one warning |
-| file unreadable or not UTF-8 | `Config::load` fails |
+| `init.lua` unreadable or not UTF-8 | `Config::load` fails |
+| `AGENTS.md` unreadable, too large or a wrong link | it is not used, one warning |
 
 A warning names keys and types, never a value, because `os.getenv` can put a secret in any value. The one
 exception is a `model` with no declared provider.

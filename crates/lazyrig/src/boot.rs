@@ -11,7 +11,7 @@ use lazyrig_core::{
     event::Event, prompt::Retry, provider::EntityParams, scope::Scope, time::Timeouts,
 };
 use lazyrig_disk::paths::Project;
-use lazyrig_ports::Clock;
+use lazyrig_ports::{Clock, Settings};
 use lazyrig_providers::Client;
 use lazyrig_store::{Session, SessionId, Store, StoreError};
 use lazyrig_ticker::Ticker;
@@ -31,12 +31,12 @@ pub(crate) struct Booted {
     pub session: Arc<Session>,
 }
 
-/// Read the config in `home`. Its warnings go to stderr.
+/// Read the config in `home`, with the instructions for `project` when there is one. Its warnings go to stderr.
 ///
 /// # Errors
 /// Fails when the config cannot be read.
-pub(crate) fn config(home: &Path) -> anyhow::Result<Config> {
-    let config = Config::load(home)?;
+pub(crate) fn config(home: &Path, project: Option<&Path>) -> anyhow::Result<Config> {
+    let config = Config::load(home, project)?;
     for warning in config.warnings() {
         eprintln!("config: {warning}");
     }
@@ -56,7 +56,7 @@ pub(crate) fn boot(
     started: Instant,
 ) -> anyhow::Result<Booted> {
     let before = started.elapsed();
-    let config = config(&project.home)?;
+    let config = config(&project.home, Some(&project.dir))?;
     let Defaults::Ready(params) = config.defaults().clone() else {
         bail!(
             "no model is set. Declare a provider and a model in {}:\n\n  \
@@ -84,6 +84,7 @@ pub(crate) fn boot(
         pid = process::id(),
         session = %session.id(),
         resumed = resume.is_some(),
+        instructions = config.system().len(),
         provider = %params.provider,
         model = &*params.model,
         ?before,
@@ -200,6 +201,7 @@ mod tests {
         let call = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read_file","arguments":"{\"path\":\"note.txt\"}"}}]},"finish_reason":"tool_calls"}]}"#;
         Mock::given(method("POST"))
             .and(body_string_contains("\"model\":\"m1\""))
+            .and(body_string_contains("rule of this project"))
             .respond_with(
                 ResponseTemplate::new(200).set_body_string(format!("{call}\n\ndata: [DONE]\n\n")),
             )
@@ -213,6 +215,7 @@ mod tests {
         mount_replies(&server).await;
         let home = tempfile::tempdir().unwrap();
         fs::write(home.path().join("note.txt"), "note from the file").unwrap();
+        fs::write(home.path().join("AGENTS.md"), "rule of this project").unwrap();
         let log_path = home.path().join("log");
         let log = tracing_subscriber::fmt()
             .with_env_filter("warn,lazyrig=trace")
@@ -225,7 +228,7 @@ mod tests {
             server.uri()
         );
         fs::write(home.path().join(INIT_FILE), init).unwrap();
-        let config = Config::load(home.path()).unwrap();
+        let config = Config::load(home.path(), Some(home.path())).unwrap();
         let Defaults::Ready(params) = config.defaults().clone() else {
             panic!("{:?}", config.warnings());
         };
@@ -300,7 +303,7 @@ mod tests {
             let found = log.lines().any(|l| l.contains(conv) && l.contains(line));
             assert!(found, "{line}: {log}");
         }
-        for private in ["question", "answer", "note", "key-4417"] {
+        for private in ["question", "answer", "note", "key-4417", "rule of"] {
             assert!(!log.contains(private), "{private}: {log}");
         }
     }

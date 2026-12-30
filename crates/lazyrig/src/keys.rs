@@ -20,7 +20,7 @@ use crate::boot;
 /// # Errors
 /// Fails when `name` is not declared, the key is refused or the keyring does not take it.
 pub(crate) async fn set(home: &Path, name: &ProviderName) -> anyhow::Result<()> {
-    let providers = boot::config(home)?.providers();
+    let providers = boot::config(home, None)?.providers();
     let Some(provider) = providers.iter().find(|record| record.name == *name) else {
         bail!("{name} is not declared in {INIT_FILE}");
     };

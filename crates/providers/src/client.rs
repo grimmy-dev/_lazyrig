@@ -231,6 +231,7 @@ mod tests {
         let call = ModelCall {
             provider: &record,
             model: "m1",
+            system: "",
             messages: &[],
             tools: &[],
             generation: Generation::default(),

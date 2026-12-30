@@ -38,7 +38,8 @@ python3 -m http.server 8377 --bind 127.0.0.1 --directory <registry folder> &
 LAZYRIG_REGISTRY=http://127.0.0.1:8377 cargo run -q -p lazyrig -- provider add gemini
 ```
 
-The model can read files of the current project; [`tools`](../tools/README.md) has the limits. Add `-u` to see
+The model can read and change files of the current project and run commands; [`tools`](../tools/README.md) has the
+limits and says when it asks. Rules of the project go in its `AGENTS.md`; [`config`](../config/README.md) says where. Add `-u` to see
 the tokens of each turn, tool steps included.
 
 `key set` also reads a key from a pipe. It asks the provider first and saves nothing when the key is refused.

@@ -20,6 +20,8 @@ pub struct ModelCall<'a> {
     pub provider: &'a ProviderRecord,
     /// Bare model id.
     pub model: &'a str,
+    /// Instructions that stand before the conversation. Empty for none.
+    pub system: &'a str,
     /// The conversation so far.
     pub messages: &'a [Msg],
     /// Tools the model may call.
