@@ -16,7 +16,8 @@ The screens of lazyrig. Today that is `plain`, the line frontend; the full-scree
 - A write adds what changed, at most 40 lines: `  edit_file src/main.rs · +1 -1 · done in 0.0s`, then the numbered
   lines. When it needs permission, the question shows them instead.
 - A tool call that needs permission shows what it really wants, a command whole, and asks `allow? [y/N]`. Only `y` or `yes` allows
-  it. A piped stdin cannot answer, so the call is refused and the turn goes on.
+  it, and a no ends the turn after the other calls of that step. A piped stdin cannot answer, so the call is refused
+  and the turn goes on.
 - Each turn ends with a footer: `* done in 3.2s`, or why it failed. `Options::usage` adds its tokens, with
   cached ones apart: `* done in 3.2s · 24 in, 7 out, 5 cached`.
 - Ctrl-C during a turn stops it; Ctrl-C at the prompt ends the session.

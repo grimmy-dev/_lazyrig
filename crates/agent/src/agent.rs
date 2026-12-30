@@ -2,7 +2,7 @@
 
 use std::{error::Error, fmt, sync::Arc};
 
-use lazyrig_core::{provider::EntityParams, scope::Scope};
+use lazyrig_core::{event::Answer, provider::EntityParams, scope::Scope};
 use lazyrig_ports::{Context, Ledger};
 use parking_lot::Mutex;
 use tokio::{
@@ -74,7 +74,7 @@ impl Error for AgentError {}
 pub(crate) type TurnStop = Arc<Mutex<Option<CancellationToken>>>;
 
 /// Where the answer to the open question goes, shared like [`TurnStop`]. `None` with no question open.
-pub(crate) type OpenQuestion = Arc<Mutex<Option<oneshot::Sender<bool>>>>;
+pub(crate) type OpenQuestion = Arc<Mutex<Option<oneshot::Sender<Answer>>>>;
 
 /// Handle to one running scope. End it with `close`; dropping it aborts the worker.
 pub struct Agent {
@@ -131,10 +131,10 @@ impl Agent {
     }
 
     /// Answer the open `Approval`. With none open it does nothing, so a late yes allows nothing.
-    pub fn answer(&self, allow: bool) {
+    pub fn answer(&self, answer: Answer) {
         if let Some(question) = self.question.lock().take() {
             // The turn may have stopped just now: then nobody waits for it.
-            let _ = question.send(allow);
+            let _ = question.send(answer);
         }
     }
 

@@ -1,5 +1,7 @@
 //! What a frontend asks the binary to do.
 
+use lazyrig_core::event::Answer;
+
 /// A user intent, sent from a frontend to the control task.
 #[derive(Debug)]
 pub enum Command {
@@ -9,10 +11,7 @@ pub enum Command {
         text: String,
     },
     /// Answer the open `Approval`.
-    Answer {
-        /// The call may run.
-        allow: bool,
-    },
+    Answer(Answer),
     /// Stop the running turn.
     Stop,
 }

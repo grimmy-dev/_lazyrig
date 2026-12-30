@@ -3,7 +3,9 @@
 use std::{borrow::Cow, io::IsTerminal, time::Duration};
 
 use lazyrig_core::{
-    event::{ApprovalRequest, CredError, Cut, Event, EventKind, Failure, FileChange, ToolDone},
+    event::{
+        Answer, ApprovalRequest, CredError, Cut, Event, EventKind, Failure, FileChange, ToolDone,
+    },
     prompt::UsageDelta,
     status::Status,
 };
@@ -107,7 +109,7 @@ struct TurnDone {
 }
 
 /// Print the turn's events until `TurnEnd`. `None` when the agent is gone. With no `answers` to read from,
-/// every question gets a no.
+/// every question stays unattended.
 async fn wait_turn(
     options: &Options,
     commands: &mpsc::Sender<Command>,
@@ -164,7 +166,7 @@ async fn wait_turn(
                             interrupted = true;
                             Command::Stop
                         }
-                        allow = ask(&request, answers.as_deref_mut()) => Command::Answer { allow },
+                        answer = ask(&request, answers.as_deref_mut()) => Command::Answer(answer),
                     };
                     let _ = commands.send(command).await;
                 }
@@ -192,30 +194,33 @@ fn end_line(mid_line: &mut bool) {
     *mid_line = false;
 }
 
-/// Show what a call wants and read the answer. Only `y` or `yes` allows it.
+/// Show what a call wants and read the answer. Only `y` or `yes` is a yes.
 async fn ask(
     request: &ApprovalRequest,
     answers: Option<&mut Lines<impl AsyncBufRead + Unpin>>,
-) -> bool {
+) -> Answer {
     eprint!("{}", question(request));
     let Some(answers) = answers else {
         eprintln!("  not allowed: the input is not a terminal, so nobody can answer");
-        return false;
+        return Answer::Unattended;
     };
     eprint!("  allow? [y/N] ");
     let line = match answers.next_line().await {
         Ok(line) => line,
         Err(e) => {
             eprintln!("\n  not allowed: cannot read the answer: {e}");
-            return false;
+            return Answer::No;
         }
     };
     let Some(line) = line else {
         // Ctrl-D leaves the cursor on the question's line.
         eprintln!();
-        return false;
+        return Answer::No;
     };
-    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+    match line.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => Answer::Yes,
+        _ => Answer::No,
+    }
 }
 
 /// What a call wants, and the lines it would change.
@@ -391,10 +396,11 @@ mod tests {
             ("", false),
         ] {
             let got = commands_after(input, true).await;
-            let [Command::Send { .. }, Command::Answer { allow }] = &got[..] else {
+            let [Command::Send { .. }, Command::Answer(answer)] = &got[..] else {
                 panic!("{input:?}: {got:?}");
             };
-            assert_eq!(*allow, allowed, "{input:?}");
+            assert_eq!(*answer == Answer::Yes, allowed, "{input:?}");
+            assert_ne!(*answer, Answer::Unattended, "{input:?}");
         }
     }
 
@@ -403,7 +409,7 @@ mod tests {
         let got = commands_after("y\n", false).await;
         let [
             Command::Send { .. },
-            Command::Answer { allow: false },
+            Command::Answer(Answer::Unattended),
             Command::Send { text },
         ] = &got[..]
         else {

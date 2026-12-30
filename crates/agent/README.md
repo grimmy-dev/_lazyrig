@@ -11,7 +11,7 @@ handle and talks to the worker through its inbox.
 | `Rig::new` | shares the ports and the event channel across a session's agents |
 | `Agent::start_session` | spawns the worker under a child of the root token |
 | `send` | queues a user line, never waits; a full inbox gives the text back |
-| `answer` | gives the user's yes or no to the open question; with none open it does nothing |
+| `answer` | gives the answer to the open question: yes, no, or nobody is there; with none open it does nothing |
 | `stop_turn` | cancels the running turn, the agent stays up |
 | `close` | stops the worker and waits; `Crashed` if it panicked |
 
@@ -26,7 +26,9 @@ calls the model again. It ends when a step has no calls, or after 50 steps. A to
 the model, not the end of the turn.
 
 A call that needs permission waits: the turn sends an `Approval` event, and the call runs only after a yes. A no
-goes back to the model as an answer. A stop closes the question, so a late yes allows nothing.
+does not touch the other calls of the same step: each still runs or gets its own question. After them the turn
+ends, unless one of those questions got a yes. With nobody there to answer, as in a pipe, the turn goes on and the
+model does without that call. A stop closes the question, so a late yes allows nothing.
 A running tool gets the stop signal and ends by itself. The turn waits for it, so what it did is always reported.
 
 ## Test

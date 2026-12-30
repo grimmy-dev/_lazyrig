@@ -65,6 +65,8 @@ pub enum Cut {
     Refused,
     /// The model still wanted tools after the last allowed step.
     StepLimit,
+    /// The user said no to a tool call.
+    NotAllowed,
 }
 
 impl Cut {
@@ -75,6 +77,7 @@ impl Cut {
             Self::OutputLimit => MARK_OUTPUT_LIMIT,
             Self::Refused => MARK_REFUSED,
             Self::StepLimit => MARK_STEP_LIMIT,
+            Self::NotAllowed => MARK_NOT_ALLOWED,
         }
     }
 }
@@ -91,6 +94,17 @@ pub struct ApprovalRequest {
     pub why: Box<str>,
     /// What it would change, when it writes.
     pub change: Option<FileChange>,
+}
+
+/// The answer to an [`ApprovalRequest`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Answer {
+    /// The call may run.
+    Yes,
+    /// The user does not want it.
+    No,
+    /// Nobody is there to answer, as with a piped stdin.
+    Unattended,
 }
 
 /// What a call changes in one file.
@@ -226,6 +240,8 @@ pub const MARK_OUTPUT_LIMIT: &str = "[output limit reached]";
 pub const MARK_REFUSED: &str = "[refused by model]";
 /// The turn used all its steps.
 pub const MARK_STEP_LIMIT: &str = "[step limit reached]";
+/// The user said no to a tool call.
+pub const MARK_NOT_ALLOWED: &str = "[stopped: a tool call was not allowed]";
 /// User stopped the turn.
 pub const MARK_CANCELLED: &str = "[cancelled by user]";
 /// Stream died mid-reply.

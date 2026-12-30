@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use futures_util::StreamExt;
 use lazyrig_core::{
-    event::{Accepted, ApprovalRequest, Cut, EventKind, Failure, MARK_CANCELLED, ToolDone},
+    event::{Accepted, Answer, ApprovalRequest, Cut, EventKind, Failure, MARK_CANCELLED, ToolDone},
     ledger::{NewMessage, Role, ToolRecord, Turn, Usage},
     prompt::{Frame, Part, Step, StopReason, ToolResult, UsageDelta},
     provider::{ProviderName, ProviderRecord},
@@ -24,6 +24,8 @@ const STEP_GAP: &str = "\n\n";
 /// What the model reads when the user says no.
 const REFUSED: &str =
     "error: the user did not allow this call. Do not try to get the same thing another way.";
+/// What the model reads when nobody can answer.
+const UNATTENDED: &str = "error: nobody is there to allow this call. Do without it, and say in your reply what is missing.";
 
 /// Run one turn for `text`: record the line, call the model, record the reply.
 pub(crate) async fn run(w: &mut Worker, text: String, cancel: &CancellationToken) {
@@ -271,35 +273,42 @@ async fn model_step(
     }
 }
 
-/// Run the calls of a step in order, record each and give the results to the context.
+/// Run the calls of a step in order, record each and give the results to the context. A no to one call does
+/// not touch the others. After them it ends the turn, unless the user said yes to one of them.
 async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Result<(), Outcome> {
     let tools = Arc::clone(&w.rig.adapters.tools);
     let clock = Arc::clone(&w.rig.adapters.clock);
     let mut results = Vec::new();
+    let (mut said_yes, mut said_no) = (false, false);
     for call in step.calls() {
         let name = known(&*tools, &call.name);
         let prepared = or_stop(cancel, tools.prepare(call, cancel)).await?;
         let PreparedCall { label, ask, run } = prepared;
-        let allowed = match ask {
-            None => true,
+        let refused = match ask {
+            None => None,
             Some(request) => {
-                let allowed = ask_user(w, cancel, request).await?;
-                tracing::info!(tool = name, allowed, "user asked");
-                allowed
+                let answer = ask_user(w, cancel, request).await?;
+                tracing::info!(tool = name, ?answer, "user asked");
+                said_yes |= answer == Answer::Yes;
+                said_no |= answer == Answer::No;
+                match answer {
+                    Answer::Yes => None,
+                    Answer::No => Some(REFUSED),
+                    Answer::Unattended => Some(UNATTENDED),
+                }
             }
         };
 
         // Starts after the answer: the user's thinking is not the tool's time.
         let tick = clock.start(TickKind::Tools, w.scope, None, None);
-        let done = if allowed {
+        let done = match refused {
             // Not cut by a stop: the tool sees `cancel` itself, and what it did must be reported.
-            run.await
-        } else {
-            ToolOutput {
-                text: REFUSED.to_owned(),
+            None => run.await,
+            Some(why) => ToolOutput {
+                text: why.to_owned(),
                 failed: true,
                 change: None,
-            }
+            },
         };
         let took = clock.stop(tick).unwrap_or_default();
         let ToolOutput {
@@ -341,6 +350,9 @@ async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Re
     if cancel.is_cancelled() {
         return Err(Outcome::Cancelled);
     }
+    if said_no && !said_yes {
+        return Err(Outcome::Cut(Cut::NotAllowed));
+    }
     Ok(())
 }
 
@@ -349,16 +361,16 @@ async fn ask_user(
     w: &mut Worker,
     cancel: &CancellationToken,
     request: ApprovalRequest,
-) -> Result<bool, Outcome> {
+) -> Result<Answer, Outcome> {
     let (answer, answered) = oneshot::channel();
     // Open before the event goes out, so no answer comes too early.
     *w.question.lock() = Some(answer);
     w.emit(EventKind::Approval(Box::new(request))).await;
-    let allowed = or_stop(cancel, answered).await;
+    let answer = or_stop(cancel, answered).await;
     // Closed on every way out, so a late yes finds no question.
     *w.question.lock() = None;
-    // No answer at all is a no.
-    Ok(allowed?.unwrap_or(false))
+    // The handle is gone without an answer: nobody is there.
+    Ok(answer?.unwrap_or(Answer::Unattended))
 }
 
 /// Wait for `work`, unless the turn stops first.

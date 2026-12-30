@@ -4,7 +4,7 @@ mod fakes;
 
 use lazyrig_agent::Agent;
 use lazyrig_core::{
-    event::{ApprovalRequest, Cut, Event, EventKind, Failure},
+    event::{Answer, ApprovalRequest, Cut, Event, EventKind, Failure},
     prompt::{Frame, StopReason, ToolCall, UsageDelta},
     status::Status,
 };
@@ -137,27 +137,27 @@ async fn provider_error_fails_the_turn() {
 
 /// A step that says `text` and calls `look`.
 fn tool_step(text: &str) -> fakes::Script {
-    call_step(text, "look")
+    call_step(text, &["look"])
 }
 
-/// A step that says `text` and calls `tool`.
-fn call_step(text: &str, tool: &str) -> fakes::Script {
-    let call = ToolCall {
-        id: "1".into(),
-        name: tool.into(),
-        args: "{}".into(),
-        extra: None,
-    };
+/// A step that says `text` and calls each of `tools`.
+fn call_step(text: &str, tools: &[&str]) -> fakes::Script {
     let usage = UsageDelta {
         input: 3,
         ..UsageDelta::default()
     };
-    vec![
-        Ok(Frame::Text(text.into())),
-        Ok(Frame::Call(Box::new(call))),
-        Ok(Frame::Usage(usage)),
-        Ok(Frame::Done(StopReason::ToolUse)),
-    ]
+    let mut frames = vec![Ok(Frame::Text(text.into()))];
+    frames.extend(tools.iter().map(|&tool| {
+        Ok(Frame::Call(Box::new(ToolCall {
+            id: "1".into(),
+            name: tool.into(),
+            args: "{}".into(),
+            extra: None,
+        })))
+    }));
+    frames.push(Ok(Frame::Usage(usage)));
+    frames.push(Ok(Frame::Done(StopReason::ToolUse)));
+    frames
 }
 
 /// Events up to the question.
@@ -214,31 +214,65 @@ async fn a_tool_result_reaches_the_next_step() {
 }
 
 #[tokio::test]
-async fn a_call_that_needs_permission_runs_only_on_a_yes() {
-    for (allow, answer) in [(true, "saw {}"), (false, "error: the user did not allow")] {
-        let (rig, mut events, setup, ledger) = fakes::setup(vec![call_step("", "peek")], false);
+async fn a_no_ends_the_turn_after_the_other_calls_of_its_step() {
+    use Answer::{No, Unattended, Yes};
+
+    let ended = "[stopped: a tool call was not allowed]";
+    for (tools, answers, ran, reply) in [
+        (&["peek"][..], &[Yes][..], 1, "saw {}"),
+        (&["peek"], &[No], 0, ended),
+        // Each question is asked, and a call that needs none runs.
+        (&["peek", "look", "peek"], &[No, No], 1, ended),
+        // A yes says that the work goes on. The fake model replies with the first result.
+        (
+            &["peek", "peek"],
+            &[No, Yes],
+            1,
+            "error: the user did not allow",
+        ),
+        (&["peek", "peek"], &[Yes, No], 1, "saw {}"),
+        // Nobody said no, so the model goes on without it.
+        (
+            &["peek", "look"],
+            &[Unattended],
+            1,
+            "error: nobody is there",
+        ),
+    ] {
+        let (rig, mut events, setup, ledger) = fakes::setup(vec![call_step("", tools)], false);
         let agent = Agent::start_session(rig, setup, &CancellationToken::new());
         agent.send("hi".to_owned()).unwrap();
 
-        assert_eq!(&*question(&mut events).await.target, ".env");
-        agent.answer(allow);
+        let mut left = answers.iter();
+        let (mut done, mut end) = (Vec::new(), None);
+        while end.is_none() {
+            match events.recv().await.unwrap().kind {
+                EventKind::Approval(_) => agent.answer(*left.next().unwrap()),
+                EventKind::Tool(tool) => done.push(tool.failed),
+                EventKind::TurnEnd { status, cut, .. } => end = Some((status, cut)),
+                _ => {}
+            }
+        }
 
-        let kinds = turn(&mut events).await;
-        let shown = kinds.iter().find_map(|kind| match kind {
-            EventKind::Tool(tool) => Some(tool.failed),
-            _ => None,
-        });
-        assert_eq!(shown, Some(!allow));
-        // The fake model replies with the last result, so a refusal reaches it and the turn goes on.
-        let reply = &ledger.contents()[1];
-        assert!(reply.trim_start().starts_with(answer), "{reply}");
+        let case = format!("{tools:?} {answers:?}");
+        assert_eq!(left.next(), None, "not asked: {case}");
+        assert_eq!(done.len(), tools.len(), "{case}");
+        assert_eq!(
+            done.iter().filter(|&&failed| !failed).count(),
+            ran,
+            "{case}"
+        );
+        let cut = (reply == ended).then_some(Cut::NotAllowed);
+        assert_eq!(end, Some((Status::Closed, cut)), "{case}");
+        let got = &ledger.contents()[1];
+        assert!(got.trim_start().starts_with(reply), "{case}: {got}");
         agent.close().await.unwrap();
     }
 }
 
 #[tokio::test]
 async fn a_stop_ends_the_question_and_a_late_yes_opens_nothing() {
-    let scripts = vec![call_step("", "peek"), call_step("", "peek")];
+    let scripts = vec![call_step("", &["peek"]), call_step("", &["peek"])];
     let (rig, mut events, setup, ledger) = fakes::setup(scripts, false);
     let agent = Agent::start_session(rig, setup, &CancellationToken::new());
 
@@ -257,14 +291,14 @@ async fn a_stop_ends_the_question_and_a_late_yes_opens_nothing() {
         ),
         "{end:?}"
     );
-    agent.answer(true);
+    agent.answer(Answer::Yes);
 
     agent.send("two".to_owned()).unwrap();
     question(&mut events).await;
-    agent.answer(false);
+    agent.answer(Answer::No);
     turn(&mut events).await;
     let reply = &ledger.contents()[3];
-    assert!(reply.contains("did not allow"), "{reply}");
+    assert!(reply.contains("was not allowed"), "{reply}");
     agent.close().await.unwrap();
 }
 
@@ -273,7 +307,7 @@ async fn a_stop_reaches_the_running_tool_and_its_end_is_reported() {
     // In the first step, and in the last one a turn may have.
     for steps_before in [0, 49] {
         let mut scripts: Vec<_> = (0..steps_before).map(|_| tool_step("")).collect();
-        scripts.push(call_step("", "save"));
+        scripts.push(call_step("", &["save"]));
         let (rig, mut events, setup, _) = fakes::setup(scripts, false);
         let agent = Agent::start_session(rig, setup, &CancellationToken::new());
         agent.send("hi".to_owned()).unwrap();
