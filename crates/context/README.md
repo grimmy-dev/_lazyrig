@@ -18,7 +18,9 @@ messages and never reads the database.
 - Over the limit, old turns drop to one line each, `<id> <digest>`, until the talk takes half of it. A turn with no
   digest shows the start of the user's line. The last finished turn always stays in full.
 - The archive lives in memory. A new process makes it again from the stored lines; `recall` gives a full turn back.
-- The running turn's user message ends with what runs in the background, under `## LIVE`, and with the plan while it has
+- The running turn's user message ends with the files that it names, each under `## @<path>` and at most half
+  of the limit together, then what runs in the
+  background, under `## LIVE`, and with the plan while it has
   open steps, under `## TODO`.
 - In a running turn over the limit, the oldest tool results lose their text, down to three quarters, never the
   newest. The provider's own count decides, or 4 bytes for a token when it gives none.

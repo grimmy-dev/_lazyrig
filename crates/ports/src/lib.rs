@@ -17,7 +17,7 @@ pub use ledger::Ledger;
 pub use models::{FrameStream, ModelCall, Models};
 pub use settings::Settings;
 pub use tools::{
-    Background, PrepareFuture, PreparedCall, Stops, ToolFuture, ToolOutput, ToolRunner,
+    Background, NamedFuture, PrepareFuture, PreparedCall, Stops, ToolFuture, ToolOutput, ToolRunner,
 };
 
 #[cfg(test)]

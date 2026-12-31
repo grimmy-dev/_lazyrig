@@ -24,13 +24,14 @@ pub struct FoldRequest {
 
 /// The model's view of one scope. One worker owns it, so it is `Send` and not `Sync`.
 pub trait Context: Send {
-    /// Load the scope's history at turn start. `running` is what still runs in the background.
+    /// Load the scope's history at turn start. `running` is what still runs in the background, and
+    /// `named` the text of the files that the user named, for this turn only.
     ///
     /// # Errors
     ///
     /// `Source` when the history cannot be read. The turn then fails without a model call. `HeadTooBig` when
     /// the archive must be folded first: the next call after `Ledger::save_fold` uses the fold.
-    fn build(&mut self, running: &[Running]) -> Result<(), ContextError>;
+    fn build(&mut self, running: &[Running], named: &str) -> Result<(), ContextError>;
 
     /// Add a finished model step as an assistant message.
     fn step(&mut self, step: Step);

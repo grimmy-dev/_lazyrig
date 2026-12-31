@@ -114,14 +114,15 @@ impl Worker {
 
     /// One turn for a user line, for jobs that ended, or for both.
     async fn run_turn(&mut self, text: Option<String>) {
-        let mut lines: Vec<String> = text.into_iter().collect();
-        lines.extend(self.landed().await);
+        let landed = self.landed().await;
         let cancel = self.token.child_token();
         // Each lock is one statement, so no guard lives across an await.
         *self.turn_stop.lock() = Some(cancel.clone());
         // Every line logged inside a turn carries these, whatever crate it comes from.
         let span = tracing::info_span!("turn", scope = %self.scope, conv = Empty);
-        turn::run(self, lines, &cancel).instrument(span).await;
+        turn::run(self, text, landed, &cancel)
+            .instrument(span)
+            .await;
         *self.turn_stop.lock() = None;
     }
 

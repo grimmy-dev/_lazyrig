@@ -14,6 +14,7 @@ What works now:
 - A chat with any provider that speaks the OpenAI chat completions format. I use it with Gemini.
 - Tools to read, list, search, edit, write and delete files, run commands, also in the background, read web pages, recall
   an old turn or output, keep a plan, and save a fact for later sessions.
+- `@path` in a message, which shows a file or a folder to the model at once.
 - A question before anything outside the project, private or risky. "Always" remembers the answer for the project.
 - Sessions that are saved as they go, and that `-r` goes on with.
 - Long sessions: old turns shrink to one line each, and the oldest ones to one summary.

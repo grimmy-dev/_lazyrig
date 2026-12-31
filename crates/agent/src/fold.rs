@@ -27,10 +27,11 @@ const OUTPUT_MAX: u32 = 512;
 pub(crate) async fn build(
     w: &mut Worker,
     record: &ProviderRecord,
+    named: &str,
     cancel: &CancellationToken,
 ) -> Result<(), Outcome> {
     for folds in 0.. {
-        let request = match w.ctx.build(&w.jobs.running()) {
+        let request = match w.ctx.build(&w.jobs.running(), named) {
             Ok(()) => return Ok(()),
             Err(ContextError::HeadTooBig(request)) if folds < FOLDS_MAX => request,
             Err(err) => {

@@ -21,6 +21,10 @@ A turn records the user line, streams the model's reply to the frontend as it ar
 reply with its digest and how long the turn ran. Stop, a model error or a dropped stream still end with one assistant line that says why, and one
 `TurnEnd`.
 
+The turn first reads what the line names with `@path`, at most 8 paths, so the model starts with them. A private
+file or one outside the project asks first, because a pasted text can name it too; after a no the turn goes on without
+it. Each read shows and is recorded like a call of the model. Its text lives for that turn only.
+
 A very long session has a long list of old turns. Before the first model call the turn then lets the model sum up the
 oldest half, at most three times, between a `CondenseStart` and a `CondenseEnd`. With no summary the line only counts the
 turns, and the turn goes on. `--usage` does not count these calls.

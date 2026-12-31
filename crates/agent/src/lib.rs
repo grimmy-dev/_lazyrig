@@ -3,6 +3,7 @@
 mod agent;
 mod fold;
 mod jobs;
+mod named;
 mod rig;
 mod turn;
 mod worker;

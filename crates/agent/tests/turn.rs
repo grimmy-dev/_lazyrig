@@ -403,6 +403,84 @@ async fn a_long_archive_is_folded_before_the_turn() {
 }
 
 #[tokio::test]
+async fn named_paths_are_read_before_the_model_starts() {
+    let says = || {
+        vec![
+            Ok(Frame::Text("ok".into())),
+            Ok(Frame::Done(StopReason::End)),
+        ]
+    };
+    let (rig, mut events, mut setup, ledger) = fakes::setup(vec![says(), says()], false);
+    let ctx = fakes::FakeContext::default();
+    let named = std::sync::Arc::clone(&ctx.named);
+    setup.ctx = Box::new(ctx);
+    let agent = Agent::start_session(rig, setup, &CancellationToken::new());
+
+    agent.send("fix @a and @b, then @a".to_owned()).unwrap();
+    let kinds = turn(&mut events).await;
+    let read: Vec<_> = kinds
+        .iter()
+        .take_while(|kind| !matches!(kind, EventKind::Text(_)))
+        .filter_map(|kind| match kind {
+            EventKind::Tool(tool) => Some(&*tool.label),
+            EventKind::Approval(request) => panic!("asked: {request:?}"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(read, ["a", "b"]);
+
+    let many: Vec<String> = (0..12).map(|n| format!("@{n}")).collect();
+    agent.send(many.join(" ")).unwrap();
+    let kinds = turn(&mut events).await;
+    let tools = kinds.iter().filter(|k| matches!(k, EventKind::Tool(_)));
+    assert_eq!(tools.count(), 8);
+
+    let named = named.lock().unwrap().clone();
+    assert_eq!(named[0], "\n## @a\ntext of a\n## @b\ntext of b");
+    // The line is kept as typed.
+    assert_eq!(ledger.contents()[0], "fix @a and @b, then @a");
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_private_named_path_opens_only_after_a_yes_and_a_no_keeps_the_turn() {
+    let read = "\n## @.env\ntext of .env";
+    for (answer, want) in [
+        (Answer::Yes, read),
+        (Answer::Always, read),
+        (Answer::No, "\n## @.env\nerror: the user did not allow"),
+        (Answer::Unattended, "\n## @.env\nerror: nobody is there"),
+    ] {
+        let says = || {
+            vec![
+                Ok(Frame::Text("ok".into())),
+                Ok(Frame::Done(StopReason::End)),
+            ]
+        };
+        let (rig, mut events, mut setup, ledger) = fakes::setup(vec![says(), says()], false);
+        let ctx = fakes::FakeContext::default();
+        let named = std::sync::Arc::clone(&ctx.named);
+        setup.ctx = Box::new(ctx);
+        let agent = Agent::start_session(rig, setup, &CancellationToken::new());
+
+        agent.send("see @.env".to_owned()).unwrap();
+        assert_eq!(&*question(&mut events).await.target, ".env");
+        agent.answer(answer);
+        turn(&mut events).await;
+        let got = named.lock().unwrap()[0].clone();
+        assert!(got.starts_with(want), "{answer:?}: {got}");
+        assert_eq!(ledger.contents()[1], "ok", "{answer:?}");
+
+        if answer == Answer::Always {
+            agent.send("again @.env".to_owned()).unwrap();
+            let kinds = turn(&mut events).await;
+            assert!(!kinds.iter().any(|k| matches!(k, EventKind::Approval(_))));
+        }
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn an_always_is_asked_once_and_a_failed_save_is_shown() {
     let scripts = vec![call_step("", &["peek", "peek"])];
     let (rig, mut events, setup, _) = fakes::setup(scripts, false);

@@ -7,7 +7,7 @@ use lazyrig_core::{
     event::{Accepted, Answer, ApprovalRequest, Cut, EventKind, Failure, MARK_CANCELLED, ToolDone},
     id::ToolId,
     ledger::{NewMessage, Role, ToolRecord, Turn, Usage},
-    prompt::{Frame, Part, Step, StopReason, ToolDef, ToolResult, UsageDelta},
+    prompt::{Frame, Part, Step, StopReason, ToolCall, ToolDef, ToolResult, UsageDelta},
     provider::{ProviderName, ProviderRecord},
     status::Status,
     time::{TickId, TickKind},
@@ -16,7 +16,7 @@ use lazyrig_ports::{ModelCall, ModelError, NotSaved, PreparedCall, Settings, Sto
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use crate::{fold, rig::STOP_TASK, worker::Worker};
+use crate::{fold, named, rig::STOP_TASK, worker::Worker};
 
 /// Most model calls in one turn, so a model that loops on tools ends.
 const STEPS_MAX: usize = 50;
@@ -28,13 +28,21 @@ const REFUSED: &str =
 /// What the model reads when nobody can answer.
 const UNATTENDED: &str = "error: nobody is there to allow this call. Do without it, and say in your reply what is missing.";
 
-/// Run one turn for `lines`, at least one: record them, call the model, record the reply.
-pub(crate) async fn run(w: &mut Worker, lines: Vec<String>, cancel: &CancellationToken) {
+/// Run one turn for the user's `text`, the `landed` lines, or both: record them, call the model, record the
+/// reply.
+pub(crate) async fn run(
+    w: &mut Worker,
+    text: Option<String>,
+    landed: Vec<String>,
+    cancel: &CancellationToken,
+) {
+    // Only what the user typed: a landed line quotes a command of the model.
+    let paths = text.as_deref().map(named::paths).unwrap_or_default();
     let clock = &w.rig.adapters.clock;
     let tick = clock.start(TickKind::Turn, w.scope, None, None);
     let mut turn = Turn::New;
     let mut conv = None;
-    for content in lines {
+    for content in text.into_iter().chain(landed) {
         let line = NewMessage {
             turn,
             role: Role::User,
@@ -60,7 +68,7 @@ pub(crate) async fn run(w: &mut Worker, lines: Vec<String>, cancel: &Cancellatio
     w.emit(EventKind::Accepted(Accepted::Message)).await;
 
     let mut reply = Reply::default();
-    let outcome = call_model(w, cancel, &mut reply).await;
+    let outcome = call_model(w, &paths, cancel, &mut reply).await;
     finish(w, outcome, reply, tick).await;
 }
 
@@ -189,9 +197,14 @@ enum StepEnd {
     Turn(Outcome),
 }
 
-/// Call the model until it stops asking for tools. Fills `reply` and writes nothing to the ledger but
-/// the tool calls; `finish` writes the reply.
-async fn call_model(w: &mut Worker, cancel: &CancellationToken, reply: &mut Reply) -> Outcome {
+/// Read `paths`, then call the model until it stops asking for tools. Fills `reply` and writes nothing to the
+/// ledger but the tool calls; `finish` writes the reply.
+async fn call_model(
+    w: &mut Worker,
+    paths: &[Box<str>],
+    cancel: &CancellationToken,
+    reply: &mut Reply,
+) -> Outcome {
     // Read once, so a config reload does not change a running turn.
     let provider = w.params.provider.clone();
     let enabled = w.rig.adapters.settings.providers();
@@ -199,7 +212,11 @@ async fn call_model(w: &mut Worker, cancel: &CancellationToken, reply: &mut Repl
         return Outcome::Failed(Failure::NoProvider { provider });
     };
     let system = w.rig.adapters.settings.system();
-    if let Err(outcome) = fold::build(w, record, cancel).await {
+    let named = match named::read(w, paths, cancel).await {
+        Ok(named) => named,
+        Err(outcome) => return outcome,
+    };
+    if let Err(outcome) = fold::build(w, record, &named, cancel).await {
         return outcome;
     }
 
@@ -294,7 +311,6 @@ async fn model_step(
 /// not touch the others. After them it ends the turn, unless the user said yes to one of them.
 async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Result<(), Outcome> {
     let tools = Arc::clone(&w.rig.adapters.tools);
-    let clock = Arc::clone(&w.rig.adapters.clock);
     let agent = w.token.clone();
     let stops = Stops {
         turn: cancel,
@@ -303,70 +319,12 @@ async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Re
     let mut results = Vec::new();
     let mut said = Said::default();
     for call in step.calls() {
-        let name = known(&w.rig.defs, &call.name);
-        let prepared = if name == STOP_TASK.name {
+        let prepared = if *call.name == *STOP_TASK.name {
             stop_task(w, &call.args).await
         } else {
             or_stop(cancel, tools.prepare(call, stops)).await?
         };
-        let PreparedCall { label, ask, run } = prepared;
-        let refused = permit(w, cancel, name, ask, &mut said).await?;
-
-        // Starts after the answer: the user's thinking is not the tool's time.
-        let tick = clock.start(TickKind::Tools, w.scope, None, None);
-        let done = match refused {
-            // Not cut by a stop: the tool sees `cancel` itself, and what it did must be reported.
-            None => run.await,
-            Some(why) => ToolOutput {
-                text: why.to_owned(),
-                failed: true,
-                change: None,
-                kept: None,
-                todo: None,
-                background: None,
-            },
-        };
-        let took = clock.stop(tick).unwrap_or_default();
-        let ToolOutput {
-            text,
-            failed,
-            change,
-            kept,
-            todo,
-            background,
-        } = done;
-
-        // Before anything can fail: from here on the close waits for its end.
-        if let Some(job) = background {
-            w.jobs.add(job);
-        }
-
-        let bytes = text.len();
-        // No arguments and no label: they come from the model and can quote the user.
-        tracing::info!(tool = name, failed, ?took, bytes, "tool call");
-        let record = ToolRecord {
-            name: &call.name,
-            args: &call.args,
-            failed,
-            duration: millis(took),
-            bytes,
-            output: kept,
-        };
-        if let Err(err) = w.ledger.record_tool(record) {
-            let detail = err.to_string().into();
-            return Err(Outcome::Failed(Failure::Ledger { detail }));
-        }
-        w.emit(EventKind::Tool(Box::new(ToolDone {
-            name: name.into(),
-            label,
-            failed,
-            took,
-            change,
-        })))
-        .await;
-        if let Some(items) = todo {
-            w.emit(EventKind::Todo(items.into())).await;
-        }
+        let text = run_call(w, cancel, call, prepared, &mut said).await?;
         results.push(ToolResult {
             call_id: call.id.clone(),
             text,
@@ -391,9 +349,81 @@ async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Re
     Ok(())
 }
 
+/// Ask the user when the call needs it, then run, record and show it. Gives its text for the model, which says
+/// why when the call may not run.
+pub(crate) async fn run_call(
+    w: &mut Worker,
+    cancel: &CancellationToken,
+    call: &ToolCall,
+    prepared: PreparedCall<'_>,
+    said: &mut Said,
+) -> Result<String, Outcome> {
+    let name = known(&w.rig.defs, &call.name);
+    let PreparedCall { label, ask, run } = prepared;
+    let run = match permit(w, cancel, name, ask, said).await? {
+        None => run,
+        Some(why) => Box::pin(ready(ToolOutput {
+            text: why.to_owned(),
+            failed: true,
+            change: None,
+            kept: None,
+            todo: None,
+            background: None,
+        })),
+    };
+
+    // Starts after the answer: the user's thinking is not the tool's time.
+    let clock = Arc::clone(&w.rig.adapters.clock);
+    let tick = clock.start(TickKind::Tools, w.scope, None, None);
+    // Not cut by a stop: the tool sees the stop itself, and what it did must be reported.
+    let done = run.await;
+    let took = clock.stop(tick).unwrap_or_default();
+    let ToolOutput {
+        text,
+        failed,
+        change,
+        kept,
+        todo,
+        background,
+    } = done;
+
+    // Before anything can fail: from here on the close waits for its end.
+    if let Some(job) = background {
+        w.jobs.add(job);
+    }
+
+    let bytes = text.len();
+    // No arguments and no label: they come from the model and can quote the user.
+    tracing::info!(tool = name, failed, ?took, bytes, "tool call");
+    let record = ToolRecord {
+        name: &call.name,
+        args: &call.args,
+        failed,
+        duration: millis(took),
+        bytes,
+        output: kept,
+    };
+    if let Err(err) = w.ledger.record_tool(record) {
+        let detail = err.to_string().into();
+        return Err(Outcome::Failed(Failure::Ledger { detail }));
+    }
+    w.emit(EventKind::Tool(Box::new(ToolDone {
+        name: name.into(),
+        label,
+        failed,
+        took,
+        change,
+    })))
+    .await;
+    if let Some(items) = todo {
+        w.emit(EventKind::Todo(items.into())).await;
+    }
+    Ok(text)
+}
+
 /// What the user answered in one step.
 #[derive(Default)]
-struct Said {
+pub(crate) struct Said {
     yes: bool,
     no: bool,
 }

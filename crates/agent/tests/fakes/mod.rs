@@ -20,8 +20,8 @@ use lazyrig_core::{
 };
 use lazyrig_ports::{
     Background, Clock, Context, ContextError, FoldRequest, FrameStream, Ledger, LedgerError,
-    ModelCall, ModelError, Models, NotSaved, PrepareFuture, PreparedCall, Settings, Stops,
-    ToolOutput, ToolRunner, Watch,
+    ModelCall, ModelError, Models, NamedFuture, NotSaved, PrepareFuture, PreparedCall, Settings,
+    Stops, ToolOutput, ToolRunner, Watch,
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -66,17 +66,22 @@ impl Ledger for FakeLedger {
 pub struct FakeContext {
     pub folds: usize,
     messages: Vec<Msg>,
+    /// What each build got from the files that the user named.
+    pub named: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeContext {
     pub fn folding(folds: usize) -> Self {
-        let messages = Vec::new();
-        Self { folds, messages }
+        Self {
+            folds,
+            ..Self::default()
+        }
     }
 }
 
 impl Context for FakeContext {
-    fn build(&mut self, _: &[Running]) -> Result<(), ContextError> {
+    fn build(&mut self, _: &[Running], named: &str) -> Result<(), ContextError> {
+        self.named.lock().unwrap().push(named.to_owned());
         if self.folds == 0 {
             return Ok(());
         }
@@ -251,6 +256,40 @@ impl ToolRunner for FakeTools {
                     }
                 }),
             }
+        })
+    }
+
+    // Asks for a hidden path only.
+    fn show<'a>(&'a self, path: &'a str, _: Stops<'a>) -> NamedFuture<'a> {
+        Box::pin(async move {
+            let call = ToolCall {
+                id: "@".into(),
+                name: "peek".into(),
+                args: "{}".into(),
+                extra: None,
+            };
+            let ask = ApprovalRequest {
+                tool: "peek".into(),
+                target: path.into(),
+                why: "secret".into(),
+                change: None,
+                always: Some(path.into()),
+            };
+            let ready = PreparedCall {
+                label: path.into(),
+                ask: path.starts_with('.').then_some(ask),
+                run: Box::pin(async move {
+                    ToolOutput {
+                        text: format!("text of {path}\n"),
+                        failed: false,
+                        change: None,
+                        kept: None,
+                        todo: None,
+                        background: None,
+                    }
+                }),
+            };
+            (call, ready)
         })
     }
 }

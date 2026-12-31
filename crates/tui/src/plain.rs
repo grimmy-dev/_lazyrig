@@ -24,7 +24,10 @@ use tokio::{
     sync::mpsc,
 };
 
-use crate::protocol::Command;
+use crate::{
+    compose::{COMMANDS, Parsed, Slash, parse},
+    protocol::Command,
+};
 
 /// A line on stderr. `eprintln!` panics when the terminal is gone, and then nobody would stop what still runs.
 macro_rules! say {
@@ -167,12 +170,19 @@ pub async fn run_on(
         };
 
         match line {
-            Ok(Some(text)) if text.trim().is_empty() => continue,
-            Ok(Some(text)) => {
-                if commands.send(Command::Send { text }).await.is_err() {
-                    break;
+            Ok(Some(text)) => match parse(&text) {
+                Parsed::Empty => continue,
+                Parsed::Slash(Slash::Exit) => break,
+                Parsed::Slash(Slash::Help) => {
+                    say!("{}", help());
+                    continue;
                 }
-            }
+                Parsed::Text(_) => {
+                    if commands.send(Command::Send { text }).await.is_err() {
+                        break;
+                    }
+                }
+            },
             Ok(None) | Err(_) if first.is_none() => break,
             Ok(None) | Err(_) => {}
         }
@@ -204,6 +214,18 @@ pub async fn run_on(
     }
 
     end
+}
+
+/// The commands, one per line, then what a line can hold.
+fn help() -> String {
+    use std::fmt::Write;
+
+    let mut text = String::new();
+    for def in &COMMANDS {
+        let _ = writeln!(text, "  /{:<8} {}", def.name, def.about);
+    }
+    text.push_str("  @path     show a file or folder to the model, @\"my notes.md\" with a space");
+    text
 }
 
 /// How one turn ended, as plain needs it.
@@ -642,6 +664,22 @@ mod tests {
             };
             assert_eq!((*answer, text.as_str()), (want, "n"));
         }
+    }
+
+    #[tokio::test]
+    async fn a_command_is_not_sent_and_exit_ends_the_session() {
+        let (commands, mut sent) = mpsc::channel(8);
+        let (_events, events) = mpsc::channel(8);
+        let options = Options {
+            header: String::new(),
+            usage: false,
+            yes: false,
+        };
+        let input = &b"/help\n\n/exit\nnever read\n"[..];
+        let mut out = Vec::new();
+        let end = run_on(&options, commands, events, input, Answers::Input, &mut out).await;
+        assert!(sent.recv().await.is_none());
+        assert!(out.is_empty() && !end.interrupted && !end.last_failed);
     }
 
     #[test]

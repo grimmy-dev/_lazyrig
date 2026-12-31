@@ -17,6 +17,9 @@ pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>>;
 /// A call being checked. Boxed like [`ToolFuture`].
 pub type PrepareFuture<'a> = Pin<Box<dyn Future<Output = PreparedCall<'a>> + Send + 'a>>;
 
+/// A path of the user being checked. Boxed like [`ToolFuture`].
+pub type NamedFuture<'a> = Pin<Box<dyn Future<Output = (ToolCall, PreparedCall<'a>)> + Send + 'a>>;
+
 /// A checked call that has not started.
 pub struct PreparedCall<'a> {
     /// What the call works on, for the user's screen. No control characters.
@@ -77,4 +80,8 @@ pub trait ToolRunner: Send + Sync {
     /// When `stops` says so, started work ends by itself, soon and cleanly. The caller waits for that,
     /// so whatever the work changed is still reported.
     fn prepare<'a>(&'a self, call: &'a ToolCall, stops: Stops<'a>) -> PrepareFuture<'a>;
+
+    /// The call that shows what is at `path`, a file or a folder, and the same call ready to run. The path
+    /// comes from the user, and nothing is checked yet.
+    fn show<'a>(&'a self, path: &'a str, stops: Stops<'a>) -> NamedFuture<'a>;
 }

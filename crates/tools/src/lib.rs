@@ -33,7 +33,9 @@ use lazyrig_core::{
     prompt::{ToolCall, ToolDef},
 };
 use lazyrig_disk::paths::Project;
-use lazyrig_ports::{Clock, PrepareFuture, PreparedCall, Stops, ToolOutput, ToolRunner};
+use lazyrig_ports::{
+    Clock, NamedFuture, PrepareFuture, PreparedCall, Stops, ToolOutput, ToolRunner,
+};
 use lazyrig_store::Session;
 use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
@@ -131,6 +133,31 @@ impl ToolRunner for Tools {
                 "complete_todos" => todo::prepare_complete(&self.session, args),
                 _ => failed("", ToolError::UnknownTool),
             }
+        })
+    }
+
+    fn show<'a>(&'a self, path: &'a str, stops: Stops<'a>) -> NamedFuture<'a> {
+        Box::pin(async move {
+            let place = self.root.join(path);
+            let is_dir = blocking(move |_| Ok(place.is_dir())).await;
+            let args = serde_json::json!({ "path": path }).to_string();
+            // What is not there fails in the read, with the reason.
+            let (name, ready) = if is_dir.unwrap_or(false) {
+                let name = list_dir::DEF.name;
+                let ready = self.prepare_as::<list_dir::Args>(name, &args, stops.turn);
+                (name, ready.await)
+            } else {
+                let name = read_file::DEF.name;
+                let ready = self.prepare_as::<read_file::Args>(name, &args, stops.turn);
+                (name, ready.await)
+            };
+            let call = ToolCall {
+                id: "@".into(),
+                name: name.into(),
+                args: args.into(),
+                extra: None,
+            };
+            (call, ready)
         })
     }
 }
@@ -502,6 +529,31 @@ pub(crate) mod tests {
         symlink(root.join(".other"), root.join("link")).unwrap();
 
         assert_eq!(ready.run.await.text, "1\tasked\n");
+    }
+
+    #[tokio::test]
+    async fn a_path_of_the_user_is_read_or_listed_and_can_then_be_edited() {
+        let (_home, root, tools) = project();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/a b"), "one\n").unwrap();
+        let never = CancellationToken::new();
+        let stops = Stops {
+            turn: &never,
+            agent: &never,
+        };
+        for (path, name, want) in [
+            ("src/a b", "read_file", "1\tone\n"),
+            ("src", "list_dir", "a b\n"),
+            ("src/", "list_dir", "a b\n"),
+            ("no\"pe", "read_file", "error: no such file or folder"),
+        ] {
+            let (call, ready) = tools.show(path, stops).await;
+            assert_eq!(&*call.name, name, "{path}");
+            assert_eq!(ready.run.await.text, want, "{path}");
+        }
+        let edit = json!({"path": "src/a b", "old": "one", "new": "two"});
+        let got = run(&tools, "edit_file", &edit).await;
+        assert!(got.starts_with("edited"), "{got}");
     }
 
     /// Runs a call that must not ask, and gives its text.
