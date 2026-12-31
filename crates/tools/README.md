@@ -17,6 +17,8 @@ what a tool does.
 | `write_todos` | `items` | the plan for the work: done steps stay, the rest is replaced |
 | `save_memory` | `title`, `digest`, `body` | a fact kept for later sessions of this project |
 | `complete_todos` | `ids` | the plan with those steps done |
+| `list_plugins` | `what` | your skills and what each is for, without those that only you can load |
+| `load_skill` | `name` | the instructions of a skill, which then stay for the session |
 
 ## Rules
 

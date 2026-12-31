@@ -48,6 +48,10 @@ pub enum Ask {
     Model(Reply<ModelInfo>),
     /// Run the next turns on this `provider/model`. With no effort the one of now stays.
     SetModel(Box<str>, Option<Effort>, Reply<ModelInfo>),
+    /// The skills of the user.
+    Skills(Reply<Vec<SkillRow>>),
+    /// Load the skill with this name. False when there is none.
+    LoadSkill(Box<str>, Reply<bool>),
     /// The settings that count, as key and value.
     Config(Reply<Vec<(String, String)>>),
 }
@@ -72,6 +76,17 @@ pub struct SessionRow {
     pub title: Box<str>,
     /// It is the open one.
     pub is_open: bool,
+}
+
+/// One skill in a list.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SkillRow {
+    /// Its name.
+    pub name: Box<str>,
+    /// What it is for.
+    pub about: Box<str>,
+    /// This session has it.
+    pub is_loaded: bool,
 }
 
 /// A session that was opened. The one before is gone, and so are its events.

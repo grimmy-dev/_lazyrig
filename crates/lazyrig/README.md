@@ -13,7 +13,7 @@ session ended into an exit code. It is the only crate that names a concrete adap
 | `provider.rs` | `provider add`: a registry record into `init.lua`, then its key |
 | `sessions.rs` | the project's sessions, for `-r` and `/sessions` |
 | `control.rs` | own the open session, turn frontend commands into calls on it, change to another one |
-| `ask.rs` | answer what a frontend asks: sessions, usage, tasks, model, settings |
+| `ask.rs` | answer what a frontend asks: sessions, usage, tasks, model, skills, settings |
 
 `/model` changes the model of the open session from its next turn on. The next session starts on the one in `init.lua`.
 

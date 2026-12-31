@@ -24,6 +24,8 @@ fn lazyrig(home: &Path, args: &[&str]) -> Command {
     command
         .args(args)
         .env("LAZYRIG_HOME", home)
+        // The skills of whoever runs the test stay out.
+        .env("HOME", home)
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
         .env_remove("LAZYRIG_LOG");
     command
@@ -143,11 +145,20 @@ fn one_run_can_leave_a_session_and_come_back_to_it() {
     let home = home(
         "providers.p = { dialect = 'chat-completions', base_url = 'https://p.invalid' }\nmodel = 'p/m1'",
     );
-    let script = "/clear\nfirst\n/rename my  work\n/model p/m2 high\n/model q/x\n/clear\nsecond\n/sessions\n\
+    let skill = home.path().join(".agents/skills/plan");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\ndescription: to plan\n---\nhow",
+    )
+    .unwrap();
+    let script = "/plan\n/skills\n/clear\nfirst\n/rename my  work\n/model p/m2 high\n/model q/x\n/clear\nsecond\n/sessions\n\
                   /resume nope\n/usage\n/tasks\n/stop t0000001\n/config\n";
     let out = run(lazyrig(home.path(), &["--plain"]), script.as_bytes());
     let shown = stderr(&out);
     for want in [
+        "  skill plan loaded\n",
+        "  /plan  to plan  (loaded)\n",
         "  this is a new session already\n",
         "  this session is now: my work\n",
         "  p/m2 · effort high\n  providers · p\n",

@@ -63,6 +63,12 @@ pub(crate) enum ToolError {
     ManySteps(usize),
     #[error("there is no step {id}, the list has {steps}")]
     NoSuchStep { id: usize, steps: usize },
+    #[error("there is no such skill, list_plugins gives the names")]
+    NoSuchSkill,
+    #[error("only the user can load this skill, by typing / and its name")]
+    OnlyUser,
+    #[error("the skill does not work: {0}")]
+    Skill(#[from] lazyrig_skills::SkillError),
     #[error("the session cannot be read")]
     Session(#[from] lazyrig_store::StoreError),
     #[error("the user stopped it")]

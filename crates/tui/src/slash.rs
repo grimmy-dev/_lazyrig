@@ -15,6 +15,8 @@ use crate::{
 pub(crate) enum Outcome {
     /// Lines for the user.
     Show(Vec<String>),
+    /// Lines for the user, then a message for the model.
+    Send(Vec<String>, String),
     /// Another session is open now.
     Opened(Opened),
     /// The user wants to end.
@@ -35,6 +37,27 @@ pub(crate) async fn run(slash: Slash, rest: &str, commands: &mpsc::Sender<Comman
     match answer(slash, rest, commands).await {
         Ok(outcome) => outcome,
         Err(Failed::Refused(why)) => Outcome::Show(vec![why.into()]),
+        Err(Failed::Gone) => Outcome::Gone,
+    }
+}
+
+/// Loads the skill `name` and sends what stands after it. With no such skill the whole `line` is the message.
+pub(crate) async fn load_skill(
+    name: &str,
+    rest: &str,
+    line: &str,
+    commands: &mpsc::Sender<Command>,
+) -> Outcome {
+    match ask(commands, |reply| Ask::LoadSkill(name.into(), reply)).await {
+        Ok(false) => Outcome::Send(Vec::new(), line.to_owned()),
+        Ok(true) => {
+            let loaded = vec![format!("skill {name} loaded")];
+            match rest {
+                "" => Outcome::Show(loaded),
+                rest => Outcome::Send(loaded, rest.to_owned()),
+            }
+        }
+        Err(Failed::Refused(why)) => Outcome::Show(vec![format!("skill {name}: {why}")]),
         Err(Failed::Gone) => Outcome::Gone,
     }
 }
@@ -104,6 +127,7 @@ async fn answer(
             let set = |reply| Ask::SetModel(model.into(), effort, reply);
             panels::model(&ask(commands, set).await?)
         }
+        Slash::Skills => panels::skills(&ask(commands, Ask::Skills).await?),
         Slash::Config => panels::config(&ask(commands, Ask::Config).await?),
     };
     Ok(Outcome::Show(lines))
@@ -145,6 +169,7 @@ fn usage_line(slash: Slash) -> String {
 /// The commands, then what a line can hold.
 fn help() -> Vec<String> {
     let at = [
+        ("/<skill> [message]", "load a skill for this session"),
         ("@path", "show a file or folder to the model"),
         ("@\"my notes.md\"", "the same, for a path with a space"),
     ];

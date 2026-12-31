@@ -19,6 +19,7 @@ mod recall;
 mod search_files;
 mod seen;
 mod shell;
+mod skill;
 mod text;
 mod todo;
 mod write_file;
@@ -36,6 +37,7 @@ use lazyrig_disk::paths::Project;
 use lazyrig_ports::{
     Clock, NamedFuture, PrepareFuture, PreparedCall, Stops, ToolOutput, ToolRunner,
 };
+use lazyrig_skills::Skills;
 use lazyrig_store::Session;
 use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
@@ -47,7 +49,7 @@ use project::Place;
 use seen::Seen;
 
 /// Every tool, in the order the model sees them.
-const DEFS: [ToolDef; 12] = [
+const DEFS: [ToolDef; 14] = [
     read_file::DEF,
     list_dir::DEF,
     search_files::DEF,
@@ -60,6 +62,8 @@ const DEFS: [ToolDef; 12] = [
     todo::WRITE,
     todo::COMPLETE,
     memory::DEF,
+    skill::LIST,
+    skill::LOAD,
 ];
 /// Longest label, in chars.
 const LABEL_MAX: usize = 80;
@@ -77,6 +81,7 @@ pub struct Tools {
     /// The folders of kept facts.
     memory: Arc<[PathBuf; 2]>,
     live: Live,
+    skills: Skills,
 }
 
 impl Tools {
@@ -91,6 +96,7 @@ impl Tools {
             seen: Arc::default(),
             pages: Arc::default(),
             live: Live::default(),
+            skills: Skills::at(&project.home),
         }
     }
 }
@@ -131,6 +137,8 @@ impl ToolRunner for Tools {
                 "save_memory" => memory::prepare(&self.memory[0], args),
                 "write_todos" => todo::prepare_write(&self.session, args),
                 "complete_todos" => todo::prepare_complete(&self.session, args),
+                "list_plugins" => skill::prepare_list(&self.skills, args),
+                "load_skill" => skill::prepare_load(&self.skills, &self.session, args),
                 _ => failed("", ToolError::UnknownTool),
             }
         })
@@ -743,6 +751,29 @@ pub(crate) mod tests {
             let got = run(&tools, "recall", &json!({"id": id})).await;
             assert!(got.contains("no such id"), "{got}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_model_loads_a_skill_unless_only_the_user_may() {
+        let (_home, root, tools) = project();
+        for (name, more) in [("plan", ""), ("deploy", "disable-model-invocation: true\n")] {
+            let dir = root.join("home/skills").join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let text = format!("---\ndescription: to {name}\n{more}---\nhow to {name}\n");
+            fs::write(dir.join("SKILL.md"), text).unwrap();
+        }
+        let got = run(&tools, "list_plugins", &json!({"what": "skills"})).await;
+        assert_eq!(got, "plan: to plan\n");
+        for (name, want) in [
+            ("plan", "how to plan"),
+            ("deploy", "error: only the user can load this skill"),
+            ("../plan", "error: there is no such skill"),
+        ] {
+            let got = run(&tools, "load_skill", &json!({"name": name})).await;
+            assert!(got.starts_with(want), "{name}: {got}");
+        }
+        let loaded = tools.session.skills().unwrap();
+        assert_eq!(loaded, [("plan".to_owned(), "how to plan".to_owned())]);
     }
 
     #[tokio::test]

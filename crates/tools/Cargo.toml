@@ -14,6 +14,7 @@ htmd.workspace = true
 lazyrig-core.workspace = true
 lazyrig-disk.workspace = true
 lazyrig-ports.workspace = true
+lazyrig-skills.workspace = true
 lazyrig-store.workspace = true
 memchr.workspace = true
 parking_lot.workspace = true

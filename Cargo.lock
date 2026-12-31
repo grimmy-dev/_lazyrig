@@ -1490,6 +1490,7 @@ dependencies = [
  "lazyrig-disk",
  "lazyrig-ports",
  "lazyrig-providers",
+ "lazyrig-skills",
  "lazyrig-store",
  "lazyrig-ticker",
  "lazyrig-tools",
@@ -1613,6 +1614,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lazyrig-skills"
+version = "0.0.0"
+dependencies = [
+ "lazyrig-disk",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "lazyrig-store"
 version = "0.0.0"
 dependencies = [
@@ -1649,6 +1659,7 @@ dependencies = [
  "lazyrig-core",
  "lazyrig-disk",
  "lazyrig-ports",
+ "lazyrig-skills",
  "lazyrig-store",
  "lazyrig-ticker",
  "memchr",

@@ -16,6 +16,8 @@ The screens of lazyrig. Today that is `plain`, the line frontend; the full-scree
 - The `›` prompt shows only when stdin is a terminal.
 - `/help` lists the commands. A command is the first word of a line and prints on stderr. An unknown one, or one with a
   space in front, goes to the model as typed.
+- `/<skill>` loads one of your skills for the session, and what stands after it goes to the model. With no such skill
+  the whole line goes to the model.
 - A command that needs an argument and has none shows what there is to pick from and how to type it. It never asks.
 - `/clear` and `/resume` refuse while a command runs in the background, because it would end.
 - `@src/main.rs` in a line shows that file to the model, `@src` lists a folder, and `@"my notes.md"` takes a path with a

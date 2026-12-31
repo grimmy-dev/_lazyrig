@@ -2,8 +2,9 @@
 
 use lazyrig_core::provider::Effort;
 use lazyrig_ports::Settings;
+use lazyrig_skills::Skill;
 use lazyrig_store::{SessionId, StoreError};
-use lazyrig_tui::protocol::{Ask, ModelInfo, Opened, UsageOf};
+use lazyrig_tui::protocol::{Ask, ModelInfo, Opened, SkillRow, UsageOf};
 
 use crate::{
     boot::{Host, Open},
@@ -47,6 +48,12 @@ pub(crate) fn answer(host: &Host, open: &mut Open, question: Ask) {
         }
         Ask::SetModel(model, effort, reply) => {
             let _ = reply.send(set_model(host, open, &model, effort));
+        }
+        Ask::Skills(reply) => {
+            let _ = reply.send(skill_rows(host, open));
+        }
+        Ask::LoadSkill(name, reply) => {
+            let _ = reply.send(load_skill(host, open, &name));
         }
         Ask::Config(reply) => {
             let _ = reply.send(Ok(host.config.rows()));
@@ -94,6 +101,29 @@ fn set_model(
     open.agent.set_params(params.clone());
     open.params = params;
     Ok(model_info(host, open))
+}
+
+fn skill_rows(host: &Host, open: &Open) -> Result<Vec<SkillRow>, Refused> {
+    let loaded = open.session.skills().map_err(refused)?;
+    let skills = host.skills.list();
+    let skills = skills.map_err(|e| format!("the skills cannot be read: {}", e.kind()))?;
+    let row = |skill: Skill| SkillRow {
+        is_loaded: loaded.iter().any(|(name, _)| name == skill.name.as_ref()),
+        name: skill.name.as_ref().into(),
+        about: skill.about.into(),
+    };
+    Ok(skills.into_iter().map(row).collect())
+}
+
+/// Load a skill for the open session. False when there is none with that name.
+fn load_skill(host: &Host, open: &Open, name: &str) -> Result<bool, Refused> {
+    let loaded = host.skills.load(name).map_err(|e| e.to_string())?;
+    let Some(loaded) = loaded else {
+        return Ok(false);
+    };
+    let added = open.session.add_skill(name, &loaded.text);
+    added.map_err(refused)?;
+    Ok(true)
 }
 
 fn model_info(host: &Host, open: &Open) -> ModelInfo {

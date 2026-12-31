@@ -9,6 +9,7 @@ mod list;
 mod messages;
 mod redact;
 mod session;
+mod skills;
 mod spool;
 mod todo;
 mod usage;

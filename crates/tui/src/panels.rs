@@ -8,10 +8,12 @@ use lazyrig_core::{
     usage::{ModelUse, Report},
 };
 
-use crate::protocol::{ModelInfo, SessionRow};
+use crate::protocol::{ModelInfo, SessionRow, SkillRow};
 
 /// Most chars shown of a session's title.
 const TITLE_MAX: usize = 60;
+/// Most chars shown of what a skill is for.
+const ABOUT_MAX: usize = 80;
 /// Most tools shown.
 const TOOLS_MAX: usize = 8;
 
@@ -24,7 +26,7 @@ pub fn sessions(rows: &[SessionRow], now: SystemTime) -> Vec<String> {
     let row = |row: &SessionRow| {
         let age = age(now.duration_since(row.used_at).unwrap_or_default());
         let open = if row.is_open { "  (open)" } else { "" };
-        format!("{}  {age:>8}  {}{open}", row.id, title(&row.title))
+        format!("{}  {age:>8}  {}{open}", row.id, cut(&row.title, TITLE_MAX))
     };
     rows.iter().map(row).collect()
 }
@@ -100,6 +102,24 @@ pub fn model(info: &ModelInfo) -> Vec<String> {
     ]
 }
 
+/// The skills, with what they are for in one column.
+#[must_use]
+pub fn skills(rows: &[SkillRow]) -> Vec<String> {
+    if rows.is_empty() {
+        return vec!["no skills yet, add one with: npx skills add <owner/repo> -g".to_owned()];
+    }
+    let widest = rows.iter().map(|row| row.name.len()).max().unwrap_or(0);
+    let row = |row: &SkillRow| {
+        let loaded = if row.is_loaded { "  (loaded)" } else { "" };
+        format!(
+            "/{:<widest$}  {}{loaded}",
+            row.name,
+            cut(&row.about, ABOUT_MAX)
+        )
+    };
+    rows.iter().map(row).collect()
+}
+
 /// The settings, with their values in one column.
 #[must_use]
 pub fn config(rows: &[(String, String)]) -> Vec<String> {
@@ -119,10 +139,10 @@ fn age(age: Duration) -> String {
     }
 }
 
-/// The text on one line, and short.
-fn title(text: &str) -> String {
+/// The text on one line, at most `max` chars.
+fn cut(text: &str, max: usize) -> String {
     let clean = one_line(text.trim());
-    match clean.char_indices().nth(TITLE_MAX) {
+    match clean.char_indices().nth(max) {
         None => clean,
         Some((end, _)) => format!("{}…", &clean[..end]),
     }
@@ -159,7 +179,7 @@ mod tests {
                 "just now", "1m ago", "59m ago", "1h ago", "23h ago", "1d ago"
             ]
         );
-        assert_eq!(title(&"é".repeat(61)), format!("{}…", "é".repeat(60)));
+        assert_eq!(cut("éééé", 3), "ééé…");
 
         let now = SystemTime::now();
         let row = SessionRow {

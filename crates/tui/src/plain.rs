@@ -171,40 +171,38 @@ pub async fn run_on(
         };
 
         match line {
-            Ok(Some(text)) => match parse(&text) {
-                Parsed::Empty => continue,
-                Parsed::Slash(slash, rest) => {
-                    let outcome = select! {
-                        biased;
-                        () = interrupts.next() => {
-                            end.interrupted = true;
-                            break;
-                        }
-                        outcome = slash::run(slash, rest, &commands) => outcome,
-                    };
-                    match outcome {
-                        Outcome::Show(rows) => {
-                            for row in rows {
-                                say!("  {row}");
-                            }
-                        }
-                        Outcome::Opened(opened) => {
-                            events = opened.events;
-                            say!("{}", opened.header);
-                            if let Some(id) = opened.left {
-                                say!("  to go back: /resume {id}");
-                            }
-                        }
-                        Outcome::Exit | Outcome::Gone => break,
-                    }
-                    continue;
-                }
-                Parsed::Text(_) => {
-                    if commands.send(Command::Send { text }).await.is_err() {
+            Ok(Some(line)) => {
+                let outcome = select! {
+                    biased;
+                    () = interrupts.next() => {
+                        end.interrupted = true;
                         break;
                     }
+                    outcome = read_line(&line, &commands) => outcome,
+                };
+                match outcome {
+                    None => continue,
+                    Some(Outcome::Show(rows)) => {
+                        show(&rows);
+                        continue;
+                    }
+                    Some(Outcome::Opened(opened)) => {
+                        events = opened.events;
+                        say!("{}", opened.header);
+                        if let Some(id) = opened.left {
+                            say!("  to go back: /resume {id}");
+                        }
+                        continue;
+                    }
+                    Some(Outcome::Send(rows, text)) => {
+                        show(&rows);
+                        if commands.send(Command::Send { text }).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Outcome::Exit | Outcome::Gone) => break,
                 }
-            },
+            }
             Ok(None) | Err(_) if first.is_none() => break,
             Ok(None) | Err(_) => {}
         }
@@ -236,6 +234,23 @@ pub async fn run_on(
     }
 
     end
+}
+
+/// What a typed line leads to. `None` for an empty one.
+async fn read_line(line: &str, commands: &mpsc::Sender<Command>) -> Option<Outcome> {
+    Some(match parse(line) {
+        Parsed::Empty => return None,
+        Parsed::Text(text) => Outcome::Send(Vec::new(), text.to_owned()),
+        Parsed::Slash(slash, rest) => slash::run(slash, rest, commands).await,
+        Parsed::Skill(name, rest) => slash::load_skill(name, rest, line, commands).await,
+    })
+}
+
+/// The lines of a command.
+fn show(rows: &[String]) {
+    for row in rows {
+        say!("  {row}");
+    }
 }
 
 /// How one turn ended, as plain needs it.
@@ -718,6 +733,8 @@ mod tests {
             ("/model", "Ask(Model("),
             ("/model p/m", "Ask(SetModel(\"p/m\", None, "),
             ("/model p/m high", "Ask(SetModel(\"p/m\", Some(High), "),
+            ("/skills", "Ask(Skills("),
+            ("/tdd fix it", "Ask(LoadSkill(\"tdd\", "),
             ("/config", "Ask(Config("),
         ] {
             let got = commands_of(&format!("{line}\nnever sent\n")).await;

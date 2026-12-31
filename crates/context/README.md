@@ -16,6 +16,7 @@ messages and never reads the database.
   later turn.
 - A message of yours over a quarter of the limit is sent as its start and its end, with the `recall` call that reads the
   rest. The store keeps all of it.
+- The first message ends with the loaded skills, under `## SKILLS`. They are never cut, and they count in the size.
 - The first message is the format: how to read the archive, and that a reply ends with `¤asked → done¤`.
 - Over the limit, old turns drop to one line each, `<id> <digest>`, until the talk takes half of it. A turn with no
   digest shows the start of the user's line. The last finished turn always stays in full.

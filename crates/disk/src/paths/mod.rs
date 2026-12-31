@@ -88,7 +88,14 @@ pub fn project(cwd: &Path) -> Result<Project> {
     Ok(Project { home, dir, key })
 }
 
-/// `$ROOT` from the real env. The only `std::env` read in the crate.
+/// The user's own home, `$HOME`. `None` when it is not set.
+#[must_use]
+pub fn user_home() -> Option<PathBuf> {
+    let home = env::var_os("HOME").filter(|v| !v.is_empty());
+    home.map(PathBuf::from)
+}
+
+/// `$ROOT` from the real env. This and [`user_home`] are the only `std::env` reads in the crate.
 fn home() -> Result<PathBuf> {
     home_from(env::var_os("LAZYRIG_HOME"), env::var_os("HOME"))
 }

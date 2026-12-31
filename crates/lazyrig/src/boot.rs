@@ -8,9 +8,10 @@ use lazyrig_auth::Auth;
 use lazyrig_config::{Config, Defaults, INIT_FILE};
 use lazyrig_context::SessionContext;
 use lazyrig_core::{prompt::Retry, provider::EntityParams, scope::Scope, time::Timeouts};
-use lazyrig_disk::paths::Project;
+use lazyrig_disk::paths::{self, Project};
 use lazyrig_ports::{Clock, Settings};
 use lazyrig_providers::Client;
+use lazyrig_skills::Skills;
 use lazyrig_store::{Session, SessionId, Store, StoreError};
 use lazyrig_ticker::Ticker;
 use lazyrig_tools::Tools;
@@ -29,6 +30,8 @@ pub(crate) struct Host {
     pub config: Arc<Config>,
     client: Arc<Client>,
     pub store: Store,
+    /// The skill files. What a session has loaded is in its [`Session`].
+    pub skills: Skills,
     /// What a session starts on.
     params: EntityParams,
     root: CancellationToken,
@@ -84,6 +87,11 @@ pub(crate) async fn boot(
     let client = Client::new(Arc::new(Auth::new()), Retry::default())?;
     let client_done = started.elapsed();
     let store = Store::open(project)?;
+    let skills = Skills::at(&project.home);
+    if let Some(Err(e)) = paths::user_home().map(|home| skills.link_shared(&home)) {
+        // The session works without them.
+        tracing::warn!("the shared skills are not linked: {e}");
+    }
     let ready = started.elapsed();
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -101,6 +109,7 @@ pub(crate) async fn boot(
         config: Arc::new(config),
         client: Arc::new(client),
         store,
+        skills,
         params,
         root: root.clone(),
     })
@@ -262,6 +271,7 @@ mod tests {
         let root = CancellationToken::new();
         let store = Store::open(&project).unwrap();
         let host = Host {
+            skills: Skills::at(&project.home),
             project,
             config: Arc::new(config),
             client: Arc::new(client),

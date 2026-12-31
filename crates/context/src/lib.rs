@@ -21,6 +21,10 @@ just tell the user in one line how it ended. Start no new work.
 LIVE: your commands that run in the background now. TODO: your steps; [>] is the current one. Mark each as done when it is.
 End every final reply with ¤<what was asked> → <what was done or found>¤ on one line. The user does not see \
 that line.";
+/// Stands before the loaded skills. Not in [`FORMAT`]: without a skill it would only cost tokens.
+const SKILLS: &str = "
+## SKILLS
+The user's skills that are loaded. Follow each one when its kind of work is at hand.";
 /// Asks for the summary of a fold.
 const FOLD: &str = "Merge these turn digests into one line: what was asked and what was done or found, with \
                     the files and numbers that still matter.";
@@ -45,6 +49,8 @@ pub struct SessionContext {
     limit: usize,
     /// The first one is the format with the archive, then `turns`, then the running turn's steps.
     messages: Vec<Msg>,
+    /// The loaded skills as the model sees them. Empty when there are none.
+    skills: String,
     /// What the oldest turns were folded into.
     fold: Option<ArchiveFold>,
     /// The turns with a row of their own, oldest first.
@@ -78,6 +84,7 @@ impl SessionContext {
             session,
             limit: limit as usize,
             messages: vec![text(Role::User, FORMAT.to_owned())],
+            skills: String::new(),
             fold: None,
             archived: Vec::new(),
             turns: Vec::new(),
@@ -195,7 +202,7 @@ impl SessionContext {
         oldest
     }
 
-    /// Writes the first message: the format, then the archive when there is one.
+    /// Writes the first message: the format, the archive when there is one, then the skills as a part of their own.
     fn write_head(&mut self) {
         let mut head = FORMAT.to_owned();
         if self.fold.is_some() || !self.archived.is_empty() {
@@ -203,7 +210,12 @@ impl SessionContext {
         }
         head.extend(self.fold.as_ref().map(fold_line));
         head.extend(self.archived.iter().map(row_line));
-        self.messages[0] = text(Role::User, head);
+        let mut parts = vec![Part::Text { text: head }];
+        if !self.skills.is_empty() {
+            let text = self.skills.clone();
+            parts.push(Part::Text { text });
+        }
+        self.messages[0] = Msg::User(parts);
     }
 
     /// Puts a new fold in the place of its turns. In a new process they are not in the archive yet.
@@ -226,7 +238,9 @@ impl SessionContext {
     /// The oldest half of the archive, when the archive takes more than half of the limit. An older fold
     /// counts as one row and goes into the new one.
     fn to_fold(&self) -> Option<FoldRequest> {
-        if tokens(&self.messages[..1]) <= self.limit / 2 {
+        // Without the skills: a fold makes only the archive shorter.
+        let head = tokens(&self.messages[..1]).saturating_sub(self.skills.len() / TOKEN_BYTES);
+        if head <= self.limit / 2 {
             return None;
         }
         let folds = usize::from(self.fold.is_some());
@@ -289,6 +303,11 @@ impl Context for SessionContext {
         if let Some(fold) = self.session.fold().map_err(source)? {
             self.use_fold(fold);
         }
+        let skills = skill_text(&self.session.skills().map_err(source)?);
+        if skills != self.skills {
+            self.skills = skills;
+            self.write_head();
+        }
         // Before the size is checked: it takes room too.
         let plan = self.session.todo().map_err(source)?;
         self.add_tail(named, running, todo_lines(&plan));
@@ -333,6 +352,16 @@ fn cut(base: usize, rows: &[usize], full: &[usize], target: usize) -> usize {
         }
     }
     0
+}
+
+/// The loaded skills, each under its name.
+fn skill_text(skills: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (name, text) in skills {
+        let title = if out.is_empty() { SKILLS } else { "" };
+        let _ = write!(out, "{title}\n### {name}\n{text}");
+    }
+    out
 }
 
 /// The archive line of a turn, with the line break before it.
@@ -553,6 +582,30 @@ mod tests {
         ctx.build(&[], "").unwrap();
         // One part each, so no old plan or file is left.
         assert_eq!(texts(&ctx), ["1", "ok", "2", "ok", "3"]);
+    }
+
+    #[test]
+    fn a_loaded_skill_stands_in_the_first_message_and_is_never_cut() {
+        let (_home, session) = session();
+        let mut ctx = SessionContext::new(Arc::clone(&session), 1000);
+        let long = "s".repeat(2400);
+        session.add_skill("a", "old").unwrap();
+        session.add_skill("b", "how to b").unwrap();
+        session.add_skill("a", &long).unwrap();
+        for n in 0..4 {
+            ask(&session, &format!("q{n} {}", "x".repeat(900)));
+            reply(&session, "ok", Some("q → a"));
+        }
+        ask(&session, "now");
+        // Over half of the limit with the skills, and still nothing to fold.
+        ctx.build(&[], "").unwrap();
+
+        let Msg::User(parts) = &ctx.messages()[0] else {
+            panic!("no head");
+        };
+        let text = format!("{SKILLS}\n### a\n{long}\n### b\nhow to b");
+        assert_eq!(parts[1..], [Part::Text { text }]);
+        assert!(head(&ctx).contains("c0000000 q → a"), "{}", head(&ctx));
     }
 
     #[test]
