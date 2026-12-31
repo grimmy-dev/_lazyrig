@@ -1,5 +1,7 @@
 # lazyrig-auth
 
+It also keeps the secrets of MCP servers, each under the name of its server and its environment value.
+
 Provider keys in the OS keyring. It implements the `Credentials` port, so `providers` gets a key and never
 learns where it rests.
 

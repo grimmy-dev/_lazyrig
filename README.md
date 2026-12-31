@@ -18,12 +18,13 @@ What works now:
 - A question before anything outside the project, private or risky. "Always" remembers the answer for the project.
 - Sessions that are saved as they go, and that `-r` goes on with.
 - Subagents: the model can give up to 4 tasks away and goes on until their results come.
+- MCP servers that you declare in `init.lua`. [`crates/config`](crates/config/README.md) has the format.
 - Skills, the same ones that other agent tools use. `/<skill>` loads one, and the model can look for one itself.
   [`crates/skills`](crates/skills/README.md) says how to install one.
 - `/` commands to change the session or its model, see the usage and stop a background command. `/help` lists them.
 - Long sessions: old turns shrink to one line each, and the oldest ones to one summary.
 
-What comes next: MCP servers, then the full-screen view.
+What comes next: the full-screen view.
 
 ## Layout
 
@@ -32,10 +33,10 @@ core                                types, no I/O
 ports                               traits over core
 agent                               the turn engine, calls ports only
 store config context providers      adapters behind the ports
-auth tools ticker skills
+auth tools ticker skills mcp
 tui                                 the screens, plain for now
 lazyrig                             the binary, the one place that names every adapter
-disk                                file functions that the adapters share
+disk process                        files and child processes, shared by the adapters
 ```
 
 Each crate has a README with its rules.

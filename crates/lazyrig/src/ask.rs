@@ -1,10 +1,11 @@
 //! Answers the questions of a frontend from the open session and the project's data.
 
 use lazyrig_core::provider::Effort;
+use lazyrig_mcp::ServerInfo;
 use lazyrig_ports::Settings;
 use lazyrig_skills::Skill;
 use lazyrig_store::{SessionId, StoreError};
-use lazyrig_tui::protocol::{Ask, ModelInfo, Opened, SkillRow, UsageOf};
+use lazyrig_tui::protocol::{Ask, ModelInfo, Opened, ServerRow, SkillRow, UsageOf};
 
 use crate::{
     boot::{Host, Open},
@@ -54,6 +55,10 @@ pub(crate) fn answer(host: &Host, open: &mut Open, question: Ask) {
         }
         Ask::LoadSkill(name, reply) => {
             let _ = reply.send(load_skill(host, open, &name));
+        }
+        Ask::Mcp(reply) => {
+            let rows = host.servers.list().into_iter().map(server_row);
+            let _ = reply.send(Ok(rows.collect()));
         }
         Ask::Config(reply) => {
             let _ = reply.send(Ok(host.config.rows()));
@@ -113,6 +118,18 @@ fn skill_rows(host: &Host, open: &Open) -> Result<Vec<SkillRow>, Refused> {
         about: skill.about.into(),
     };
     Ok(skills.into_iter().map(row).collect())
+}
+
+fn server_row(info: ServerInfo) -> ServerRow {
+    // What it writes while all is well is only noise.
+    let problem = info.problem.map(|problem| problem.to_string().into());
+    let errors = info.errors.into_iter().filter(|_| problem.is_some());
+    ServerRow {
+        name: info.name,
+        is_running: info.is_running,
+        tools: info.tools.map(|tools| tools.len()),
+        problem: problem.iter().cloned().chain(errors).collect(),
+    }
 }
 
 /// Load a skill for the open session. False when there is none with that name.

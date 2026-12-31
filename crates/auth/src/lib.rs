@@ -1,4 +1,4 @@
-//! Provider keys in the OS keyring. A key rests nowhere else: no file, no environment variable.
+//! Provider keys and the secrets of MCP servers in the OS keyring. A key rests nowhere else: no file, no environment variable.
 
 mod error;
 mod record;
@@ -10,12 +10,12 @@ use std::{
 };
 
 use lazyrig_core::{event::CredError, provider::ProviderName, secret::Secret};
-use lazyrig_ports::{CredentialSource, Credentials, KeyFuture};
+use lazyrig_ports::{CredentialSource, Credentials, KeyFuture, McpSecrets};
 use tokio::sync::OnceCell;
 
 pub use error::AuthError;
 pub use record::parse_key;
-use vault::Vault;
+use vault::{Item, Vault};
 
 /// The key store. Opens the keyring on the first call that needs it.
 pub struct Auth {
@@ -42,11 +42,21 @@ impl Auth {
     /// # Errors
     /// Fails when the keyring is locked, missing or refuses the write.
     pub async fn set(&self, provider: &ProviderName, key: Secret) -> Result<(), AuthError> {
-        let name = provider.clone();
-        vault::blocking(&self.vault, move |vault| vault.write(&name, &key)).await?;
+        let item = Item::Provider(provider.clone());
+        vault::blocking(&self.vault, move |vault| vault.write(&item, &key)).await?;
         // A running step keeps the source it took; the next one reads the new key.
         self.sources().remove(provider);
         Ok(())
+    }
+
+    /// Saves the value for `env` of the MCP server `server`, over any old one. Get `value` from [`parse_key`].
+    ///
+    /// # Errors
+    /// Fails when the keyring is locked, missing or refuses the write.
+    pub async fn set_mcp(&self, server: &str, env: &str, value: Secret) -> Result<(), AuthError> {
+        let (server, env) = (server.into(), env.into());
+        let item = Item::Mcp { server, env };
+        vault::blocking(&self.vault, move |vault| vault.write(&item, &value)).await
     }
 
     fn sources(&self) -> MutexGuard<'_, HashMap<ProviderName, Arc<KeySource>>> {
@@ -77,6 +87,27 @@ impl Credentials for Auth {
     }
 }
 
+impl McpSecrets for Auth {
+    fn mcp_secret(&self, server: &str, env: &str) -> KeyFuture<'static> {
+        let vault = Arc::clone(&self.vault);
+        let (server, env) = (server.into(), env.into());
+        Box::pin(async move { read(&vault, Item::Mcp { server, env }).await })
+    }
+}
+
+/// Reads one secret. The port carries only the kind of a failure, so the detail goes to the log.
+async fn read(vault: &Arc<Vault>, item: Item) -> Result<Arc<Secret>, CredError> {
+    let wanted = item.clone();
+    match vault::blocking(vault, move |vault| vault.read(&item)).await {
+        Ok(Some(key)) => Ok(Arc::new(key)),
+        Ok(None) => Err(CredError::Missing),
+        Err(e) => {
+            tracing::warn!(?wanted, "{e}");
+            Err(e.kind())
+        }
+    }
+}
+
 /// One provider's key: read from the keyring once, then kept in memory. A failed read is tried again.
 struct KeySource {
     vault: Arc<Vault>,
@@ -84,24 +115,15 @@ struct KeySource {
     key: OnceCell<Arc<Secret>>,
 }
 
-impl KeySource {
-    async fn read(&self) -> Result<Arc<Secret>, CredError> {
-        let name = self.provider.clone();
-        match vault::blocking(&self.vault, move |vault| vault.read(&name)).await {
-            Ok(Some(key)) => Ok(Arc::new(key)),
-            Ok(None) => Err(CredError::Missing),
-            Err(e) => {
-                // The port carries only the kind, so the detail goes to the log.
-                tracing::warn!(provider = %self.provider, "{e}");
-                Err(e.kind())
-            }
-        }
-    }
-}
-
 impl CredentialSource for KeySource {
     fn value(&self) -> KeyFuture<'_> {
-        Box::pin(async move { self.key.get_or_try_init(|| self.read()).await.cloned() })
+        Box::pin(async move {
+            {
+                let item = || Item::Provider(self.provider.clone());
+                let key = self.key.get_or_try_init(|| read(&self.vault, item()));
+                key.await.cloned()
+            }
+        })
     }
 }
 
@@ -125,8 +147,14 @@ mod tests {
             let read = auth.source(&provider).value().await.unwrap();
             assert_eq!(read.expose(), key);
         }
-        // Another provider never sees this key.
+        // Another provider never sees this key, and no server does.
         let other = auth.source(&"q".parse().unwrap()).value().await;
+        assert_eq!(other.unwrap_err(), CredError::Missing);
+        let token = Secret::new("t-1".to_owned());
+        auth.set_mcp("p", "TOKEN", token).await.unwrap();
+        let read = auth.mcp_secret("p", "TOKEN").await.unwrap();
+        assert_eq!(read.expose(), "t-1");
+        let other = auth.mcp_secret("p", "api_key").await;
         assert_eq!(other.unwrap_err(), CredError::Missing);
     }
 }

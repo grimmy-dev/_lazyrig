@@ -924,6 +924,7 @@ mod tests {
             ("/model p/m", "Ask(SetModel(\"p/m\", None, "),
             ("/model p/m high", "Ask(SetModel(\"p/m\", Some(High), "),
             ("/skills", "Ask(Skills("),
+            ("/mcp", "Ask(Mcp("),
             ("/tdd fix it", "Ask(LoadSkill(\"tdd\", "),
             ("/config", "Ask(Config("),
         ] {

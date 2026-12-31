@@ -6,6 +6,7 @@ mod cli;
 mod control;
 mod keys;
 mod logging;
+mod mcp;
 mod provider;
 mod sessions;
 mod setup;
@@ -21,7 +22,7 @@ use std::{
 
 use anyhow::{Context, anyhow};
 use clap::Parser;
-use cli::{Cli, Command, KeyCommand, ProviderCommand};
+use cli::{Cli, Command, KeyCommand, McpCommand, ProviderCommand};
 use lazyrig_disk::paths::{self, Project};
 use lazyrig_store::{SessionId, StoreError};
 use lazyrig_tui::plain;
@@ -113,6 +114,7 @@ async fn run_command(command: Command, home: &Path) -> u8 {
         Command::Provider(ProviderCommand::Add { provider }) => {
             provider::add(home, &provider).await
         }
+        Command::Mcp(McpCommand::Key { server, env }) => mcp::set_key(home, &server, &env).await,
     };
     match done {
         Ok(()) => 0,

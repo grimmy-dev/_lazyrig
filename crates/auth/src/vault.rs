@@ -11,6 +11,24 @@ use crate::{AuthError, record};
 /// Service name of every item.
 const SERVICE: &str = "lazyrig";
 
+/// What a secret is for. The name of its item follows from it, so no config can point at another one.
+#[derive(Clone, Debug)]
+pub(crate) enum Item {
+    /// The key of a provider.
+    Provider(ProviderName),
+    /// A value for the environment of an MCP server.
+    Mcp { server: Box<str>, env: Box<str> },
+}
+
+impl Item {
+    fn name(&self) -> String {
+        match self {
+            Self::Provider(provider) => format!("provider/{provider}/api_key"),
+            Self::Mcp { server, env } => format!("mcp/{server}/{env}"),
+        }
+    }
+}
+
 /// The keyring, opened on first use. A failed open is tried again on the next call.
 #[derive(Default)]
 pub(crate) struct Vault(Mutex<Option<Arc<CredentialStore>>>);
@@ -21,29 +39,28 @@ impl Vault {
         Self(Mutex::new(Some(store)))
     }
 
-    /// The key of `provider`, or `None` when none is stored.
-    pub(crate) fn read(&self, provider: &ProviderName) -> Result<Option<Secret>, AuthError> {
-        match self.entry(provider)?.get_secret() {
+    /// The secret of `item`, or `None` when none is stored.
+    pub(crate) fn read(&self, item: &Item) -> Result<Option<Secret>, AuthError> {
+        match self.entry(item)?.get_secret() {
             Ok(text) => record::read(&Zeroizing::new(text)).map(Some),
             Err(Error::NoEntry) => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
 
-    /// Stores `key` for `provider`, over any old one.
-    pub(crate) fn write(&self, provider: &ProviderName, key: &Secret) -> Result<(), AuthError> {
+    /// Stores `key` for `item`, over any old one.
+    pub(crate) fn write(&self, item: &Item, key: &Secret) -> Result<(), AuthError> {
         let text = record::render(key)?;
-        Ok(self.entry(provider)?.set_secret(&text)?)
+        Ok(self.entry(item)?.set_secret(&text)?)
     }
 
-    /// The item of `provider`. Its name follows from the provider, so no config can point at another's key.
-    fn entry(&self, provider: &ProviderName) -> Result<Entry, AuthError> {
+    fn entry(&self, item: &Item) -> Result<Entry, AuthError> {
         let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let store = match &*slot {
             Some(store) => store,
             None => slot.insert(native()?),
         };
-        Ok(store.build(SERVICE, &format!("provider/{provider}/api_key"), None)?)
+        Ok(store.build(SERVICE, &item.name(), None)?)
     }
 }
 

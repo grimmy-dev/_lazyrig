@@ -5,6 +5,7 @@ use std::sync::Arc;
 use lazyrig_context::TaskContext;
 use lazyrig_core::provider::EntityParams;
 use lazyrig_disk::paths::Project;
+use lazyrig_mcp::Servers;
 use lazyrig_ports::{Child, Children, Clock, LedgerError};
 use lazyrig_store::Session;
 use lazyrig_tools::Tools;
@@ -17,6 +18,8 @@ pub(crate) struct Subagents {
     pub session: Arc<Session>,
     /// The clock of that session, so its end stops their timers too.
     pub clock: Arc<dyn Clock>,
+    /// The MCP servers, when the user has any.
+    pub servers: Option<Arc<Servers>>,
     /// Most tokens of one, before old tool results are dropped.
     pub limit: u32,
 }
@@ -26,11 +29,15 @@ impl Children for Subagents {
         let ledger = self.session.new_subagent(params);
         let ledger = ledger.map_err(|err| LedgerError::Io(err.to_string().into()))?;
         let (clock, session) = (Arc::clone(&self.clock), Arc::clone(&self.session));
+        let mut tools = Tools::for_subagent(&self.project, clock, session);
+        if let Some(servers) = &self.servers {
+            tools = tools.with_servers(Arc::clone(servers));
+        }
         Ok(Child {
             id: ledger.id(),
             ledger: Arc::new(ledger),
             ctx: Box::new(TaskContext::new(task, self.limit)),
-            tools: Arc::new(Tools::for_subagent(&self.project, clock, session)),
+            tools: Arc::new(tools),
         })
     }
 }

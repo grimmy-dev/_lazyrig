@@ -1,0 +1,31 @@
+[package]
+name = "lazyrig-mcp"
+description = "The MCP servers of the user: their processes and the talk with them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+futures-util.workspace = true
+lazyrig-core.workspace = true
+lazyrig-ports.workspace = true
+lazyrig-process.workspace = true
+parking_lot.workspace = true
+rmcp.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+lazyrig-ticker.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

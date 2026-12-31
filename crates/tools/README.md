@@ -17,8 +17,13 @@ what a tool does.
 | `write_todos` | `items` | the plan for the work: done steps stay, the rest is replaced |
 | `save_memory` | `title`, `digest`, `body` | a fact kept for later sessions of this project |
 | `complete_todos` | `ids` | the plan with those steps done |
-| `list_plugins` | `what` | your skills and what each is for, without those that only you can load |
+| `list_plugins` | `what` | your skills and what each is for, without those that only you can load, or your MCP servers |
+| `get_mcp_schema` | `server`, `tools?` | what the tools of an MCP server do and which arguments they take |
+| `call_mcp_tool` | `target`, `args` | the answer of one of them |
 | `load_skill` | `name` | the instructions of a skill, which then stay for the session |
+
+The two MCP tools are there only when you declared a server. A call shows its arguments and asks; "always" covers that tool of
+that server, whatever the arguments. The answer is masked, cut and kept like the output of a command.
 
 `Tools::for_subagent` leaves out `write_todos`, `complete_todos` and `save_memory`. Its `recall` gives outputs and facts, but
 not the talk, and a skill that it loads does not stay in the session. What it has read counts for it alone.

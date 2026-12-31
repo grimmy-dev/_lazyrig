@@ -10,6 +10,7 @@ mod fetch_url;
 mod harmless;
 mod list_dir;
 mod live;
+mod mcp;
 mod memory;
 mod output;
 mod page;
@@ -34,6 +35,7 @@ use lazyrig_core::{
     prompt::{ToolCall, ToolDef},
 };
 use lazyrig_disk::paths::Project;
+use lazyrig_mcp::Servers;
 use lazyrig_ports::{
     Clock, NamedFuture, PrepareFuture, PreparedCall, Stops, ToolOutput, ToolRunner,
 };
@@ -97,7 +99,8 @@ pub struct Tools {
     live: Live,
     skills: Skills,
     /// What it offers. A call of any other tool fails.
-    defs: &'static [ToolDef],
+    defs: Vec<ToolDef>,
+    servers: Option<Arc<Servers>>,
     is_subagent: bool,
 }
 
@@ -114,16 +117,25 @@ impl Tools {
             pages: Arc::default(),
             live: Live::default(),
             skills: Skills::at(&project.home),
-            defs: &DEFS,
+            defs: DEFS.to_vec(),
+            servers: None,
             is_subagent: false,
         }
+    }
+
+    /// Offers the tools of the user's MCP servers too.
+    #[must_use]
+    pub fn with_servers(mut self, servers: Arc<Servers>) -> Self {
+        self.defs.extend([mcp::SCHEMA, mcp::CALL]);
+        self.servers = Some(servers);
+        self
     }
 
     /// The tools of a subagent of `session`. What it has read counts for it alone, so it changes no file blindly.
     #[must_use]
     pub fn for_subagent(project: &Project, clock: Arc<dyn Clock>, session: Arc<Session>) -> Self {
         Self {
-            defs: &SUBAGENT_DEFS,
+            defs: SUBAGENT_DEFS.to_vec(),
             is_subagent: true,
             ..Self::new(project, clock, session)
         }
@@ -132,7 +144,7 @@ impl Tools {
 
 impl ToolRunner for Tools {
     fn defs(&self) -> &[ToolDef] {
-        self.defs
+        &self.defs
     }
 
     fn prepare<'a>(&'a self, call: &'a ToolCall, stops: Stops<'a>) -> PrepareFuture<'a> {
@@ -169,12 +181,20 @@ impl ToolRunner for Tools {
                 "save_memory" => memory::prepare(&self.memory[0], args),
                 "write_todos" => todo::prepare_write(&self.session, args),
                 "complete_todos" => todo::prepare_complete(&self.session, args),
-                "list_plugins" => skill::prepare_list(&self.skills, args),
+                "list_plugins" => skill::prepare_list(&self.skills, self.servers.as_ref(), args),
                 "load_skill" => {
                     let session = (!self.is_subagent).then_some(&self.session);
                     skill::prepare_load(&self.skills, session, args)
                 }
-                _ => failed("", ToolError::UnknownTool),
+                name => match &self.servers {
+                    Some(servers) if name == mcp::SCHEMA.name => {
+                        mcp::prepare_schema(self, servers, args, stop)
+                    }
+                    Some(servers) if name == mcp::CALL.name => {
+                        mcp::prepare_call(self, servers, args, stop)
+                    }
+                    _ => failed("", ToolError::UnknownTool),
+                },
             }
         })
     }

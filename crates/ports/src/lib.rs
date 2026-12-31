@@ -6,6 +6,7 @@ mod context;
 mod credentials;
 mod error;
 mod ledger;
+mod mcp_secrets;
 mod models;
 mod settings;
 mod tools;
@@ -16,6 +17,7 @@ pub use context::{Context, FoldRequest};
 pub use credentials::{CredentialSource, Credentials, KeyFuture};
 pub use error::{ContextError, LedgerError, ModelError, NotSaved};
 pub use ledger::Ledger;
+pub use mcp_secrets::McpSecrets;
 pub use models::{FrameStream, ModelCall, Models};
 pub use settings::Settings;
 pub use tools::{

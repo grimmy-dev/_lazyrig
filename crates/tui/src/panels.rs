@@ -8,7 +8,7 @@ use lazyrig_core::{
     usage::{ModelUse, Report},
 };
 
-use crate::protocol::{ModelInfo, SessionRow, SkillRow};
+use crate::protocol::{ModelInfo, ServerRow, SessionRow, SkillRow};
 
 /// Most chars shown of a session's title.
 const TITLE_MAX: usize = 60;
@@ -118,6 +118,34 @@ pub fn skills(rows: &[SkillRow]) -> Vec<String> {
         )
     };
     rows.iter().map(row).collect()
+}
+
+/// The MCP servers, and under each one what is wrong with it.
+#[must_use]
+pub fn mcp(rows: &[ServerRow]) -> Vec<String> {
+    if rows.is_empty() {
+        return vec!["no MCP servers, declare one under mcps in init.lua".to_owned()];
+    }
+    let mut lines = Vec::new();
+    for row in rows {
+        let state = match (row.is_running, row.problem.is_empty()) {
+            (true, _) => "running",
+            (false, true) => "starts when it is used",
+            (false, false) => "failed",
+        };
+        let tools = row.tools.map(|count| format!(" · tools: {count}"));
+        lines.push(format!(
+            "{} · {state}{}",
+            row.name,
+            tools.unwrap_or_default()
+        ));
+        lines.extend(
+            row.problem
+                .iter()
+                .map(|line| format!("  {}", one_line(line))),
+        );
+    }
+    lines
 }
 
 /// The settings, with their values in one column.

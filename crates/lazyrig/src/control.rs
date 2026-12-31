@@ -32,8 +32,10 @@ pub(crate) async fn run(
             Command::Ask(question) => ask::answer(&host, &mut open, question),
         }
     }
-    open.agent.close().await?;
-    Ok(open.session)
+    let closed = open.agent.close().await;
+    // Also after a crash of the agent: no server may outlive the run.
+    host.servers.stop_all().await;
+    closed.map(|()| open.session)
 }
 
 /// Open another session, then close the one of now. When the other cannot be opened nothing changes.

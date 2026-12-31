@@ -4,6 +4,7 @@
 pub mod event;
 pub mod id;
 pub mod ledger;
+pub mod mcp;
 pub mod mention;
 pub mod prompt;
 pub mod provider;

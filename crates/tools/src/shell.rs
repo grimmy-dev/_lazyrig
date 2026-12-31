@@ -17,8 +17,8 @@ use lazyrig_core::{
     time::{Expiry, WatchKind},
 };
 use lazyrig_ports::{Background, Clock, PreparedCall, Stops, ToolOutput, Watch};
+use lazyrig_process::{Group, Signal};
 use lazyrig_store::Session;
-use rustix::process::{Pid, Signal, kill_process_group};
 use serde::Deserialize;
 use tokio::{
     io::AsyncReadExt,
@@ -342,37 +342,13 @@ fn end_line(status: ExitStatus) -> String {
     }
 }
 
-/// Every process of one command. Dropped, it kills them all, so none outlives the call.
-struct Group(Option<Pid>);
-
-impl Group {
-    /// The group of a child that leads its own.
-    fn of(child: &Child) -> Self {
-        let id = child.id().and_then(|id| i32::try_from(id).ok());
-        Self(id.and_then(Pid::from_raw))
-    }
-
-    fn signal(&self, signal: Signal) {
-        if let Some(group) = self.0 {
-            // Fails when all of them are gone, and that is the goal.
-            let _ = kill_process_group(group, signal);
-        }
-    }
-}
-
-impl Drop for Group {
-    fn drop(&mut self) {
-        self.signal(Signal::KILL);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
 
     use lazyrig_core::time::{Budget, Timeouts};
     use lazyrig_ticker::Ticker;
-    use rustix::process::test_kill_process;
+    use rustix::process::{Pid, test_kill_process};
     use tempfile::TempDir;
     use tokio::time::sleep;
 

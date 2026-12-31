@@ -52,6 +52,8 @@ pub enum Ask {
     Skills(Reply<Vec<SkillRow>>),
     /// Load the skill with this name. False when there is none.
     LoadSkill(Box<str>, Reply<bool>),
+    /// The MCP servers of the user.
+    Mcp(Reply<Vec<ServerRow>>),
     /// The settings that count, as key and value.
     Config(Reply<Vec<(String, String)>>),
 }
@@ -87,6 +89,19 @@ pub struct SkillRow {
     pub about: Box<str>,
     /// This session has it.
     pub is_loaded: bool,
+}
+
+/// One MCP server in a list.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ServerRow {
+    /// Its name.
+    pub name: Box<str>,
+    /// Its process runs.
+    pub is_running: bool,
+    /// How many tools it has, once it was asked.
+    pub tools: Option<usize>,
+    /// Why its last start failed, then the last lines that it wrote.
+    pub problem: Vec<Box<str>>,
 }
 
 /// A session that was opened. The one before is gone, and so are its events.

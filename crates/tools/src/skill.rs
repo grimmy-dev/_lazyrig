@@ -3,12 +3,13 @@
 use std::{fmt::Write, sync::Arc};
 
 use lazyrig_core::prompt::ToolDef;
+use lazyrig_mcp::Servers;
 use lazyrig_ports::PreparedCall;
 use lazyrig_skills::Skills;
 use lazyrig_store::Session;
 use serde::Deserialize;
 
-use crate::{blocking, error::ToolError, failed, output, printable};
+use crate::{blocking, error::ToolError, failed, mcp, output, printable};
 
 /// What the model sees.
 pub(crate) const LOAD: ToolDef = ToolDef {
@@ -21,9 +22,9 @@ pub(crate) const LOAD: ToolDef = ToolDef {
 /// What the model sees.
 pub(crate) const LIST: ToolDef = ToolDef {
     name: "list_plugins",
-    description: "List what the user has added: skills, with what each is for. Look here when the user names a skill, \
+    description: "List what the user has added: skills, with what each is for, or mcp, the servers with more tools. Look here when the user names a skill, \
                   or before a kind of work that can have its own way to be done, such as a review or a plan.",
-    params: r#"{"type":"object","properties":{"what":{"type":"string","enum":["skills"]}},"required":["what"]}"#,
+    params: r#"{"type":"object","properties":{"what":{"type":"string","enum":["skills","mcp"]}},"required":["what"]}"#,
 };
 
 /// Arguments of [`LOAD`].
@@ -35,7 +36,6 @@ struct Load {
 /// Arguments of [`LIST`].
 #[derive(Deserialize)]
 struct List {
-    #[expect(dead_code, reason = "checked by its type, there is one kind only")]
     what: What,
 }
 
@@ -43,6 +43,7 @@ struct List {
 #[serde(rename_all = "lowercase")]
 enum What {
     Skills,
+    Mcp,
 }
 
 /// Checks a call. It needs no yes: the user put the skill there. With a `session` it stays loaded in it.
@@ -76,9 +77,22 @@ pub(crate) fn prepare_load<'a>(
 }
 
 /// Checks a call.
-pub(crate) fn prepare_list<'a>(skills: &Skills, args: &str) -> PreparedCall<'a> {
-    if let Err(err) = serde_json::from_str::<List>(args) {
-        return failed("", err.into());
+pub(crate) fn prepare_list<'a>(
+    skills: &Skills,
+    servers: Option<&Arc<Servers>>,
+    args: &str,
+) -> PreparedCall<'a> {
+    match serde_json::from_str::<List>(args) {
+        Err(err) => return failed("", err.into()),
+        Ok(List { what: What::Skills }) => {}
+        Ok(List { what: What::Mcp }) => {
+            let text = mcp::list(servers);
+            return PreparedCall {
+                label: "mcp".into(),
+                ask: None,
+                run: Box::pin(async move { output(Ok(text.into())) }),
+            };
+        }
     }
     let skills = skills.clone();
     PreparedCall {

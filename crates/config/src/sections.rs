@@ -2,7 +2,10 @@
 
 use std::ops::RangeInclusive;
 
-use lazyrig_core::provider::{Dialect, EntityParams, Generation, ProviderName, ProviderRecord};
+use lazyrig_core::{
+    mcp::{McpServer, is_server_name},
+    provider::{Dialect, EntityParams, Generation, ProviderName, ProviderRecord},
+};
 use mlua::{Table, Value};
 use url::{Host, Url};
 
@@ -13,7 +16,9 @@ const MODEL_ID_MAX: usize = 128;
 /// Longest key or model shown in a warning, in chars.
 const SHOWN_MAX: usize = 64;
 /// Keys of the file.
-const KEYS: [&str; 3] = ["limits", "model", "providers"];
+const KEYS: [&str; 4] = ["limits", "mcps", "model", "providers"];
+/// Keys of one MCP server.
+const SERVER_KEYS: [&str; 4] = ["cmd", "env", "name", "secrets"];
 /// Keys of one provider block.
 const PROVIDER_KEYS: [&str; 2] = ["base_url", "dialect"];
 
@@ -54,6 +59,7 @@ pub(crate) struct Sections {
     pub providers: Vec<ProviderRecord>,
     pub defaults: Defaults,
     pub limits: Limits,
+    pub servers: Vec<McpServer>,
     /// The file sets `model`, good or bad.
     pub has_model: bool,
 }
@@ -76,10 +82,12 @@ pub(crate) fn read(env: &Table, warnings: &mut Vec<String>) -> mlua::Result<Sect
         },
     };
     let limits = limits(env, &mut warn)?;
+    let servers = servers(env, &mut warn)?;
     Ok(Sections {
         providers,
         defaults,
         limits,
+        servers,
         has_model,
     })
 }
@@ -165,6 +173,100 @@ fn record(key: &Value, block: &Table) -> Result<ProviderRecord, String> {
         name,
         dialect,
         base_url,
+    })
+}
+
+/// The `mcps` list, in the order of the user. A bad entry is skipped whole: half a server would run something else.
+fn servers(env: &Table, warn: &mut impl FnMut(String)) -> mlua::Result<Vec<McpServer>> {
+    let list = match env.raw_get("mcps")? {
+        Value::Nil => return Ok(Vec::new()),
+        Value::Table(list) => list,
+        other => {
+            warn(format!("mcps: expected a list, got {}", other.type_name()));
+            return Ok(Vec::new());
+        }
+    };
+    if !is_list(&list) {
+        warn("mcps: expected a list, write { { name = ... }, ... } with no keys".to_owned());
+        return Ok(Vec::new());
+    }
+    let mut servers: Vec<McpServer> = Vec::new();
+    for (i, entry) in list.sequence_values::<Value>().enumerate() {
+        let path = format!("mcps[{}]", i + 1);
+        let Value::Table(entry) = entry? else {
+            warn(format!("{path}: expected a table"));
+            continue;
+        };
+        unknown_keys(&entry, &format!("{path}."), &SERVER_KEYS, warn)?;
+        match server(&entry) {
+            Err(why) => warn(format!("{path}{why}")),
+            Ok(server) if servers.iter().any(|known| known.name == server.name) => {
+                warn(format!("{path}.name: {} is declared already", server.name));
+            }
+            Ok(server) => servers.push(server),
+        }
+    }
+    Ok(servers)
+}
+
+/// Whether `table` has numbered entries only. Lua would skip the others without a word.
+fn is_list(table: &Table) -> bool {
+    table.pairs::<Value, Value>().count() == table.raw_len()
+}
+
+/// One MCP server. The error continues the entry's key path and holds no value: it can be a secret by mistake.
+fn server(entry: &Table) -> Result<McpServer, String> {
+    let field = |name: &str| entry.raw_get::<Value>(name).unwrap_or(Value::Nil);
+    let name = text(&field("name")).map_err(|why| format!(".name: {why}"))?;
+    if !is_server_name(&name) {
+        return Err(".name: must be 1-64 of a-z, 0-9, _ and -".to_owned());
+    }
+    let cmd = text(&field("cmd")).map_err(|why| format!(".cmd: {why}"))?;
+    let cmd: Box<[Box<str>]> = cmd.split_whitespace().map(Into::into).collect();
+    if cmd.is_empty() {
+        return Err(".cmd: is empty".to_owned());
+    }
+
+    let is_env = |name: &str| {
+        !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    let mut env = Vec::new();
+    match field("env") {
+        Value::Nil => {}
+        Value::Table(table) => {
+            for pair in table.pairs::<Value, Value>() {
+                let (key, value) = pair.map_err(|_| ".env: cannot be read".to_owned())?;
+                let name = text(&key).ok().filter(|name| is_env(name));
+                let name = name.ok_or(".env: a name must be of A-Z, a-z, 0-9 and _")?;
+                let value = text(&value).map_err(|why| format!(".env.{name}: {why}"))?;
+                env.push((name.into(), value.into()));
+            }
+        }
+        _ => return Err(".env: expected a table".to_owned()),
+    }
+    // Lua gives them in no fixed order.
+    env.sort_unstable();
+
+    let mut secrets = Vec::new();
+    match field("secrets") {
+        Value::Nil => {}
+        Value::Table(table) if is_list(&table) => {
+            for name in table.sequence_values::<Value>() {
+                let name = name.ok().and_then(|name| text(&name).ok());
+                let name = name.filter(|name| is_env(name));
+                let name = name.ok_or(".secrets: expected names of A-Z, a-z, 0-9 and _")?;
+                secrets.push(name.into());
+            }
+        }
+        _ => return Err(".secrets: expected a list of names".to_owned()),
+    }
+    Ok(McpServer {
+        name: name.into(),
+        cmd,
+        env,
+        secrets,
     })
 }
 

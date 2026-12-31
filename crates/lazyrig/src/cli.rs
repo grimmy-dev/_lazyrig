@@ -42,6 +42,21 @@ pub(crate) enum Command {
     /// Manage providers.
     #[command(subcommand)]
     Provider(ProviderCommand),
+    /// Manage MCP servers.
+    #[command(subcommand)]
+    Mcp(McpCommand),
+}
+
+/// What to do with an MCP server.
+#[derive(clap::Subcommand)]
+pub(crate) enum McpCommand {
+    /// Save a secret of a server in the OS keyring. Asks for it, or reads it from a pipe.
+    Key {
+        /// Server name from init.lua.
+        server: String,
+        /// Name of the environment value, from its `secrets`.
+        env: String,
+    },
 }
 
 /// What to do with a provider.

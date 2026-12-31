@@ -69,6 +69,14 @@ pub(crate) enum ToolError {
     OnlyUser,
     #[error("the skill does not work: {0}")]
     Skill(#[from] lazyrig_skills::SkillError),
+    #[error("the target must be server:tool, such as github:get_issue")]
+    BadTarget,
+    #[error("the server has no such tool, get_mcp_schema shows its tools")]
+    NoSuchMcpTool,
+    #[error("the server gave no answer in time")]
+    McpTime,
+    #[error("the MCP server failed: {0}")]
+    Mcp(#[from] lazyrig_mcp::McpError),
     #[error("the session cannot be read")]
     Session(#[from] lazyrig_store::StoreError),
     #[error("the user stopped it")]

@@ -30,10 +30,11 @@ pub(crate) fn dir(project: &Project) -> PathBuf {
 /// Fails when the file cannot be made. The run can go on without a log.
 pub(crate) fn init(project: &Project, debug: bool) -> anyhow::Result<()> {
     let file = open(&dir(project))?;
+    // The MCP library can quote what a server sent.
     let level = if debug {
-        "warn,lazyrig=debug"
+        "warn,rmcp=off,lazyrig=debug"
     } else {
-        "warn,lazyrig=info"
+        "warn,rmcp=off,lazyrig=info"
     };
     let asked = env::var(LEVEL_VAR).ok().map(EnvFilter::try_new);
     let bad = matches!(asked, Some(Err(_)));

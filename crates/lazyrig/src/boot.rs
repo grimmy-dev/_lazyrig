@@ -9,6 +9,7 @@ use lazyrig_config::{Config, Defaults, INIT_FILE};
 use lazyrig_context::SessionContext;
 use lazyrig_core::{prompt::Retry, provider::EntityParams, scope::Scope, time::Timeouts};
 use lazyrig_disk::paths::{self, Project};
+use lazyrig_mcp::Servers;
 use lazyrig_ports::{Clock, Settings};
 use lazyrig_providers::Client;
 use lazyrig_skills::Skills;
@@ -32,6 +33,8 @@ pub(crate) struct Host {
     pub store: Store,
     /// The skill files. What a session has loaded is in its [`Session`].
     pub skills: Skills,
+    /// The MCP servers. They outlive a session, so a change of session does not start them again.
+    pub servers: Arc<Servers>,
     /// What a session starts on.
     params: EntityParams,
     root: CancellationToken,
@@ -84,7 +87,8 @@ pub(crate) async fn boot(
     };
 
     let config_done = started.elapsed();
-    let client = Client::new(Arc::new(Auth::new()), Retry::default())?;
+    let auth = Arc::new(Auth::new());
+    let client = Client::new(Arc::clone(&auth) as _, Retry::default())?;
     let client_done = started.elapsed();
     let store = Store::open(project)?;
     let skills = Skills::at(&project.home);
@@ -104,7 +108,10 @@ pub(crate) async fn boot(
         ?ready,
         "start"
     );
+    let clock = Arc::new(Ticker::new(Timeouts::default));
+    let servers = Servers::new(config.servers().to_vec(), auth, clock, project.dir.clone());
     Ok(Host {
+        servers,
         project: project.clone(),
         config: Arc::new(config),
         client: Arc::new(client),
@@ -138,12 +145,18 @@ impl Host {
 
         // Each session has its own clock and tools: nothing of one can end up in the next.
         let clock: Arc<dyn Clock> = Arc::new(Ticker::new(Timeouts::default));
-        let tools = Tools::new(&self.project, Arc::clone(&clock), Arc::clone(&session));
+        let mut tools = Tools::new(&self.project, Arc::clone(&clock), Arc::clone(&session));
+        // With no server its two tools would only cost tokens.
+        let servers = (!self.config.servers().is_empty()).then(|| Arc::clone(&self.servers));
+        if let Some(servers) = &servers {
+            tools = tools.with_servers(Arc::clone(servers));
+        }
         let limit = self.config.limits().auto_compaction_limit;
         let children = Subagents {
             project: self.project.clone(),
             session: Arc::clone(&session),
             clock: Arc::clone(&clock),
+            servers,
             limit,
         };
         let adapters = Adapters {
@@ -277,7 +290,10 @@ mod tests {
         let client = Client::new(Arc::new(OneKey), Retry::default()).unwrap();
         let root = CancellationToken::new();
         let store = Store::open(&project).unwrap();
+        let clock = Arc::new(Ticker::new(Timeouts::default));
+        let secrets = Arc::new(Auth::new());
         let host = Host {
+            servers: Servers::new(Vec::new(), secrets, clock, project.dir.clone()),
             skills: Skills::at(&project.home),
             project,
             config: Arc::new(config),

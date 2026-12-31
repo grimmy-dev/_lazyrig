@@ -36,6 +36,8 @@ pub enum Slash {
     Model,
     /// List the skills.
     Skills,
+    /// List the MCP servers.
+    Mcp,
     /// Show the settings.
     Config,
     /// End the session.
@@ -56,7 +58,7 @@ pub struct SlashDef {
 }
 
 /// Every command, in the order the user sees them.
-pub const COMMANDS: [SlashDef; 12] = [
+pub const COMMANDS: [SlashDef; 13] = [
     def("help", "", "show the commands", Slash::Help),
     def("clear", "", "start a new session", Slash::Clear),
     def(
@@ -96,6 +98,12 @@ pub const COMMANDS: [SlashDef; 12] = [
         "",
         "list the skills, /<name> loads one",
         Slash::Skills,
+    ),
+    def(
+        "mcp",
+        "",
+        "list the MCP servers and what is wrong with them",
+        Slash::Mcp,
     ),
     def("config", "", "show the settings", Slash::Config),
     def("exit", "", "end the session", Slash::Exit),

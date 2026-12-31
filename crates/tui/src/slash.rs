@@ -128,6 +128,7 @@ async fn answer(
             panels::model(&ask(commands, set).await?)
         }
         Slash::Skills => panels::skills(&ask(commands, Ask::Skills).await?),
+        Slash::Mcp => panels::mcp(&ask(commands, Ask::Mcp).await?),
         Slash::Config => panels::config(&ask(commands, Ask::Config).await?),
     };
     Ok(Outcome::Show(lines))

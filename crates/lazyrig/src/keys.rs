@@ -28,7 +28,7 @@ pub(crate) async fn set(
     home: &Path,
     name: &ProviderName,
     tries: u8,
-    read: fn(&ProviderName) -> io::Result<String>,
+    read: fn(&str) -> io::Result<String>,
 ) -> anyhow::Result<()> {
     let providers = boot::config(home, None)?.providers();
     let Some(provider) = providers.iter().find(|record| record.name == *name) else {
@@ -40,7 +40,7 @@ pub(crate) async fn set(
     let mut left = tries;
     let key = loop {
         left = left.saturating_sub(1);
-        let input = read(name).context("cannot read the key")?;
+        let input = read(&format!("key for {name}")).context("cannot read the key")?;
         match accepted(&client, provider, input).await {
             Ok(key) => break key,
             Err(e) if left > 0 => eprintln!("  {e:#}"),
@@ -68,10 +68,10 @@ async fn accepted(
     Ok(key)
 }
 
-/// One line: typed with no echo on a terminal, else from the pipe.
-pub(crate) fn typed_or_piped(name: &ProviderName) -> io::Result<String> {
+/// The value for `what`: typed with no echo on a terminal, else from the pipe.
+pub(crate) fn typed_or_piped(what: &str) -> io::Result<String> {
     if io::stdin().is_terminal() {
-        return typed(name);
+        return typed(what);
     }
     let mut line = String::new();
     io::stdin().read_line(&mut line)?;
@@ -79,6 +79,6 @@ pub(crate) fn typed_or_piped(name: &ProviderName) -> io::Result<String> {
 }
 
 /// One line from the terminal with no echo, whatever stdin is.
-pub(crate) fn typed(name: &ProviderName) -> io::Result<String> {
-    rpassword::prompt_password(format!("key for {name}: "))
+pub(crate) fn typed(what: &str) -> io::Result<String> {
+    rpassword::prompt_password(format!("{what}: "))
 }

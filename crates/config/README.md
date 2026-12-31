@@ -22,6 +22,19 @@ model = "gemini/gemini-3.1-flash-lite"
 | `model` | `"<provider>/<model id>"`, split at the first `/`; the provider must be declared |
 | `limits.auto_compaction_limit` | tokens of talk before old turns drop to one line each, 10000 to 2000000; `150000` when not set |
 
+An MCP server is one line in `mcps`:
+
+```lua
+mcps = {
+  { name = "github", cmd = "npx -y some-server@1.2.3", env = { TOOLSETS = "issues" }, secrets = { "GITHUB_TOKEN" } },
+}
+```
+
+- It runs with your rights, so read what you declare, and name an exact version.
+- `cmd` is split at spaces, and no shell reads it, so quotes and `$NAME` do nothing.
+- `secrets` holds names only. `lazyrig mcp key github GITHUB_TOKEN` asks for the value and saves it in the keyring.
+- A server in a project folder is not read, because a cloned repository could bring its own.
+
 lazyrig does not know a model's window yet. For one under 200k, set the limit to about three quarters of it.
 
 Keys never go in this file.
@@ -74,6 +87,7 @@ it was.
 | bad provider block | that block is skipped, one warning with the key path |
 | bad `model` | no model is set, one warning |
 | bad limit | the default counts, one warning |
+| bad server | that one is skipped, one warning without its values |
 | unknown key | one warning |
 | `init.lua` unreadable or not UTF-8 | `Config::load` fails |
 | `permissions.lua` broken | it allows nothing, one warning; a bad line alone is skipped |

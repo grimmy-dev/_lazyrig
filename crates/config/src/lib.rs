@@ -13,7 +13,10 @@ use std::{
     sync::Arc,
 };
 
-use lazyrig_core::provider::{EntityParams, ProviderRecord};
+use lazyrig_core::{
+    mcp::McpServer,
+    provider::{EntityParams, ProviderRecord},
+};
 use lazyrig_disk::paths::Project;
 use lazyrig_ports::{NotSaved, Settings};
 
@@ -45,6 +48,7 @@ pub struct Config {
     providers: Arc<[ProviderRecord]>,
     defaults: Defaults,
     limits: Limits,
+    servers: Vec<McpServer>,
     system: Arc<str>,
     /// The folders of kept facts. `None` without a project.
     memory: Option<[PathBuf; 2]>,
@@ -83,6 +87,7 @@ impl Config {
             providers: sections.providers.into(),
             defaults: sections.defaults,
             limits: sections.limits,
+            servers: sections.servers,
             system: Arc::default(),
             memory: None,
             permissions: None,
@@ -100,6 +105,12 @@ impl Config {
     #[must_use]
     pub fn limits(&self) -> Limits {
         self.limits
+    }
+
+    /// The declared MCP servers.
+    #[must_use]
+    pub fn servers(&self) -> &[McpServer] {
+        &self.servers
     }
 
     /// The model that `text` names, as `provider/model-id`, with the default knobs.
@@ -131,6 +142,12 @@ impl Config {
             let value = format!("{}  {}", record.dialect, record.base_url);
             (format!("providers.{}", record.name), value)
         }));
+        // Only the program: an argument can be a secret by mistake.
+        let program = |server: &McpServer| {
+            let key = format!("mcps {}", server.name);
+            (key, server.cmd[0].to_string())
+        };
+        rows.extend(self.servers.iter().map(program));
         rows
     }
 
@@ -207,6 +224,33 @@ mod tests {
         for bad in ["", "p", "p/", "q/a", "p/a b"] {
             assert!(config.model(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_bad_server_is_skipped_whole_and_no_value_is_shown() {
+        let config = Config::parse(
+            "mcps = {
+               { name = 'git', cmd = 'npx  -y pkg@1.2.3', env = { B = '2', A = '1' }, secrets = { 'TOKEN' } },
+               { name = 'git', cmd = 'x' },
+               { name = 'Bad Name', cmd = 'x' },
+               { name = 'empty', cmd = ' ' },
+               { name = 'env', cmd = 'x', env = { ['A B'] = 'k-4417' } },
+               { name = 'secret', cmd = 'x', secrets = { 'k-4417' } },
+               { name = 'keys', cmd = 'x', secrets = { TOKEN = true } },
+             }",
+        );
+        let want = McpServer {
+            name: "git".into(),
+            cmd: ["npx", "-y", "pkg@1.2.3"].map(Into::into).into(),
+            env: vec![("A".into(), "1".into()), ("B".into(), "2".into())],
+            secrets: vec!["TOKEN".into()],
+        };
+        assert_eq!(config.servers(), [want]);
+        let warnings = config.warnings();
+        assert_eq!(warnings.len(), 6, "{warnings:?}");
+        assert!(!warnings.concat().contains("k-4417"), "{warnings:?}");
+        let config = Config::parse("mcps = { git = { name = 'git', cmd = 'x' } }");
+        assert_eq!((config.servers().len(), config.warnings().len()), (0, 1));
     }
 
     #[test]
