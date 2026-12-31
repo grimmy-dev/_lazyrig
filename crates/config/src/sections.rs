@@ -20,7 +20,7 @@ const PROVIDER_KEYS: [&str; 2] = ["base_url", "dialect"];
 /// Keys of `limits`.
 const LIMIT_KEYS: [&str; 1] = ["auto_compaction_limit"];
 /// Allowed values of `auto_compaction_limit`.
-const COMPACTION_RANGE: RangeInclusive<u32> = 10_000..=2_000_000;
+pub(crate) const COMPACTION_RANGE: RangeInclusive<u32> = 10_000..=2_000_000;
 
 /// How much a session may use.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -67,7 +67,7 @@ pub(crate) fn read(env: &Table, warnings: &mut Vec<String>) -> mlua::Result<Sect
     let has_model = !model_value.is_nil();
     let defaults = match model_value {
         Value::Nil => Defaults::Unset,
-        value => match model(&value, &providers) {
+        value => match text(&value).and_then(|text| model(&text, &providers)) {
             Ok(params) => Defaults::Ready(params),
             Err(why) => {
                 warn(format!("model: {why}"));
@@ -192,8 +192,7 @@ pub(crate) fn base_url(text: &str) -> Result<Box<str>, &'static str> {
 }
 
 /// `provider/model-id`, split at the first `/`: the id can hold more of them.
-fn model(value: &Value, providers: &[ProviderRecord]) -> Result<EntityParams, String> {
-    let text = text(value)?;
+pub(crate) fn model(text: &str, providers: &[ProviderRecord]) -> Result<EntityParams, String> {
     let (name, id) = text
         .split_once('/')
         .ok_or("expected \"provider/model-id\"")?;
@@ -201,7 +200,7 @@ fn model(value: &Value, providers: &[ProviderRecord]) -> Result<EntityParams, St
     let record = providers
         .iter()
         .find(|record| record.name.as_str() == name)
-        .ok_or_else(|| format!("{} names no declared provider", quoted(&text)))?;
+        .ok_or_else(|| format!("{} names no declared provider", quoted(text)))?;
     Ok(EntityParams {
         provider: record.name.clone(),
         model: id.into(),

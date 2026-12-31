@@ -333,6 +333,7 @@ async fn a_background_job_reports_its_end_and_can_be_stopped() {
         failed,
         [("serve", false), ("stop_task", true), ("stop_task", false)]
     );
+    assert!(agent.running().is_empty());
     // The one who stopped it knows, so its end is no news.
     assert!(
         !kinds
@@ -349,6 +350,46 @@ async fn a_background_job_reports_its_end_and_can_be_stopped() {
         "{}",
         lines[5]
     );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_user_can_stop_a_job_and_change_the_model_between_turns() {
+    let says = |text: &str| {
+        vec![
+            Ok(Frame::Text(text.into())),
+            Ok(Frame::Usage(UsageDelta {
+                input: 1,
+                ..UsageDelta::default()
+            })),
+            Ok(Frame::Done(StopReason::End)),
+        ]
+    };
+    // One more than the turns that may start by themselves.
+    let mut scripts = vec![call_step("", &["idle"; 11])];
+    scripts.extend((0..12).map(|_| says("ok")));
+    let (rig, mut events, setup, ledger) = fakes::setup(scripts, false);
+    let mut params = setup.params.clone();
+    let agent = Agent::start_session(rig, setup, &CancellationToken::new());
+    agent.send("one".to_owned()).unwrap();
+    turn(&mut events).await;
+
+    params.model = "other".into();
+    agent.set_params(params);
+    assert!(!agent.stop_task("t0000009".parse().unwrap()));
+    for job in agent.running() {
+        assert!(agent.stop_task(job.id));
+        let end = tokio::time::timeout(std::time::Duration::from_secs(5), turn(&mut events));
+        end.await.expect("the model hears of each stop");
+        let lines = ledger.contents();
+        let told = format!("[landed] {} shell stopped", job.id);
+        assert_eq!(lines[lines.len() - 2], told);
+    }
+
+    assert!(agent.running().is_empty());
+    let lines = ledger.lines.lock().unwrap().clone();
+    let models = [1, 3].map(|i| lines[i].usage.clone().unwrap().model);
+    assert_eq!(models.map(|m| m.to_string()), ["gemini-test", "other"]);
     agent.close().await.unwrap();
 }
 

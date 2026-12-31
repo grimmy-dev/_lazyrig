@@ -1,5 +1,6 @@
 //! lazyrig: a lazy, minimal multi-agent harness. This file only wires and picks the exit code.
 
+mod ask;
 mod boot;
 mod cli;
 mod control;
@@ -17,11 +18,11 @@ use std::{
     time::Instant,
 };
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use clap::Parser;
 use cli::{Cli, Command, KeyCommand, ProviderCommand};
 use lazyrig_disk::paths::{self, Project};
-use lazyrig_store::SessionId;
+use lazyrig_store::{SessionId, StoreError};
 use lazyrig_tui::plain;
 use tokio::{runtime::Runtime, sync::mpsc};
 use tokio_util::sync::CancellationToken;
@@ -126,24 +127,26 @@ async fn chat(
     started: Instant,
 ) -> u8 {
     let root = CancellationToken::new();
-    let boot::Booted {
-        agent,
-        events,
-        header,
-        session,
-    } = match boot::boot(project, resume, &root, started).await {
-        Ok(booted) => booted,
+    let host = match boot::boot(project, &root, started).await {
+        Ok(host) => host,
         Err(e) => return refuse(&e, 2),
     };
+    let (open, opened) = match host.open(resume) {
+        Ok(opened) => opened,
+        Err(e @ StoreError::NotFound(_)) => {
+            return refuse(&anyhow!("{e}. `lazyrig -r` lists them"), 2);
+        }
+        Err(e) => return refuse(&e.into(), 2),
+    };
     let (commands, commands_rx) = mpsc::channel(COMMANDS);
-    let control = tokio::spawn(control::run(agent, commands_rx));
+    let control = tokio::spawn(control::run(host, open, commands_rx));
 
     // `commands` moves in; its drop on return is what ends the control loop.
-    options.header = header;
-    let end = plain::run(&options, commands, events).await;
+    options.header = opened.header;
+    let end = plain::run(&options, commands, opened.events).await;
 
-    match control.await {
-        Ok(Ok(())) => {}
+    let session = match control.await {
+        Ok(Ok(session)) => session,
         Ok(Err(e)) => {
             tracing::error!(%e, "agent failed");
             return CRASHED;
@@ -152,7 +155,7 @@ async fn chat(
             tracing::error!(%e, "control task failed");
             return CRASHED;
         }
-    }
+    };
 
     // An empty session is gone after the close.
     match session.is_empty() {

@@ -148,7 +148,10 @@ impl SessionContext {
         let Some(turn) = self.turns.last_mut() else {
             return;
         };
-        let mut content = line.content;
+        let mut content = match line.role {
+            Role::User => shorten(line.content, line.conv, self.limit / 4 * TOKEN_BYTES),
+            Role::Assistant => line.content,
+        };
         if let Some(digest) = line.digest {
             first_line(&digest, DIGEST_MAX).clone_into(&mut turn.row);
             // As the model wrote it: a history with no digests teaches it to leave them out.
@@ -345,6 +348,29 @@ fn fold_line(fold: &ArchiveFold) -> String {
     format!("\n{}…{} {line}", fold.first, fold.upto)
 }
 
+/// A message over `max` bytes as its start and its end, with the call that reads what is between. The store keeps
+/// all of it.
+fn shorten(text: String, id: ConvId, max: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let half = max / 2;
+    let start = &text[..text.floor_char_boundary(half)];
+    let end = &text[text.ceil_char_boundary(text.len() - half)..];
+    // At a line break, unless that costs too much: a line can be very long.
+    let long = |part: &&str| part.len() > half / 2;
+    let start_lines = start.rsplit_once('\n').map(|(lines, _)| lines);
+    let start = start_lines.filter(long).unwrap_or(start);
+    let end_lines = end.split_once('\n').map(|(_, lines)| lines);
+    let end = end_lines.filter(long).unwrap_or(end);
+    let gone = text.len() - start.len() - end.len();
+    // `recall` shows the id on line 1. This is the last line of the start again, so nothing is missed.
+    let line = start.lines().count() + 1;
+    format!(
+        "{start}\n(… {gone} bytes of this message are left out here. They are in no file, read them with recall id={id} offset={line} …)\n{end}"
+    )
+}
+
 /// The first line of `text`, at most `max` bytes.
 fn first_line(text: &str, max: usize) -> &str {
     let line = text.trim().lines().next().unwrap_or_default();
@@ -527,6 +553,29 @@ mod tests {
         ctx.build(&[], "").unwrap();
         // One part each, so no old plan or file is left.
         assert_eq!(texts(&ctx), ["1", "ok", "2", "ok", "3"]);
+    }
+
+    #[test]
+    fn a_long_message_is_sent_as_its_start_and_end() {
+        let (_home, session) = session();
+        let mut ctx = SessionContext::new(Arc::clone(&session), 1000);
+        let lines: Vec<String> = (0..500).map(|n| format!("é {n}")).collect();
+        ask(&session, &lines.join("\n"));
+        reply(&session, &"a".repeat(1500), None);
+        ask(&session, &"é".repeat(2000));
+        ctx.build(&[], "").unwrap();
+
+        let sent = texts(&ctx);
+        let got: Vec<&str> = sent[0].lines().collect();
+        let note = got.iter().position(|line| line.starts_with("(…")).unwrap();
+        assert!(sent[0].len() < 1150, "{}", sent[0].len());
+        assert_eq!(got[..note], lines[..note]);
+        assert_eq!(got[note + 1..], lines[500 - (got.len() - note - 1)..]);
+        let call = format!("recall id=c0000000 offset={} …)", note + 1);
+        assert!(got[note].ends_with(&call), "{}", got[note]);
+        // Only what the user sends is cut, and one long line too.
+        assert_eq!(sent[1].len(), 1500);
+        assert!(sent[2].len() < 1150 && sent[2].contains("recall id=c0000001"));
     }
 
     #[test]

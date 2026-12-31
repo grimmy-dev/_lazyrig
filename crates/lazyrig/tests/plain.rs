@@ -136,6 +136,49 @@ fn a_session_can_be_listed_and_opened_again() {
     assert_eq!(list, format!("{id}  just now  first question\n"));
 }
 
+// Without a keyring each message is saved and then fails, which is all that a switch needs.
+#[cfg(target_os = "linux")]
+#[test]
+fn one_run_can_leave_a_session_and_come_back_to_it() {
+    let home = home(
+        "providers.p = { dialect = 'chat-completions', base_url = 'https://p.invalid' }\nmodel = 'p/m1'",
+    );
+    let script = "/clear\nfirst\n/rename my  work\n/model p/m2 high\n/model q/x\n/clear\nsecond\n/sessions\n\
+                  /resume nope\n/usage\n/tasks\n/stop t0000001\n/config\n";
+    let out = run(lazyrig(home.path(), &["--plain"]), script.as_bytes());
+    let shown = stderr(&out);
+    for want in [
+        "  this is a new session already\n",
+        "  this session is now: my work\n",
+        "  p/m2 · effort high\n  providers · p\n",
+        "names no declared provider",
+        "  just now  second  (open)\n",
+        "  just now  my work\n",
+        "  not a session id, see /sessions\n",
+        "  nothing used yet\n",
+        "  nothing runs in the background\n",
+        "  no command with that id runs",
+        "  limits.auto_compaction_limit  150000",
+    ] {
+        assert!(shown.contains(want), "{want:?}: {shown}");
+    }
+    let (_, first) = shown.split_once("to go back: /resume ").unwrap();
+    let first = first.lines().next().unwrap();
+    let (_, second) = shown.split_once("lazyrig --plain -r ").unwrap();
+    let second = second.trim_end();
+    assert_ne!(first, second);
+
+    // Back to the first one, and this one is free again at once.
+    let script =
+        format!("/resume {first}\nthird\n/resume {second}\n/resume {second}\n/exit\nnever sent\n");
+    let args = ["--plain", "-r", second];
+    let shown = stderr(&run(lazyrig(home.path(), &args), script.as_bytes()));
+    assert_eq!(shown.matches("p/m1 · resumed\n").count(), 3, "{shown}");
+    assert!(shown.contains("this session is open already"), "{shown}");
+    assert_eq!(shown.matches("* failed").count(), 1, "{shown}");
+    assert!(shown.ends_with(&format!("-r {second}\n")), "{shown}");
+}
+
 #[test]
 fn a_closed_terminal_ends_the_session_in_order() {
     let home = home(
@@ -153,6 +196,8 @@ fn a_closed_terminal_ends_the_session_in_order() {
         stderr.read_line(&mut String::new()).unwrap();
         // A closed terminal also takes no more text.
         drop(stderr);
+        // `wait` would close stdin, and that end of input could come before the signal.
+        let _stdin = child.stdin.take();
         let pid = child.id().to_string();
         let sent = Command::new("kill").args([signal, &pid]).status().unwrap();
         assert!(sent.success());

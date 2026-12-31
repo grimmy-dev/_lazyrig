@@ -18,6 +18,9 @@ use crate::{SessionId, StoreError, db::Db, error, now_ms};
 /// Lock file in a session folder. Its text is the holder's pid.
 const LOCK_FILE: &str = ".lock";
 
+/// Most chars of a session's name.
+const NAME_MAX: usize = 128;
+
 /// A session this process holds, until it is dropped. Close it first: a drop closes too, but can only log
 /// a failure.
 pub struct Session {
@@ -108,6 +111,24 @@ impl Session {
     #[must_use]
     pub fn id(&self) -> SessionId {
         self.id
+    }
+
+    /// Gives it a name, on one line and at most 128 chars. Returns the name as saved, or `None` when nothing of it
+    /// can be shown, and then the old one stays.
+    ///
+    /// # Errors
+    /// Fails when the row cannot be written.
+    pub fn rename(&self, name: &str) -> Result<Option<String>, StoreError> {
+        let clean = name.replace(char::is_control, " ");
+        let words: Vec<&str> = clean.split_whitespace().collect();
+        let name: String = words.join(" ").chars().take(NAME_MAX).collect();
+        if name.is_empty() {
+            return Ok(None);
+        }
+        let sql = "UPDATE sessions SET name = ?2 WHERE id = ?1";
+        let row = params![self.id.to_string(), name];
+        self.db.lock().execute(sql, row)?;
+        Ok(Some(name))
     }
 
     /// Ends the session. One with no message leaves nothing on disk. The lock stays until the drop.
@@ -267,6 +288,22 @@ pub(crate) mod tests {
             duration: None,
         };
         session.append(line).unwrap();
+    }
+
+    #[test]
+    fn a_name_is_one_short_line_and_an_empty_one_changes_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let store = store(home.path());
+        let session = start(&store);
+        say(&session, Role::User, "q1");
+        let listed = || store.sessions(9).unwrap().remove(0).name;
+        assert_eq!(listed(), None);
+        let got = session.rename("  fix\n the\u{1b}  bug ").unwrap();
+        assert_eq!(got.as_deref(), Some("fix the bug"));
+        assert_eq!(session.rename("\u{1b} \u{1b}").unwrap(), None);
+        assert_eq!(listed(), got);
+        let long = session.rename(&"é".repeat(200)).unwrap().unwrap();
+        assert_eq!(long.chars().count(), 128);
     }
 
     #[test]

@@ -25,8 +25,9 @@ use tokio::{
 };
 
 use crate::{
-    compose::{COMMANDS, Parsed, Slash, parse},
+    compose::{Parsed, parse},
     protocol::Command,
+    slash::{self, Outcome},
 };
 
 /// A line on stderr. `eprintln!` panics when the terminal is gone, and then nobody would stop what still runs.
@@ -172,9 +173,30 @@ pub async fn run_on(
         match line {
             Ok(Some(text)) => match parse(&text) {
                 Parsed::Empty => continue,
-                Parsed::Slash(Slash::Exit) => break,
-                Parsed::Slash(Slash::Help) => {
-                    say!("{}", help());
+                Parsed::Slash(slash, rest) => {
+                    let outcome = select! {
+                        biased;
+                        () = interrupts.next() => {
+                            end.interrupted = true;
+                            break;
+                        }
+                        outcome = slash::run(slash, rest, &commands) => outcome,
+                    };
+                    match outcome {
+                        Outcome::Show(rows) => {
+                            for row in rows {
+                                say!("  {row}");
+                            }
+                        }
+                        Outcome::Opened(opened) => {
+                            events = opened.events;
+                            say!("{}", opened.header);
+                            if let Some(id) = opened.left {
+                                say!("  to go back: /resume {id}");
+                            }
+                        }
+                        Outcome::Exit | Outcome::Gone => break,
+                    }
                     continue;
                 }
                 Parsed::Text(_) => {
@@ -214,18 +236,6 @@ pub async fn run_on(
     }
 
     end
-}
-
-/// The commands, one per line, then what a line can hold.
-fn help() -> String {
-    use std::fmt::Write;
-
-    let mut text = String::new();
-    for def in &COMMANDS {
-        let _ = writeln!(text, "  /{:<8} {}", def.name, def.about);
-    }
-    text.push_str("  @path     show a file or folder to the model, @\"my notes.md\" with a space");
-    text
 }
 
 /// How one turn ended, as plain needs it.
@@ -666,8 +676,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_command_is_not_sent_and_exit_ends_the_session() {
+    /// Runs `input` and gives every command it leads to, each question answered with a no.
+    async fn commands_of(input: &str) -> Vec<String> {
         let (commands, mut sent) = mpsc::channel(8);
         let (_events, events) = mpsc::channel(8);
         let options = Options {
@@ -675,11 +685,49 @@ mod tests {
             usage: false,
             yes: false,
         };
-        let input = &b"/help\n\n/exit\nnever read\n"[..];
         let mut out = Vec::new();
-        let end = run_on(&options, commands, events, input, Answers::Input, &mut out).await;
-        assert!(sent.recv().await.is_none());
-        assert!(out.is_empty() && !end.interrupted && !end.last_failed);
+        let input = input.as_bytes();
+        let session = run_on(&options, commands, events, input, Answers::Input, &mut out);
+        let control = async {
+            let mut got = Vec::new();
+            while let Some(command) = sent.recv().await {
+                got.push(format!("{command:?}"));
+            }
+            got
+        };
+        let (end, got) = tokio::join!(session, control);
+        assert!(!end.interrupted && !end.last_failed);
+        assert!(out.is_empty());
+        got
+    }
+
+    #[tokio::test]
+    async fn commands_ask_the_binary_and_never_reach_the_model() {
+        // Nobody answers the question, so the session ends there.
+        for (line, want) in [
+            ("/sessions", "Ask(Sessions("),
+            ("/resume", "Ask(Sessions("),
+            ("/resume abc", "Open(Some(\"abc\"), "),
+            ("/clear", "Open(None, "),
+            ("/rename a  b", "Ask(Rename(\"a  b\", "),
+            ("/usage", "Ask(Usage(Session, "),
+            ("/usage project", "Ask(Usage(Project, "),
+            ("/tasks", "Ask(Tasks("),
+            ("/stop", "Ask(Tasks("),
+            ("/stop t0000001", "Ask(StopTask(\"t0000001\", "),
+            ("/model", "Ask(Model("),
+            ("/model p/m", "Ask(SetModel(\"p/m\", None, "),
+            ("/model p/m high", "Ask(SetModel(\"p/m\", Some(High), "),
+            ("/config", "Ask(Config("),
+        ] {
+            let got = commands_of(&format!("{line}\nnever sent\n")).await;
+            assert_eq!(got.len(), 1, "{line}: {got:?}");
+            assert!(got[0].starts_with(want), "{line}: {got:?}");
+        }
+        // These need no answer, and a wrong argument sends nothing.
+        let local =
+            "/help\n\n/rename\n/usage all\n/model p/m hi\n/model p/m high x\n/exit\nnever sent\n";
+        assert!(commands_of(local).await.is_empty());
     }
 
     #[test]

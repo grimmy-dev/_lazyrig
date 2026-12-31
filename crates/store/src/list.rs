@@ -9,6 +9,8 @@ use crate::{SessionId, Store, StoreError};
 pub struct Listed {
     /// Its id.
     pub id: SessionId,
+    /// The name the user gave it.
+    pub name: Option<String>,
     /// When its last line was saved.
     pub used_at: SystemTime,
     /// The start of the first thing the user said, as typed: it can hold line breaks and control characters.
@@ -23,8 +25,8 @@ impl Store {
     pub fn sessions(&self, max: u32) -> Result<Vec<Listed>, StoreError> {
         let conn = self.db.lock();
         let mut query = conn.prepare(
-            "SELECT id, updated_at, first FROM (
-                 SELECT id, updated_at, (
+            "SELECT id, updated_at, first, name FROM (
+                 SELECT id, updated_at, name, (
                      SELECT substr(content, 1, 200) FROM messages
                      WHERE session = sessions.id AND role = 'user' ORDER BY id LIMIT 1
                  ) AS first
@@ -41,6 +43,7 @@ impl Store {
                 id: id.map_err(|_| StoreError::Corrupt("session id"))?,
                 used_at: UNIX_EPOCH + Duration::from_millis(used_ms),
                 first_line: row.get(2)?,
+                name: row.get(3)?,
             });
         }
         Ok(sessions)

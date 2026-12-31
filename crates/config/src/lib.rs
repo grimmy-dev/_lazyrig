@@ -13,7 +13,7 @@ use std::{
     sync::Arc,
 };
 
-use lazyrig_core::provider::ProviderRecord;
+use lazyrig_core::provider::{EntityParams, ProviderRecord};
 use lazyrig_disk::paths::Project;
 use lazyrig_ports::{NotSaved, Settings};
 
@@ -34,6 +34,11 @@ pub struct ConfigError {
     /// The OS error.
     pub source: io::Error,
 }
+
+/// Text that names no usable model. Says what is wrong with it.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct BadModel(String);
 
 /// The settings of one run.
 pub struct Config {
@@ -97,6 +102,38 @@ impl Config {
         self.limits
     }
 
+    /// The model that `text` names, as `provider/model-id`, with the default knobs.
+    ///
+    /// # Errors
+    /// [`BadModel`] when `text` has another form, or names no declared provider.
+    pub fn model(&self, text: &str) -> Result<EntityParams, BadModel> {
+        sections::model(text, &self.providers).map_err(BadModel)
+    }
+
+    /// Every setting that counts in this run, as its key in `init.lua` and its value.
+    #[must_use]
+    pub fn rows(&self) -> Vec<(String, String)> {
+        let mut rows = Vec::new();
+        if let Defaults::Ready(params) = &self.defaults {
+            let model = format!("{}/{}", params.provider, params.model);
+            rows.push(("model".to_owned(), model));
+        }
+        let limit = self.limits.auto_compaction_limit;
+        let (least, most) = (
+            sections::COMPACTION_RANGE.start(),
+            sections::COMPACTION_RANGE.end(),
+        );
+        rows.push((
+            "limits.auto_compaction_limit".to_owned(),
+            format!("{limit}  ({least} to {most})"),
+        ));
+        rows.extend(self.providers.iter().map(|record| {
+            let value = format!("{}  {}", record.dialect, record.base_url);
+            (format!("providers.{}", record.name), value)
+        }));
+        rows
+    }
+
     /// What was wrong in the files, one line each. Names keys, never values, except a bad `model`.
     #[must_use]
     pub fn warnings(&self) -> &[String] {
@@ -155,6 +192,21 @@ mod tests {
 
         fs::write(home.path().join(INIT_FILE), b"\xff\xfe").unwrap();
         assert!(Config::load(home.path(), None).is_err());
+    }
+
+    #[test]
+    fn a_model_is_picked_from_the_declared_providers() {
+        let config = Config::parse(
+            "providers.p = { dialect = 'chat-completions', base_url = 'https://x.test' }\nmodel = 'p/a'",
+        );
+        let picked = config.model("p/vendor/b").unwrap();
+        assert_eq!(
+            (picked.provider.as_str(), &*picked.model),
+            ("p", "vendor/b")
+        );
+        for bad in ["", "p", "p/", "q/a", "p/a b"] {
+            assert!(config.model(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

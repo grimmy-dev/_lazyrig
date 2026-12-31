@@ -8,12 +8,12 @@ use lazyrig_core::{
     scope::Scope,
 };
 use lazyrig_ports::{Context, Ledger};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, field::Empty};
 
 use crate::{
-    agent::{OpenQuestion, Setup, TurnStop},
+    agent::{NextParams, OpenQuestion, Setup, Shared, TurnStop},
     jobs::{Ended, Jobs},
     rig::Rig,
     turn,
@@ -45,6 +45,8 @@ pub(crate) struct Worker {
     inbox: mpsc::Receiver<Input>,
     pub(crate) token: CancellationToken,
     turn_stop: TurnStop,
+    next_params: NextParams,
+    job_stopped: Arc<Notify>,
 }
 
 impl Worker {
@@ -53,8 +55,15 @@ impl Worker {
         setup: Setup,
         inbox: mpsc::Receiver<Input>,
         token: CancellationToken,
-        (turn_stop, question): (TurnStop, OpenQuestion),
+        shared: Shared,
     ) -> Self {
+        let Shared {
+            turn_stop,
+            question,
+            next_params,
+            running,
+            job_stopped,
+        } = shared;
         let Setup {
             scope,
             params,
@@ -68,11 +77,13 @@ impl Worker {
             ledger,
             ctx,
             question,
-            jobs: Jobs::default(),
+            jobs: Jobs::new(running),
             unasked: 0,
             inbox,
             token,
             turn_stop,
+            next_params,
+            job_stopped,
         }
     }
 
@@ -90,6 +101,8 @@ impl Worker {
                     }
                     None => break,
                 },
+                // The user is there, so the end of that job may start a turn again.
+                () = self.job_stopped.notified() => self.unasked = 0,
                 // Later ends wait for the next user line, so a model cannot go on alone for ever.
                 Some(ended) = self.jobs.next(), if self.unasked < UNASKED_MAX => {
                     self.unasked += 1;
@@ -114,6 +127,10 @@ impl Worker {
 
     /// One turn for a user line, for jobs that ended, or for both.
     async fn run_turn(&mut self, text: Option<String>) {
+        let next = self.next_params.lock().take();
+        if let Some(params) = next {
+            self.params = params;
+        }
         let landed = self.landed().await;
         let cancel = self.token.child_token();
         // Each lock is one statement, so no guard lives across an await.

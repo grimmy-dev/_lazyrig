@@ -11,6 +11,7 @@ mod redact;
 mod session;
 mod spool;
 mod todo;
+mod usage;
 
 use std::{
     path::PathBuf,

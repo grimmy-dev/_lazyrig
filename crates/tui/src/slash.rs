@@ -1,0 +1,156 @@
+//! Runs a command for a line frontend: asks the binary, and turns the answer into lines.
+
+use std::time::SystemTime;
+
+use lazyrig_core::provider::{Effort, UnknownEffort};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::{
+    compose::{COMMANDS, Slash, SlashDef},
+    panels,
+    protocol::{Ask, Command, Opened, Reply, UsageOf},
+};
+
+/// What a command leads to.
+pub(crate) enum Outcome {
+    /// Lines for the user.
+    Show(Vec<String>),
+    /// Another session is open now.
+    Opened(Opened),
+    /// The user wants to end.
+    Exit,
+    /// The binary does not answer any more.
+    Gone,
+}
+
+/// Why a command shows no answer.
+enum Failed {
+    /// For the user.
+    Refused(Box<str>),
+    Gone,
+}
+
+/// Runs `slash` with what the user typed after it.
+pub(crate) async fn run(slash: Slash, rest: &str, commands: &mpsc::Sender<Command>) -> Outcome {
+    match answer(slash, rest, commands).await {
+        Ok(outcome) => outcome,
+        Err(Failed::Refused(why)) => Outcome::Show(vec![why.into()]),
+        Err(Failed::Gone) => Outcome::Gone,
+    }
+}
+
+async fn answer(
+    slash: Slash,
+    rest: &str,
+    commands: &mpsc::Sender<Command>,
+) -> Result<Outcome, Failed> {
+    let lines = match slash {
+        Slash::Exit => return Ok(Outcome::Exit),
+        Slash::Help => help(),
+        Slash::Clear => {
+            let opened = request(commands, |reply| Command::Open(None, reply)).await?;
+            return Ok(Outcome::Opened(opened));
+        }
+        Slash::Resume if !rest.is_empty() => {
+            let opened = request(commands, |reply| Command::Open(Some(rest.into()), reply)).await?;
+            return Ok(Outcome::Opened(opened));
+        }
+        // With no id the user needs the list to pick from.
+        Slash::Sessions | Slash::Resume => {
+            let rows = ask(commands, Ask::Sessions).await?;
+            let mut lines = panels::sessions(&rows, SystemTime::now());
+            if slash == Slash::Resume {
+                lines.push(usage_line(slash));
+            }
+            lines
+        }
+        Slash::Rename if rest.is_empty() => vec![usage_line(slash)],
+        Slash::Rename => {
+            let name = ask(commands, |reply| Ask::Rename(rest.into(), reply)).await?;
+            vec![format!("this session is now: {name}")]
+        }
+        Slash::Usage => {
+            let of = match rest {
+                "" | "session" => UsageOf::Session,
+                "project" => UsageOf::Project,
+                _ => return Ok(Outcome::Show(vec![usage_line(slash)])),
+            };
+            panels::usage(&ask(commands, |reply| Ask::Usage(of, reply)).await?)
+        }
+        Slash::Stop if !rest.is_empty() => {
+            ask(commands, |reply| Ask::StopTask(rest.into(), reply)).await?;
+            vec![format!("{rest} is stopping")]
+        }
+        Slash::Tasks | Slash::Stop => {
+            let mut lines = panels::tasks(&ask(commands, Ask::Tasks).await?);
+            if slash == Slash::Stop {
+                lines.push(usage_line(slash));
+            }
+            lines
+        }
+        Slash::Model => {
+            let mut words = rest.split_whitespace();
+            let Some(model) = words.next() else {
+                let mut lines = panels::model(&ask(commands, Ask::Model).await?);
+                lines.push(usage_line(slash));
+                return Ok(Outcome::Show(lines));
+            };
+            let effort = words.next().map(str::parse::<Effort>).transpose();
+            let effort =
+                effort.map_err(|e: UnknownEffort| Failed::Refused(e.to_string().into()))?;
+            if words.next().is_some() {
+                return Ok(Outcome::Show(vec![usage_line(slash)]));
+            }
+            let set = |reply| Ask::SetModel(model.into(), effort, reply);
+            panels::model(&ask(commands, set).await?)
+        }
+        Slash::Config => panels::config(&ask(commands, Ask::Config).await?),
+    };
+    Ok(Outcome::Show(lines))
+}
+
+/// Asks one question and waits for its answer.
+async fn ask<T>(
+    commands: &mpsc::Sender<Command>,
+    question: impl FnOnce(Reply<T>) -> Ask,
+) -> Result<T, Failed> {
+    request(commands, |reply| Command::Ask(question(reply))).await
+}
+
+/// Sends one command and waits for its answer.
+async fn request<T>(
+    commands: &mpsc::Sender<Command>,
+    command: impl FnOnce(Reply<T>) -> Command,
+) -> Result<T, Failed> {
+    let (reply, answer) = oneshot::channel();
+    let sent = commands.send(command(reply)).await;
+    sent.map_err(|_| Failed::Gone)?;
+    match answer.await {
+        Ok(answer) => answer.map_err(Failed::Refused),
+        Err(_) => Err(Failed::Gone),
+    }
+}
+
+/// How to type a command.
+fn typed(def: &SlashDef) -> String {
+    format!("/{} {}", def.name, def.args).trim_end().to_owned()
+}
+
+/// The line that says what a command needs.
+fn usage_line(slash: Slash) -> String {
+    let def = COMMANDS.iter().find(|def| def.slash == slash);
+    format!("usage: {}", def.map(typed).unwrap_or_default())
+}
+
+/// The commands, then what a line can hold.
+fn help() -> Vec<String> {
+    let at = [
+        ("@path", "show a file or folder to the model"),
+        ("@\"my notes.md\"", "the same, for a path with a space"),
+    ];
+    let mut rows: Vec<(String, &str)> = COMMANDS.iter().map(|d| (typed(d), d.about)).collect();
+    rows.extend(at.map(|(what, about)| (what.to_owned(), about)));
+    let widest = rows.iter().map(|(what, _)| what.len()).max().unwrap_or(0);
+    let line = |(what, about): &(String, &str)| format!("{what:<widest$}  {about}");
+    rows.iter().map(line).collect()
+}

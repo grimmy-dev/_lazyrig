@@ -12,6 +12,8 @@ handle and talks to the worker through its inbox.
 | `Agent::start_session` | spawns the worker under a child of the root token |
 | `send` | queues a user line, never waits; a full inbox gives the text back |
 | `answer` | gives the answer to the open question: yes, always, no, or nobody is there; with none open it does nothing |
+| `set_params` | the model and its knobs from the next turn on |
+| `running`, `stop_task` | the background commands, and the end of one; the model hears of it |
 | `stop_turn` | cancels the running turn, the agent stays up |
 | `close` | stops the worker and waits; `Crashed` if it panicked |
 

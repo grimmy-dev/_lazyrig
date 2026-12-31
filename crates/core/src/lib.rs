@@ -12,3 +12,4 @@ pub mod scope;
 pub mod secret;
 pub mod status;
 pub mod time;
+pub mod usage;

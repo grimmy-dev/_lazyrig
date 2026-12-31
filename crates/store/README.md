@@ -19,7 +19,9 @@ $ROOT/projects/<project key>/
 | `Store::open` | opens the project's data, creates it on first use |
 | `Store::new_session` | makes the folder, takes the lock, writes the row |
 | `Store::resume` | takes the lock of an old session and goes on; `Busy` names the process that holds it |
-| `Store::sessions` | the last used sessions with their first words, for a list |
+| `Store::sessions` | the last used sessions with their name and first words, for a list |
+| `Session::rename` | names it, on one line |
+| `Session::usage`, `Store::usage` | tokens by model and calls by tool, for one session or all of the project |
 | `Ledger::append` | saves one line in one transaction; `Turn::New` starts a conv, `Turn::Same` joins the last one |
 | `Ledger::record_tool` | saves the name, arguments, result size and time of a tool call, and the id of its kept output |
 | `Session::spool` | keeps the output of a call as it comes, up to 16 MiB, with known secrets masked; `Session::output` reads it back |

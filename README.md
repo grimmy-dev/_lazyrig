@@ -17,6 +17,7 @@ What works now:
 - `@path` in a message, which shows a file or a folder to the model at once.
 - A question before anything outside the project, private or risky. "Always" remembers the answer for the project.
 - Sessions that are saved as they go, and that `-r` goes on with.
+- `/` commands to change the session or its model, see the usage and stop a background command. `/help` lists them.
 - Long sessions: old turns shrink to one line each, and the oldest ones to one summary.
 
 What comes next: skills, subagents, MCP servers, then the full-screen view.

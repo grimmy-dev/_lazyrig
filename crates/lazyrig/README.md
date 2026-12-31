@@ -6,13 +6,16 @@ session ended into an exit code. It is the only crate that names a concrete adap
 | File | Job |
 | --- | --- |
 | `main.rs` | flags, tracing, tasks, exit code |
-| `boot.rs` | read the config, open the project's store and start the session agent |
+| `boot.rs` | read the config and the project's store once, then open a session and its agent as often as asked |
 | `logging.rs` | the log file and the panic line |
 | `keys.rs` | `key set`: read a key, check it, save it |
 | `setup.rs` | the first start: ask for a provider, its model and its key |
 | `provider.rs` | `provider add`: a registry record into `init.lua`, then its key |
-| `sessions.rs` | `-r`: list the project's sessions |
-| `control.rs` | turn frontend commands into agent calls |
+| `sessions.rs` | the project's sessions, for `-r` and `/sessions` |
+| `control.rs` | own the open session, turn frontend commands into calls on it, change to another one |
+| `ask.rs` | answer what a frontend asks: sessions, usage, tasks, model, settings |
+
+`/model` changes the model of the open session from its next turn on. The next session starts on the one in `init.lua`.
 
 Each run is a new session, saved in `~/.lazyrig/projects/<project>/sessions.db`. A run with no message leaves
 no session.
@@ -72,7 +75,8 @@ Nothing is logged to the terminal, so a frontend owns the whole screen.
 
 | Line | Tells |
 | --- | --- |
-| `start` | version, session, model, and how long the config, the client and the store took |
+| `start` | version, and how long the config, the client and the store took |
+| `session opened` | session, model, and whether it is an old one |
 | `model request` | how long the key took, the first text and the whole reply, the retries, and how it ended |
 | `tool call` | the tool, how long it ran and the size of its result, never its arguments |
 | `turn ended`, `turn failed` | how long the turn ran and its tokens, or one word for why it failed |

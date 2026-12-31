@@ -3,7 +3,10 @@
 use std::{
     collections::VecDeque,
     num::NonZeroU64,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Duration,
 };
 
@@ -175,21 +178,30 @@ impl Settings for FakeSettings {
 /// Ends the job of `serve`.
 pub static SERVED: Notify = Notify::const_new();
 
-/// A job that runs until it is stopped or `SERVED` is told.
-fn job(agent: &CancellationToken) -> Background {
+/// A job that runs until it is stopped. The one of `serve` also ends when `SERVED` is told: one test only can
+/// use it, because all tests share that signal.
+fn job(agent: &CancellationToken, tool: &str) -> Background {
+    static IDLE: AtomicU32 = AtomicU32::new(100);
+
+    let ends = tool == "serve";
+    let id = if ends {
+        "t0000005".to_owned()
+    } else {
+        format!("t{:07}", IDLE.fetch_add(1, Ordering::Relaxed))
+    };
     let (tell, done) = oneshot::channel();
     let cancel = agent.child_token();
     let ended = cancel.clone();
     tokio::spawn(async move {
         let how = tokio::select! {
             () = ended.cancelled() => "stopped",
-            () = SERVED.notified() => "exit 0",
+            () = SERVED.notified(), if ends => "exit 0",
         };
         tell.send(how.into()).unwrap();
     });
     Background {
-        id: "t0000005".parse().unwrap(),
-        label: "serve".into(),
+        id: id.parse().unwrap(),
+        label: tool.into(),
         done,
         cancel,
     }
@@ -218,6 +230,11 @@ impl ToolRunner for FakeTools {
                 },
                 ToolDef {
                     name: "serve",
+                    description: "",
+                    params: "{}",
+                },
+                ToolDef {
+                    name: "idle",
                     description: "",
                     params: "{}",
                 },
@@ -252,7 +269,9 @@ impl ToolRunner for FakeTools {
                         change: None,
                         kept: None,
                         todo: (&*call.name == "look").then(Vec::new),
-                        background: (&*call.name == "serve").then(|| job(stops.agent)),
+                        background: ["serve", "idle"]
+                            .contains(&&*call.name)
+                            .then(|| job(stops.agent, &call.name)),
                     }
                 }),
             }

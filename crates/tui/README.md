@@ -5,7 +5,8 @@ The screens of lazyrig. Today that is `plain`, the line frontend; the full-scree
 | Module | Holds |
 | --- | --- |
 | `compose` | `parse`: what a typed line means, the same for every frontend |
-| `protocol` | `Command`: what a frontend asks the binary to do |
+| `panels` | the rows of each panel as text, the same for every frontend |
+| `protocol` | `Command`: what a frontend asks the binary to do, each question with its own type of answer |
 | `plain` | `run`: one stdin line per turn; `run_on` does the same on any input and output |
 
 ## Rules
@@ -13,8 +14,10 @@ The screens of lazyrig. Today that is `plain`, the line frontend; the full-scree
 - stdout carries model text only, so `lazyrig --plain > out.md` is a clean transcript. Prompts, footers and
   logs go to stderr.
 - The `›` prompt shows only when stdin is a terminal.
-- `/help` shows the commands and `/exit` ends the session. A command is the first word of a line. An unknown one, or one
-  with a space in front, goes to the model as typed.
+- `/help` lists the commands. A command is the first word of a line and prints on stderr. An unknown one, or one with a
+  space in front, goes to the model as typed.
+- A command that needs an argument and has none shows what there is to pick from and how to type it. It never asks.
+- `/clear` and `/resume` refuse while a command runs in the background, because it would end.
 - `@src/main.rs` in a line shows that file to the model, `@src` lists a folder, and `@"my notes.md"` takes a path with a
   space. A private file or one outside the project asks first.
 - Each tool call shows one line on stderr: `  read_file src/main.rs · done in 0.0s`.

@@ -5,17 +5,16 @@ use std::{path::Path, process, sync::Arc, time::Instant};
 use anyhow::bail;
 use lazyrig_agent::{Adapters, Agent, Rig, Setup};
 use lazyrig_auth::Auth;
-use lazyrig_config::{Config, Defaults, INIT_FILE, Limits};
+use lazyrig_config::{Config, Defaults, INIT_FILE};
 use lazyrig_context::SessionContext;
-use lazyrig_core::{
-    event::Event, prompt::Retry, provider::EntityParams, scope::Scope, time::Timeouts,
-};
+use lazyrig_core::{prompt::Retry, provider::EntityParams, scope::Scope, time::Timeouts};
 use lazyrig_disk::paths::Project;
 use lazyrig_ports::{Clock, Settings};
 use lazyrig_providers::Client;
 use lazyrig_store::{Session, SessionId, Store, StoreError};
 use lazyrig_ticker::Ticker;
 use lazyrig_tools::Tools;
+use lazyrig_tui::protocol::Opened;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -24,13 +23,23 @@ use crate::setup;
 /// Event slots between the agents and the frontend.
 const EVENTS: usize = 256;
 
-/// A started session: its agent, the events it sends, the header line and its stored side.
-pub(crate) struct Booted {
+/// What every session of this run shares.
+pub(crate) struct Host {
+    project: Project,
+    pub config: Arc<Config>,
+    client: Arc<Client>,
+    pub store: Store,
+    /// What a session starts on.
+    params: EntityParams,
+    root: CancellationToken,
+}
+
+/// An open session: its agent, its stored side and what it runs on.
+pub(crate) struct Open {
     pub agent: Agent,
-    pub events: mpsc::Receiver<Event>,
-    pub header: String,
     /// Close it after the agent.
     pub session: Arc<Session>,
+    pub params: EntityParams,
 }
 
 /// Read the config in `home`, with the instructions and permissions of `project` when there is one. Its warnings
@@ -46,19 +55,16 @@ pub(crate) fn config(home: &Path, project: Option<&Project>) -> anyhow::Result<C
     Ok(config)
 }
 
-/// Start a session of `project`, or go on with `resume`, on the model set in the config. With no provider at all it
-/// asks for one first. `started` is when the
-/// process began.
+/// Read the config and open the data of `project`. With no provider at all it asks for one first. `started` is when
+/// the process began.
 ///
 /// # Errors
-/// Fails when the config or the project's data cannot be used, when no usable model is set, or when the session to
-/// go on with is not there or open elsewhere.
+/// Fails when the config or the project's data cannot be used, or when no usable model is set.
 pub(crate) async fn boot(
     project: &Project,
-    resume: Option<SessionId>,
     root: &CancellationToken,
     started: Instant,
-) -> anyhow::Result<Booted> {
+) -> anyhow::Result<Host> {
     let before = started.elapsed();
     let mut config = self::config(&project.home, Some(project))?;
     if setup::is_needed(&config) {
@@ -78,24 +84,11 @@ pub(crate) async fn boot(
     let client = Client::new(Arc::new(Auth::new()), Retry::default())?;
     let client_done = started.elapsed();
     let store = Store::open(project)?;
-    let session = match resume {
-        None => store.new_session(&params)?,
-        // On the model of now: the old one can be gone.
-        Some(id) => match store.resume(id, &params) {
-            Err(e @ StoreError::NotFound(_)) => bail!("{e}. `lazyrig -r` lists them"),
-            resumed => resumed?,
-        },
-    };
-    let session = Arc::new(session);
     let ready = started.elapsed();
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         pid = process::id(),
-        session = %session.id(),
-        resumed = resume.is_some(),
         instructions = config.system().len(),
-        provider = %params.provider,
-        model = &*params.model,
         ?before,
         config = ?config_done.saturating_sub(before),
         client = ?client_done.saturating_sub(config_done),
@@ -103,63 +96,73 @@ pub(crate) async fn boot(
         ?ready,
         "start"
     );
-    let clock: Arc<dyn Clock> = Arc::new(Ticker::new(Timeouts::default));
-    let limits = config.limits();
-    let mut booted = start(
-        Adapters {
-            models: Arc::new(client),
-            settings: Arc::new(config),
-            tools: Arc::new(Tools::new(
-                project,
-                Arc::clone(&clock),
-                Arc::clone(&session),
-            )),
-            clock,
-        },
-        session,
+    Ok(Host {
+        project: project.clone(),
+        config: Arc::new(config),
+        client: Arc::new(client),
+        store,
         params,
-        limits,
-        root,
-    );
-    if resume.is_some() {
-        booted.header.push_str(" · resumed");
-    }
-    Ok(booted)
+        root: root.clone(),
+    })
 }
 
-/// Start the session agent on these adapters.
-fn start(
-    adapters: Adapters,
-    session: Arc<Session>,
-    params: EntityParams,
-    limits: Limits,
-    root: &CancellationToken,
-) -> Booted {
-    let (events_tx, events) = mpsc::channel(EVENTS);
-    let rig = Rig::new(adapters, events_tx);
+impl Host {
+    /// Start a new session, or go on with `resume`, on the model set in the config. Gives what its frontend needs
+    /// too.
+    ///
+    /// # Errors
+    /// Fails when the session cannot be written, or when the one to go on with is not there or open elsewhere.
+    pub(crate) fn open(&self, resume: Option<SessionId>) -> Result<(Open, Opened), StoreError> {
+        let params = self.params.clone();
+        let session = Arc::new(match resume {
+            None => self.store.new_session(&params)?,
+            // On the model of now: the old one can be gone.
+            Some(id) => self.store.resume(id, &params)?,
+        });
+        tracing::info!(
+            session = %session.id(),
+            resumed = resume.is_some(),
+            provider = %params.provider,
+            model = &*params.model,
+            "session opened"
+        );
 
-    let header = format!(
-        "lazyrig {} · {}/{}",
-        env!("CARGO_PKG_VERSION"),
-        params.provider,
-        params.model
-    );
+        // Each session has its own clock and tools: nothing of one can end up in the next.
+        let clock: Arc<dyn Clock> = Arc::new(Ticker::new(Timeouts::default));
+        let tools = Tools::new(&self.project, Arc::clone(&clock), Arc::clone(&session));
+        let adapters = Adapters {
+            models: Arc::clone(&self.client) as _,
+            settings: Arc::clone(&self.config) as _,
+            tools: Arc::new(tools),
+            clock,
+        };
+        let (events_tx, events) = mpsc::channel(EVENTS);
+        let limit = self.config.limits().auto_compaction_limit;
+        let setup = Setup {
+            scope: Scope::Session,
+            params: params.clone(),
+            ledger: Arc::clone(&session) as _,
+            ctx: Box::new(SessionContext::new(Arc::clone(&session), limit)),
+        };
+        let agent = Agent::start_session(Rig::new(adapters, events_tx), setup, &self.root);
 
-    let setup = Setup {
-        scope: Scope::Session,
-        params,
-        ledger: Arc::clone(&session) as _,
-        ctx: Box::new(SessionContext::new(
-            Arc::clone(&session),
-            limits.auto_compaction_limit,
-        )),
-    };
-    let agent = Agent::start_session(rig, setup, root);
-    Booted {
-        agent,
-        events,
-        header,
-        session,
+        let opened = Opened {
+            header: format!(
+                "lazyrig {} · {}/{}{}",
+                env!("CARGO_PKG_VERSION"),
+                params.provider,
+                params.model,
+                resume.map_or("", |_| " · resumed"),
+            ),
+            events,
+            left: None,
+        };
+        let open = Open {
+            agent,
+            session,
+            params,
+        };
+        Ok((open, opened))
     }
 }
 
@@ -258,44 +261,36 @@ mod tests {
         let client = Client::new(Arc::new(OneKey), Retry::default()).unwrap();
         let root = CancellationToken::new();
         let store = Store::open(&project).unwrap();
-        let session = Arc::new(store.new_session(&params).unwrap());
-        let clock: Arc<dyn Clock> = Arc::new(Ticker::new(Timeouts::default));
-        let adapters = Adapters {
-            models: Arc::new(client),
-            settings: Arc::new(config),
-            tools: Arc::new(Tools::new(
-                &project,
-                Arc::clone(&clock),
-                Arc::clone(&session),
-            )),
-            clock,
+        let host = Host {
+            project,
+            config: Arc::new(config),
+            client: Arc::new(client),
+            store,
+            params,
+            root,
         };
-        let Booted {
-            agent,
-            events,
-            header,
-            session,
-        } = start(adapters, session, params, Limits::default(), &root);
+        let (open, opened) = host.open(None).unwrap();
+        let session = Arc::clone(&open.session);
         let options = plain::Options {
-            header,
+            header: opened.header,
             usage: true,
             yes: false,
         };
         let (commands, commands_rx) = mpsc::channel(4);
-        let control = tokio::spawn(control::run(agent, commands_rx));
+        let control = tokio::spawn(control::run(host, open, commands_rx));
         let mut out = Vec::new();
 
         let end = plain::run_on(
             &options,
             commands,
-            events,
+            opened.events,
             &b"first question\nsecond question\n"[..],
             plain::Answers::Terminal(|| Err(std::io::ErrorKind::NotFound.into())),
             &mut out,
         )
         .await;
 
-        control.await.unwrap().unwrap();
+        drop(control.await.unwrap().unwrap());
         assert!(!end.last_failed);
         assert_eq!(
             String::from_utf8(out).unwrap(),

@@ -7,8 +7,8 @@ pub enum Parsed<'a> {
     Empty,
     /// A message for the model, as typed.
     Text(&'a str),
-    /// A command for lazyrig.
-    Slash(Slash),
+    /// A command for lazyrig, and what stands after it.
+    Slash(Slash, &'a str),
 }
 
 /// A command that starts with `/`.
@@ -16,6 +16,24 @@ pub enum Parsed<'a> {
 pub enum Slash {
     /// Show the commands.
     Help,
+    /// Start a new session.
+    Clear,
+    /// List the sessions of the project.
+    Sessions,
+    /// Go on with another session.
+    Resume,
+    /// Name this session.
+    Rename,
+    /// Show the tokens and tool calls.
+    Usage,
+    /// List the commands in the background.
+    Tasks,
+    /// Stop a command in the background.
+    Stop,
+    /// Show or change the model.
+    Model,
+    /// Show the settings.
+    Config,
     /// End the session.
     Exit,
 }
@@ -25,6 +43,8 @@ pub enum Slash {
 pub struct SlashDef {
     /// Its name, with no `/`.
     pub name: &'static str,
+    /// What can stand after it: `<needed>` or `[free to add]`.
+    pub args: &'static str,
     /// What it does, in a few words.
     pub about: &'static str,
     /// What it means.
@@ -32,18 +52,63 @@ pub struct SlashDef {
 }
 
 /// Every command, in the order the user sees them.
-pub const COMMANDS: [SlashDef; 2] = [
-    SlashDef {
-        name: "help",
-        about: "show the commands",
-        slash: Slash::Help,
-    },
-    SlashDef {
-        name: "exit",
-        about: "end the session",
-        slash: Slash::Exit,
-    },
+pub const COMMANDS: [SlashDef; 11] = [
+    def("help", "", "show the commands", Slash::Help),
+    def("clear", "", "start a new session", Slash::Clear),
+    def(
+        "sessions",
+        "",
+        "list the sessions of this project",
+        Slash::Sessions,
+    ),
+    def(
+        "resume",
+        "<id>",
+        "go on with another session",
+        Slash::Resume,
+    ),
+    def("rename", "<name>", "name this session", Slash::Rename),
+    def(
+        "usage",
+        "[session|project]",
+        "show the tokens and tool calls",
+        Slash::Usage,
+    ),
+    def(
+        "tasks",
+        "",
+        "list the commands in the background",
+        Slash::Tasks,
+    ),
+    def(
+        "stop",
+        "<id>",
+        "stop a command in the background",
+        Slash::Stop,
+    ),
+    def(
+        "model",
+        "<provider/model> [effort]",
+        "change the model of this session",
+        Slash::Model,
+    ),
+    def("config", "", "show the settings", Slash::Config),
+    def("exit", "", "end the session", Slash::Exit),
 ];
+
+const fn def(
+    name: &'static str,
+    args: &'static str,
+    about: &'static str,
+    slash: Slash,
+) -> SlashDef {
+    SlashDef {
+        name,
+        args,
+        about,
+        slash,
+    }
+}
 
 /// Reads one line. A command is the first word, right at the start. An unknown one is a message, so a line can
 /// start with a path such as `/etc/hosts`.
@@ -54,7 +119,9 @@ pub fn parse(line: &str) -> Parsed<'_> {
     };
     let name = word.strip_prefix('/').filter(|_| line.starts_with('/'));
     let known = name.and_then(|name| COMMANDS.iter().find(|def| def.name == name));
-    known.map_or(Parsed::Text(line), |def| Parsed::Slash(def.slash))
+    known.map_or(Parsed::Text(line), |def| {
+        Parsed::Slash(def.slash, line[word.len()..].trim())
+    })
 }
 
 #[cfg(test)]
@@ -66,8 +133,11 @@ mod tests {
         for (line, want) in [
             ("", Parsed::Empty),
             ("  \t ", Parsed::Empty),
-            ("/exit", Parsed::Slash(Slash::Exit)),
-            ("/help  me", Parsed::Slash(Slash::Help)),
+            ("/exit", Parsed::Slash(Slash::Exit, "")),
+            (
+                "/rename  my é  bug ",
+                Parsed::Slash(Slash::Rename, "my é  bug"),
+            ),
             ("/etc/hosts is odd", Parsed::Text("/etc/hosts is odd")),
             ("/xyz hi", Parsed::Text("/xyz hi")),
             ("/", Parsed::Text("/")),

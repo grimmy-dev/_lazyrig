@@ -1,6 +1,14 @@
 //! What a frontend asks the binary to do.
 
-use lazyrig_core::event::Answer;
+use std::time::SystemTime;
+
+use lazyrig_core::{
+    event::{Answer, Event},
+    prompt::Running,
+    provider::Effort,
+    usage::Report,
+};
+use tokio::sync::{mpsc, oneshot};
 
 /// A user intent, sent from a frontend to the control task.
 #[derive(Debug)]
@@ -14,4 +22,76 @@ pub enum Command {
     Answer(Answer),
     /// Stop the running turn.
     Stop,
+    /// Leave this session for a new one, or for the one with this id.
+    Open(Option<Box<str>>, Reply<Opened>),
+    /// Ask for something that no turn is needed for.
+    Ask(Ask),
+}
+
+/// Where an answer goes. The error says why not, for the user.
+pub type Reply<T> = oneshot::Sender<Result<T, Box<str>>>;
+
+/// A question about the open session or the project, or a small change to them. Each has its own type of answer.
+#[derive(Debug)]
+pub enum Ask {
+    /// The last used sessions of the project.
+    Sessions(Reply<Vec<SessionRow>>),
+    /// Name this session. Gives the name as saved.
+    Rename(Box<str>, Reply<Box<str>>),
+    /// What was used.
+    Usage(UsageOf, Reply<Report>),
+    /// The commands that run in the background.
+    Tasks(Reply<Vec<Running>>),
+    /// Stop the background command with this id.
+    StopTask(Box<str>, Reply<()>),
+    /// What the next turn runs on.
+    Model(Reply<ModelInfo>),
+    /// Run the next turns on this `provider/model`. With no effort the one of now stays.
+    SetModel(Box<str>, Option<Effort>, Reply<ModelInfo>),
+    /// The settings that count, as key and value.
+    Config(Reply<Vec<(String, String)>>),
+}
+
+/// What [`Ask::Usage`] adds up.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UsageOf {
+    /// This session.
+    Session,
+    /// Every session of the project.
+    Project,
+}
+
+/// One session in a list.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SessionRow {
+    /// Its id.
+    pub id: Box<str>,
+    /// When its last line was saved.
+    pub used_at: SystemTime,
+    /// Its name, or else the first thing the user said, as typed.
+    pub title: Box<str>,
+    /// It is the open one.
+    pub is_open: bool,
+}
+
+/// A session that was opened. The one before is gone, and so are its events.
+#[derive(Debug)]
+pub struct Opened {
+    /// The line that says what runs.
+    pub header: String,
+    /// The events of its agent.
+    pub events: mpsc::Receiver<Event>,
+    /// The id of the session before, when there is something to go back to.
+    pub left: Option<Box<str>>,
+}
+
+/// What a session runs on, and what it could run on.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ModelInfo {
+    /// `provider/model`.
+    pub model: Box<str>,
+    /// How much it thinks.
+    pub effort: Effort,
+    /// The declared providers.
+    pub providers: Vec<Box<str>>,
 }

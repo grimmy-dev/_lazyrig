@@ -125,6 +125,49 @@ pub enum Effort {
     Max,
 }
 
+impl Effort {
+    /// Every effort, from the least thinking to the most.
+    pub const ALL: [Self; 5] = [Self::Low, Self::Medium, Self::High, Self::XHigh, Self::Max];
+
+    /// Name as the user writes it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
+impl FromStr for Effort {
+    type Err = UnknownEffort;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let mut all = Self::ALL.into_iter();
+        all.find(|effort| effort.name() == s).ok_or(UnknownEffort)
+    }
+}
+
+/// A name that is no effort. Never carries the input.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct UnknownEffort;
+
+impl fmt::Display for UnknownEffort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the effort must be ")?;
+        for (i, effort) in Effort::ALL.into_iter().enumerate() {
+            let before = if i == 0 { "" } else { ", " };
+            write!(f, "{before}{}", effort.name())?;
+        }
+        Ok(())
+    }
+}
+
+impl Error for UnknownEffort {}
+
 /// Knobs sent with every model call.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Generation {
@@ -183,10 +226,17 @@ mod tests {
     }
 
     #[test]
-    fn dialect_names_round_trip() {
+    fn names_round_trip() {
         for d in Dialect::ALL {
             assert_eq!(d.name().parse(), Ok(d));
         }
         assert_eq!("nope".parse::<Dialect>(), Err(UnknownDialect));
+        for effort in Effort::ALL {
+            assert_eq!(effort.name().parse(), Ok(effort));
+        }
+        assert_eq!(
+            "High".parse::<Effort>().unwrap_err().to_string(),
+            "the effort must be low, medium, high, xhigh, max"
+        );
     }
 }
