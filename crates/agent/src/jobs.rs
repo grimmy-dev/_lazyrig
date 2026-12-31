@@ -1,25 +1,64 @@
-//! The commands that run on while the turns go by.
+//! The commands and subagents that run on while the turns go by.
 
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
-use lazyrig_core::{id::ToolId, prompt::Running};
+use lazyrig_core::{
+    event::{EventKind, SubagentDone},
+    id::{JobId, SubagentId, ToolId},
+    prompt::Running,
+};
 use lazyrig_ports::Background;
 use parking_lot::Mutex;
-use tokio::time::timeout;
+use tokio::{sync::oneshot, time::timeout};
 use tokio_util::sync::CancellationToken;
 
 /// A job that ended.
-pub(crate) struct Ended {
-    pub id: ToolId,
-    /// How, in a few words.
-    pub how: Box<str>,
+pub(crate) enum Ended {
+    Shell {
+        id: ToolId,
+        /// How, in a few words.
+        how: Box<str>,
+    },
+    Subagent(Landed),
+}
+
+/// What a subagent leaves.
+pub(crate) struct Landed {
+    /// For the model that started it, on one line.
+    pub told: String,
+    /// For the user.
+    pub done: SubagentDone,
 }
 
 impl Ended {
+    pub(crate) fn id(&self) -> JobId {
+        match self {
+            Self::Shell { id, .. } => JobId::Shell(*id),
+            Self::Subagent(landed) => JobId::Subagent(landed.done.id),
+        }
+    }
+
+    /// How it ended, for the model.
+    pub(crate) fn how(&self) -> &str {
+        match self {
+            Self::Shell { how, .. } => how,
+            Self::Subagent(landed) => &landed.told,
+        }
+    }
+
     /// The line that tells the model.
     pub(crate) fn line(&self) -> String {
-        format!("[landed] {} shell {}", self.id, self.how)
+        let id = self.id();
+        format!("[landed] {id} {} {}", id.kind(), self.how())
+    }
+
+    /// The event that tells the user.
+    pub(crate) fn event(self) -> EventKind {
+        match self {
+            Self::Shell { id, how } => EventKind::ShellEnd { id, how },
+            Self::Subagent(landed) => EventKind::SubagentEnd(Box::new(landed.done)),
+        }
     }
 }
 
@@ -36,7 +75,7 @@ impl RunningJobs {
     }
 
     /// Tells one job to stop. False when no such job runs.
-    pub(crate) fn cancel(&self, id: ToolId) -> bool {
+    pub(crate) fn cancel(&self, id: JobId) -> bool {
         // Taken out first, so the lock is free again when the token fires.
         let find =
             |(job, cancel): &(Running, CancellationToken)| (job.id == id).then(|| cancel.clone());
@@ -70,12 +109,37 @@ impl Jobs {
             done,
             cancel,
         } = job;
-        self.running.0.lock().push((Running { id, label }, cancel));
-        self.ends.push(Box::pin(async move {
+        let end = async move {
             // The sender is gone without a word only when the job's task broke.
             let how = done.await.unwrap_or_else(|_| "crashed".into());
-            Ended { id, how }
-        }));
+            Ended::Shell { id, how }
+        };
+        self.push(JobId::Shell(id), label, cancel, Box::pin(end));
+    }
+
+    pub(crate) fn add_subagent(
+        &mut self,
+        id: SubagentId,
+        label: Box<str>,
+        cancel: CancellationToken,
+        done: oneshot::Receiver<Landed>,
+    ) {
+        let end = async move {
+            Ended::Subagent(done.await.unwrap_or_else(|_| Landed {
+                told: "crashed".to_owned(),
+                done: SubagentDone {
+                    id,
+                    how: "crashed".into(),
+                    reply: Box::default(),
+                },
+            }))
+        };
+        self.push(JobId::Subagent(id), label, cancel, Box::pin(end));
+    }
+
+    fn push(&mut self, id: JobId, label: Box<str>, cancel: CancellationToken, end: End) {
+        self.running.0.lock().push((Running { id, label }, cancel));
+        self.ends.push(end);
     }
 
     /// What runs now, oldest first.
@@ -89,7 +153,10 @@ impl Jobs {
             return Some(ended);
         }
         let ended = self.ends.next().await?;
-        self.running.0.lock().retain(|(job, _)| job.id != ended.id);
+        self.running
+            .0
+            .lock()
+            .retain(|(job, _)| job.id != ended.id());
         Some(ended)
     }
 
@@ -108,14 +175,14 @@ impl Jobs {
     }
 
     /// Stops one job and waits for its end. `None` when no such job runs.
-    pub(crate) async fn stop(&mut self, id: ToolId) -> Option<Ended> {
+    pub(crate) async fn stop(&mut self, id: JobId) -> Option<Ended> {
         if !self.running.cancel(id) {
             return None;
         }
         let mut others = Vec::new();
         let ended = loop {
             match self.next().await {
-                Some(ended) if ended.id == id => break Some(ended),
+                Some(ended) if ended.id() == id => break Some(ended),
                 Some(other) => others.push(other),
                 None => break None,
             }
@@ -132,7 +199,7 @@ impl Jobs {
         }
         let all = async { while self.next().await.is_some() {} };
         if timeout(max, all).await.is_err() {
-            tracing::warn!("a background command did not end in time");
+            tracing::warn!("background work did not end in time");
         }
     }
 }

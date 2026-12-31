@@ -40,7 +40,7 @@ pub(crate) fn answer(host: &Host, open: &mut Open, question: Ask) {
         }
         Ask::StopTask(id, reply) => {
             let is_stopping = id.parse().is_ok_and(|id| open.agent.stop_task(id));
-            let why = "no command with that id runs in the background, see /tasks";
+            let why = "nothing with that id runs in the background, see /tasks";
             let _ = reply.send(is_stopping.then_some(()).ok_or(why.into()));
         }
         Ask::Model(reply) => {

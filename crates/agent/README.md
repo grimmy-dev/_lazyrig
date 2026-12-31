@@ -13,7 +13,7 @@ handle and talks to the worker through its inbox.
 | `send` | queues a user line, never waits; a full inbox gives the text back |
 | `answer` | gives the answer to the open question: yes, always, no, or nobody is there; with none open it does nothing |
 | `set_params` | the model and its knobs from the next turn on |
-| `running`, `stop_task` | the background commands, and the end of one; the model hears of it |
+| `running`, `stop_task` | the background commands and subagents, and the end of one; the model hears of it |
 | `stop_turn` | cancels the running turn, the agent stays up |
 | `close` | stops the worker and waits; `Crashed` if it panicked |
 
@@ -43,6 +43,20 @@ model does without that call. A stop closes the question, so a late yes allows n
 A background command belongs to the agent, not to its turn, so a stop leaves it running. When it ends, the model reads
 `[landed] <id> …` before its next step. With no turn running, the end starts one, at most ten in a row without a line from
 you. `stop_task` is the agent's own tool, because the agent holds that work. `close` stops all of it and waits up to 4 s.
+
+## Subagents
+
+`start_subagent` gives one task to a subagent: one turn of the same engine, in a task of its own, at most 4 at once. It gets
+its ledger, context and tools from the `Children` port. Its own rig has no `Children`, so it cannot start another one.
+
+- It runs in the background like a command: a stop of the turn leaves it, `close` and `stop_task` end it, and its end is a
+  `[landed]` line. That line holds the digest only, and `SubagentEnd` has the whole reply for the user.
+- Its events carry its own scope, so a frontend can tell them from those of the session.
+- One question is open at a time in the whole session. The other agents wait for the answer.
+- `send_message` reaches it before its next step. One that comes in its last step is not read.
+- It ends after an hour, or after 50 steps.
+
+## Stop
 
 A running tool gets the stop signal and ends by itself. The turn waits for it, so what it did is always reported.
 

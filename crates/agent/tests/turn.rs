@@ -6,6 +6,7 @@ use lazyrig_agent::Agent;
 use lazyrig_core::{
     event::{Answer, ApprovalRequest, Cut, Event, EventKind, Failure},
     prompt::{Frame, StopReason, ToolCall, UsageDelta},
+    scope::Scope,
     status::Status,
 };
 use lazyrig_ports::ModelError;
@@ -390,6 +391,117 @@ async fn the_user_can_stop_a_job_and_change_the_model_between_turns() {
     let lines = ledger.lines.lock().unwrap().clone();
     let models = [1, 3].map(|i| lines[i].usage.clone().unwrap().model);
     assert_eq!(models.map(|m| m.to_string()), ["gemini-test", "other"]);
+    agent.close().await.unwrap();
+}
+
+/// A step that makes `calls`, each a tool and its arguments.
+fn calls_step(calls: &[(&str, &str)]) -> fakes::Script {
+    let call = |&(name, args): &(&str, &str)| {
+        Ok(Frame::Call(Box::new(ToolCall {
+            id: "1".into(),
+            name: name.into(),
+            args: args.into(),
+            extra: None,
+        })))
+    };
+    let mut frames: fakes::Script = calls.iter().map(call).collect();
+    frames.push(Ok(Frame::Done(StopReason::ToolUse)));
+    frames
+}
+
+const START: (&str, &str) = (
+    "start_subagent",
+    r#"{"name":"look around","instruction":"look at it"}"#,
+);
+
+#[tokio::test]
+async fn a_subagent_works_apart_and_its_result_comes_by_itself() {
+    let says = |text: &str, digest: Option<&str>| {
+        let mut frames = vec![Ok(Frame::Text(text.into()))];
+        frames.extend(digest.map(|digest| Ok(Frame::Digest(digest.into()))));
+        frames.push(Ok(Frame::Done(StopReason::End)));
+        frames
+    };
+    let message = ("send_message", r#"{"to":"sa000000","text":"also b"}"#);
+    let scripts = vec![
+        calls_step(&[START, message]),
+        says("started", None),
+        says("heard", None),
+    ];
+    // It asks, then it cannot start one of its own, then it reports.
+    let child_scripts = vec![
+        calls_step(&[("peek", "{}")]),
+        calls_step(&[START]),
+        says("all of it\nin full", Some("look → found")),
+    ];
+    let children = std::sync::Arc::<fakes::FakeChildren>::default();
+    let kept = std::sync::Arc::clone(&children.ledger);
+    let fed = std::sync::Arc::clone(&children.fed);
+    let (rig, mut events, setup, ledger) =
+        fakes::setup_with_children(scripts, child_scripts, children, false);
+    let agent = Agent::start_session(rig, setup, &CancellationToken::new());
+    agent.send("go".to_owned()).unwrap();
+
+    let id = "sa000000".parse().unwrap();
+    let (mut ends, mut asked, mut reply) = (0, None, None);
+    while ends < 2 {
+        let event = events.recv().await.unwrap();
+        match event.kind {
+            EventKind::Approval(_) => {
+                asked = Some(event.scope);
+                agent.answer(Answer::Yes);
+            }
+            EventKind::SubagentEnd(done) => reply = Some(done.reply),
+            EventKind::TurnEnd { .. } if event.scope == Scope::Session => ends += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(asked, Some(Scope::Subagent(id)));
+    assert_eq!(reply.as_deref(), Some("all of it\nin full"));
+    let lines = ledger.contents();
+    let told = "[landed] sa000000 subagent done: look → found (recall sa000000 gives all of it)";
+    assert_eq!(lines[..], ["go", "started", told, "heard"]);
+    assert_eq!(kept.contents(), ["look at it", "all of it\nin full"]);
+    assert_eq!(fed.lock().unwrap()[0], "saw {}\n\n[message] also b");
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn only_a_few_subagents_run_and_the_user_can_stop_one() {
+    let scripts = vec![calls_step(&[START; 5])];
+    let hang = || calls_step(&[("hang", "{}")]);
+    let (rig, mut events, setup, ledger) = fakes::setup_with_children(
+        scripts,
+        vec![hang(), hang(), hang(), hang()],
+        std::sync::Arc::default(),
+        false,
+    );
+    let agent = Agent::start_session(rig, setup, &CancellationToken::new());
+    agent.send("go".to_owned()).unwrap();
+    let mut failed = Vec::new();
+    loop {
+        let event = events.recv().await.unwrap();
+        match event.kind {
+            EventKind::Tool(tool) if event.scope == Scope::Session => failed.push(tool.failed),
+            EventKind::TurnEnd { .. } if event.scope == Scope::Session => break,
+            _ => {}
+        }
+    }
+    assert_eq!(failed, [false, false, false, false, true]);
+
+    let first = agent.running()[0].id;
+    assert!(agent.stop_task(first));
+    loop {
+        let event = events.recv().await.unwrap();
+        if matches!(event.kind, EventKind::TurnEnd { .. }) && event.scope == Scope::Session {
+            break;
+        }
+    }
+    assert_eq!(agent.running().len(), 3);
+    let told = format!("[landed] {first} subagent stopped: [stopped before the end]");
+    let line = &ledger.contents()[2];
+    assert!(line.starts_with(&told), "{line}");
+    // The others end with the session.
     agent.close().await.unwrap();
 }
 

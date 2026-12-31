@@ -83,7 +83,7 @@ fn model_use(used: &ModelUse) -> String {
     )
 }
 
-/// The background commands.
+/// The background commands and subagents.
 #[must_use]
 pub fn tasks(tasks: &[Running]) -> Vec<String> {
     if tasks.is_empty() {

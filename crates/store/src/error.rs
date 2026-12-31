@@ -27,6 +27,9 @@ pub enum StoreError {
     /// The project has no such session.
     #[error("this project has no session {0}")]
     NotFound(SessionId),
+    /// No subagent can be made: the session is closed, or no free id was found.
+    #[error("no subagent can start in this session")]
+    NoSubagent,
     /// Another process holds the session.
     #[error("session {id} is open in another lazyrig{}", .pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default())]
     Busy {

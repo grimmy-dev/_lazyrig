@@ -1,5 +1,6 @@
 //! What the application needs from the outside, as traits over core types.
 
+mod children;
 mod clock;
 mod context;
 mod credentials;
@@ -9,6 +10,7 @@ mod models;
 mod settings;
 mod tools;
 
+pub use children::{Child, Children};
 pub use clock::{Clock, Watch};
 pub use context::{Context, FoldRequest};
 pub use credentials::{CredentialSource, Credentials, KeyFuture};

@@ -6,13 +6,14 @@ use rusqlite::{Connection, ToSql};
 use crate::{Session, Store, StoreError};
 
 impl Session {
-    /// What this session used.
+    /// What this session used, its subagents included.
     ///
     /// # Errors
     /// Fails when the database cannot be read.
     pub fn usage(&self) -> Result<Report, StoreError> {
         let id = self.id.to_string();
-        report(&self.db.lock(), "WHERE session = ?1", &[&id])
+        let own = "WHERE session IN (SELECT id FROM sessions WHERE id = ?1 OR parent = ?1)";
+        report(&self.db.lock(), own, &[&id])
     }
 }
 

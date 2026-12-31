@@ -27,6 +27,7 @@ $ROOT/projects/<project key>/
 | `Session::spool` | keeps the output of a call as it comes, up to 16 MiB, with known secrets masked; `Session::output` reads it back |
 | `Ledger::save_fold` | replaces the summary that stands for the oldest turns; `Session::fold` reads it |
 | `Session::todo`, `save_todo` | the model's step list |
+| `Session::new_subagent`, `subagent_turn` | the rows of a subagent, a child of its session; `usage` counts them too |
 | `Session::skills`, `add_skill` | the loaded skills with their text, so an old session goes on as it was |
 | `Session::turn` | one turn in full, by its id, with the name and arguments of its tool calls |
 | `Session::lines_after` | the lines after a given one, so a turn reads only what is new |

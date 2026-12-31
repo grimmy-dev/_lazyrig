@@ -7,7 +7,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU32, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures_util::{StreamExt, stream};
@@ -18,13 +18,14 @@ use lazyrig_core::{
     ledger::{ArchiveFold, NewMessage, ToolRecord},
     prompt::{Frame, Msg, Part, Running, Step, StopReason, ToolCall, ToolDef, ToolResult},
     provider::{Dialect, EntityParams, Generation, ProviderRecord},
+    pulse::Pulse,
     scope::Scope,
-    time::{TickId, TickKind, WatchKind},
+    time::{Expiry, TickId, TickKind, WatchKind},
 };
 use lazyrig_ports::{
-    Background, Clock, Context, ContextError, FoldRequest, FrameStream, Ledger, LedgerError,
-    ModelCall, ModelError, Models, NamedFuture, NotSaved, PrepareFuture, PreparedCall, Settings,
-    Stops, ToolOutput, ToolRunner, Watch,
+    Background, Child, Children, Clock, Context, ContextError, FoldRequest, FrameStream, Ledger,
+    LedgerError, ModelCall, ModelError, Models, NamedFuture, NotSaved, PrepareFuture, PreparedCall,
+    Settings, Stops, ToolOutput, ToolRunner, Watch,
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -71,6 +72,8 @@ pub struct FakeContext {
     messages: Vec<Msg>,
     /// What each build got from the files that the user named.
     pub named: Arc<Mutex<Vec<String>>>,
+    /// Every tool result.
+    fed: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeContext {
@@ -103,6 +106,8 @@ impl Context for FakeContext {
     }
 
     fn feed(&mut self, results: Vec<ToolResult>) {
+        let texts = results.iter().map(|result| result.text.clone());
+        self.fed.lock().unwrap().extend(texts);
         self.messages.push(Msg::Tool(results));
     }
 
@@ -118,13 +123,22 @@ pub type Script = Vec<Result<Frame, ModelError>>;
 /// replies with the last tool result.
 struct FakeModels {
     scripts: Mutex<VecDeque<Script>>,
+    /// The same for the calls of subagents.
+    child_scripts: Mutex<VecDeque<Script>>,
     hang: bool,
 }
 
 impl Models for FakeModels {
     fn send(&self, call: ModelCall<'_>) -> FrameStream<'_> {
         assert!(call.system == SYSTEM || call.system == FOLD && call.tools.is_empty());
-        let script = self.scripts.lock().unwrap().pop_front();
+        // Only a session has the tool that starts a subagent.
+        let is_child = !call.tools.iter().any(|def| def.name == "start_subagent");
+        let scripts = if is_child && !call.tools.is_empty() {
+            &self.child_scripts
+        } else {
+            &self.scripts
+        };
+        let script = scripts.lock().unwrap().pop_front();
         let script = script.unwrap_or_else(|| match call.messages {
             [.., Msg::Assistant(parts), Msg::Tool(results)] => {
                 assert!(matches!(parts.last(), Some(Part::Call(_))), "{parts:?}");
@@ -210,8 +224,8 @@ fn job(agent: &CancellationToken, tool: &str) -> Background {
 /// `save` has started.
 pub static SAVING: Notify = Notify::const_new();
 
-/// `look` says what it was asked. `peek` does the same, once the user allows it. `save` runs until
-/// the turn stops.
+/// `look` says what it was asked. `peek` does the same, once the user allows it. `save` and
+/// `hang` run until the turn stops. Only `save` tells `SAVING`, so one test only can use it.
 struct FakeTools;
 
 impl ToolRunner for FakeTools {
@@ -239,6 +253,11 @@ impl ToolRunner for FakeTools {
                     params: "{}",
                 },
                 ToolDef {
+                    name: "hang",
+                    description: "",
+                    params: "{}",
+                },
+                ToolDef {
                     name: "save",
                     description: "",
                     params: "{}",
@@ -261,6 +280,8 @@ impl ToolRunner for FakeTools {
                 run: Box::pin(async {
                     if &*call.name == "save" {
                         SAVING.notify_one();
+                    }
+                    if matches!(&*call.name, "save" | "hang") {
                         stops.turn.cancelled().await;
                     }
                     ToolOutput {
@@ -342,7 +363,54 @@ impl Clock for FakeClock {
         _: Option<Duration>,
         _: CancellationToken,
     ) -> Box<dyn Watch> {
-        unreachable!("a turn arms no timer")
+        Box::new(FakeWatch)
+    }
+}
+
+/// A timer that never fires.
+struct FakeWatch;
+
+impl Watch for FakeWatch {
+    fn id(&self) -> TickId {
+        TickId::new(NonZeroU64::MIN)
+    }
+
+    fn pulse(&self) -> Pulse {
+        Pulse::new(Instant::now())
+    }
+
+    fn expired(&self) -> Option<Expiry> {
+        None
+    }
+
+    fn reclassify(&mut self, _: WatchKind) {}
+
+    fn finish(self: Box<Self>) -> Duration {
+        TURN
+    }
+}
+
+/// Gives subagents the ids `sa000000`, `sa000001` and so on, one ledger for all, and the fake tools.
+#[derive(Default)]
+pub struct FakeChildren {
+    made: AtomicU32,
+    pub ledger: Arc<FakeLedger>,
+    /// Every tool result that a subagent got.
+    pub fed: Arc<Mutex<Vec<String>>>,
+}
+
+impl Children for FakeChildren {
+    fn new_child(&self, _: &str, _: &EntityParams) -> Result<Child, LedgerError> {
+        let n = self.made.fetch_add(1, Ordering::Relaxed);
+        Ok(Child {
+            id: format!("sa{n:06}").parse().unwrap(),
+            ledger: Arc::clone(&self.ledger) as _,
+            ctx: Box::new(FakeContext {
+                fed: Arc::clone(&self.fed),
+                ..FakeContext::default()
+            }),
+            tools: Arc::new(FakeTools),
+        })
     }
 }
 
@@ -351,16 +419,28 @@ pub fn setup(
     scripts: Vec<Script>,
     hang: bool,
 ) -> (Arc<Rig>, mpsc::Receiver<Event>, Setup, Arc<FakeLedger>) {
+    setup_with_children(scripts, Vec::new(), Arc::default(), hang)
+}
+
+/// [`setup`] with subagents that play `child_scripts`.
+pub fn setup_with_children(
+    scripts: Vec<Script>,
+    child_scripts: Vec<Script>,
+    children: Arc<FakeChildren>,
+    hang: bool,
+) -> (Arc<Rig>, mpsc::Receiver<Event>, Setup, Arc<FakeLedger>) {
     let (events, rx) = mpsc::channel(256);
     let rig = Rig::new(
         Adapters {
             models: Arc::new(FakeModels {
                 scripts: Mutex::new(scripts.into()),
+                child_scripts: Mutex::new(child_scripts.into()),
                 hang,
             }),
             settings: Arc::new(FakeSettings::default()),
             tools: Arc::new(FakeTools),
             clock: Arc::new(FakeClock),
+            children: Some(children),
         },
         events,
     );

@@ -92,6 +92,44 @@ id!(SubSessionId, "ss", 6);
 id!(SubagentId, "sa", 6);
 id!(ConvId, "c", 7);
 
+/// Something that runs in the background.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum JobId {
+    /// A command, by the id of its output.
+    Shell(ToolId),
+    /// A subagent.
+    Subagent(SubagentId),
+}
+
+impl JobId {
+    /// What it is, as the model and the user read it.
+    #[must_use]
+    pub const fn kind(self) -> &'static str {
+        match self {
+            Self::Shell(_) => "shell",
+            Self::Subagent(_) => "subagent",
+        }
+    }
+}
+
+impl FromStr for JobId {
+    type Err = IdError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let shell = s.parse().map(Self::Shell);
+        shell.or_else(|_| s.parse().map(Self::Subagent))
+    }
+}
+
+impl fmt::Display for JobId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Shell(id) => id.fmt(f),
+            Self::Subagent(id) => id.fmt(f),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

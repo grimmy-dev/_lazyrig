@@ -28,9 +28,9 @@ pub enum Slash {
     Rename,
     /// Show the tokens and tool calls.
     Usage,
-    /// List the commands in the background.
+    /// List what runs in the background.
     Tasks,
-    /// Stop a command in the background.
+    /// Stop something in the background.
     Stop,
     /// Show or change the model.
     Model,
@@ -81,15 +81,10 @@ pub const COMMANDS: [SlashDef; 12] = [
     def(
         "tasks",
         "",
-        "list the commands in the background",
+        "list the commands and subagents in the background",
         Slash::Tasks,
     ),
-    def(
-        "stop",
-        "<id>",
-        "stop a command in the background",
-        Slash::Stop,
-    ),
+    def("stop", "<id>", "stop one of them", Slash::Stop),
     def(
         "model",
         "<provider/model> [effort]",

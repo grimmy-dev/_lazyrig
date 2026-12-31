@@ -11,7 +11,7 @@ what a tool does.
 | `edit_file` | `path`, `old`, `new`, `all?` | an exact piece of a file replaced, and the changed lines |
 | `write_file` | `path`, `content` | a new file, or the whole new content of an old one |
 | `delete` | `path` | a file or a folder moved to the OS trash |
-| `recall` | `id`, `offset?` | an old turn of this session, the whole output of a `shell` or `fetch_url` call, or a kept fact |
+| `recall` | `id`, `offset?` | an old turn of this session, all that a subagent did, the whole output of a `shell` or `fetch_url` call, or a kept fact |
 | `shell` | `cmd`, `timeout?`, `background?` | the output of a command, errors in place, and how it ended |
 | `fetch_url` | `url` | a web page as markdown, or a text file, and how to read on |
 | `write_todos` | `items` | the plan for the work: done steps stay, the rest is replaced |
@@ -19,6 +19,9 @@ what a tool does.
 | `complete_todos` | `ids` | the plan with those steps done |
 | `list_plugins` | `what` | your skills and what each is for, without those that only you can load |
 | `load_skill` | `name` | the instructions of a skill, which then stay for the session |
+
+`Tools::for_subagent` leaves out `write_todos`, `complete_todos` and `save_memory`. Its `recall` gives outputs and facts, but
+not the talk, and a skill that it loads does not stay in the session. What it has read counts for it alone.
 
 ## Rules
 

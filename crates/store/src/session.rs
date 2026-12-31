@@ -83,6 +83,12 @@ impl Session {
         if found == 0 {
             return Err(StoreError::NotFound(id));
         }
+        // After a crash its subagents look like they still run. None does: this process has the lock.
+        db.lock().execute(
+            "UPDATE sessions SET status = 'closed', ended_at = ?2
+             WHERE parent = ?1 AND ended_at IS NULL",
+            params![id.to_string(), now_ms()],
+        )?;
         Ok(Self::held(db, id, dir, lock))
     }
 
@@ -152,7 +158,8 @@ impl Session {
         // No row to update means an earlier try deleted it and then failed on the folder.
         let gone = deleted > 0
             || tx.execute(
-                "UPDATE sessions SET status = 'closed', ended_at = ?2 WHERE id = ?1",
+                "UPDATE sessions SET status = 'closed', ended_at = ?2
+                 WHERE id = ?1 OR parent = ?1 AND ended_at IS NULL",
                 params![id, now_ms()],
             )? == 0;
         tx.commit()?;

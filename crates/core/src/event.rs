@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use crate::{
-    id::{ConvId, ToolId},
+    id::{ConvId, SubagentId, ToolId},
     ledger::{TodoItem, Usage},
     prompt::RetryReason,
     provider::ProviderName,
@@ -52,6 +52,15 @@ pub enum EventKind {
         /// How, in a few words.
         how: Box<str>,
     },
+    /// A subagent started. Its own events have its scope, this one has the scope of who started it.
+    SubagentStart {
+        /// Its id.
+        id: SubagentId,
+        /// What it works on, in a few words.
+        name: Box<str>,
+    },
+    /// A subagent ended.
+    SubagentEnd(Box<SubagentDone>),
     /// The model changed its plan. Holds all of it.
     Todo(Box<[TodoItem]>),
     /// The oldest turns are being summed up, before the first model call of a turn.
@@ -73,6 +82,17 @@ pub enum EventKind {
     },
     /// A user line reached the ledger.
     Accepted(Accepted),
+}
+
+/// How a subagent ended.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SubagentDone {
+    /// Its id.
+    pub id: SubagentId,
+    /// How, in a word or two: `done`, or why not.
+    pub how: Box<str>,
+    /// Its reply, for the user. The model that started it gets a summary only.
+    pub reply: Box<str>,
 }
 
 /// Why a turn that did not fail has no whole reply.
@@ -100,6 +120,9 @@ impl Cut {
         }
     }
 }
+
+/// Most turns in a row that start by themselves, when background work ends. Then a user line must come first.
+pub const UNASKED_MAX: u8 = 10;
 
 /// Longest text, in bytes, that an "always" can cover.
 pub const ALWAYS_MAX: usize = 512;
@@ -270,6 +293,8 @@ pub const MARK_STEP_LIMIT: &str = "[step limit reached]";
 pub const MARK_NOT_ALLOWED: &str = "[stopped: a tool call was not allowed]";
 /// User stopped the turn.
 pub const MARK_CANCELLED: &str = "[cancelled by user]";
+/// Ends the line of a subagent that was stopped, by whoever did it or by its time limit.
+pub const MARK_STOPPED: &str = "[stopped before the end]";
 /// Stream died mid-reply.
 pub const MARK_TRUNCATED: &str = "[stream truncated]";
 /// Failure marker prefix; a word and `]` follow.

@@ -40,9 +40,9 @@ pub enum Ask {
     Rename(Box<str>, Reply<Box<str>>),
     /// What was used.
     Usage(UsageOf, Reply<Report>),
-    /// The commands that run in the background.
+    /// The commands and subagents that run in the background.
     Tasks(Reply<Vec<Running>>),
-    /// Stop the background command with this id.
+    /// Stop the one with this id.
     StopTask(Box<str>, Reply<()>),
     /// What the next turn runs on.
     Model(Reply<ModelInfo>),

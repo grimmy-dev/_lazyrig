@@ -4,19 +4,22 @@ use std::{fmt::Write, future::ready, sync::Arc, time::Duration};
 
 use futures_util::StreamExt;
 use lazyrig_core::{
-    event::{Accepted, Answer, ApprovalRequest, Cut, EventKind, Failure, MARK_CANCELLED, ToolDone},
-    id::ToolId,
+    event::{
+        Accepted, Answer, ApprovalRequest, Cut, EventKind, Failure, MARK_CANCELLED, MARK_STOPPED,
+        ToolDone,
+    },
+    id::JobId,
     ledger::{NewMessage, Role, ToolRecord, Turn, Usage},
     prompt::{Frame, Part, Step, StopReason, ToolCall, ToolDef, ToolResult, UsageDelta},
     provider::{ProviderName, ProviderRecord},
+    scope::Scope,
     status::Status,
     time::{TickId, TickKind},
 };
 use lazyrig_ports::{ModelCall, ModelError, NotSaved, PreparedCall, Settings, Stops, ToolOutput};
-use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use crate::{fold, named, rig::STOP_TASK, worker::Worker};
+use crate::{fold, jobs::Ended, named, rig::STOP_TASK, subagent, worker::Worker};
 
 /// Most model calls in one turn, so a model that loops on tools ends.
 const STEPS_MAX: usize = 50;
@@ -28,6 +31,15 @@ const REFUSED: &str =
 /// What the model reads when nobody can answer.
 const UNATTENDED: &str = "error: nobody is there to allow this call. Do without it, and say in your reply what is missing.";
 
+/// How a turn ended, for who waits for it.
+pub(crate) struct TurnResult {
+    pub(crate) status: Status,
+    /// What the turn was about, when the model said so.
+    pub(crate) digest: Option<Box<str>>,
+    /// The reply with its marker, or why there is none.
+    pub(crate) reply: String,
+}
+
 /// Run one turn for the user's `text`, the `landed` lines, or both: record them, call the model, record the
 /// reply.
 pub(crate) async fn run(
@@ -35,9 +47,11 @@ pub(crate) async fn run(
     text: Option<String>,
     landed: Vec<String>,
     cancel: &CancellationToken,
-) {
-    // Only what the user typed: a landed line quotes a command of the model.
-    let paths = text.as_deref().map(named::paths).unwrap_or_default();
+) -> TurnResult {
+    // Only what the user typed: a landed line quotes a command of the model, and the model wrote the task of a
+    // subagent.
+    let typed = text.as_deref().filter(|_| w.scope == Scope::Session);
+    let paths = typed.map(named::paths).unwrap_or_default();
     let clock = &w.rig.adapters.clock;
     let tick = clock.start(TickKind::Turn, w.scope, None, None);
     let mut turn = Turn::New;
@@ -61,7 +75,11 @@ pub(crate) async fn run(
         turn = Turn::Same;
     }
     let Some(conv) = conv else {
-        return;
+        return TurnResult {
+            status: Status::Closed,
+            digest: None,
+            reply: String::new(),
+        };
     };
     tracing::Span::current().record("conv", tracing::field::display(conv));
     w.emit(EventKind::TurnStart { conv }).await;
@@ -69,13 +87,15 @@ pub(crate) async fn run(
 
     let mut reply = Reply::default();
     let outcome = call_model(w, &paths, cancel, &mut reply).await;
-    finish(w, outcome, reply, tick).await;
+    finish(w, outcome, reply, tick).await
 }
 
 /// End a turn whose user line never reached the ledger. There is no conv to reply into.
-async fn fail(w: &mut Worker, failure: Failure, tick: TickId) {
+async fn fail(w: &mut Worker, failure: Failure, tick: TickId) -> TurnResult {
     let took = stop(w, tick);
     log_end(Status::Error, took, UsageDelta::default(), Some(&failure));
+    let mut reply = String::new();
+    failure.push_marker(&mut reply);
     w.emit(EventKind::Failed(Box::new(failure))).await;
     w.emit(EventKind::TurnEnd {
         status: Status::Error,
@@ -83,6 +103,11 @@ async fn fail(w: &mut Worker, failure: Failure, tick: TickId) {
         cut: None,
     })
     .await;
+    TurnResult {
+        status: Status::Error,
+        digest: None,
+        reply,
+    }
 }
 
 /// End the turn's tick and say how long it ran.
@@ -127,11 +152,12 @@ impl Outcome {
         }
     }
 
-    /// Append this outcome's marker to the reply, on its own line.
-    fn marker(&self, content: &mut String) {
+    /// Append this outcome's marker to the reply of `scope`, on its own line.
+    fn marker(&self, scope: Scope, content: &mut String) {
         let mark = match self {
             Self::Done => return,
-            Self::Cancelled => MARK_CANCELLED,
+            Self::Cancelled if scope == Scope::Session => MARK_CANCELLED,
+            Self::Cancelled => MARK_STOPPED,
             Self::Failed(failure) => {
                 new_line(content);
                 failure.push_marker(content);
@@ -319,10 +345,18 @@ async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Re
     let mut results = Vec::new();
     let mut said = Said::default();
     for call in step.calls() {
-        let prepared = if *call.name == *STOP_TASK.name {
-            stop_task(w, &call.args).await
-        } else {
-            or_stop(cancel, tools.prepare(call, stops)).await?
+        // A stop during the call before must not start new work, such as a subagent that would outlive the turn.
+        if cancel.is_cancelled() {
+            return Err(Outcome::Cancelled);
+        }
+        let has_children = w.rig.adapters.children.is_some();
+        let prepared = match &*call.name {
+            name if name == STOP_TASK.name => stop_task(w, &call.args).await,
+            name if has_children && name == subagent::START.name => {
+                subagent::start(w, &call.args).await
+            }
+            name if has_children && name == subagent::SEND.name => subagent::send(w, &call.args),
+            _ => or_stop(cancel, tools.prepare(call, stops)).await?,
         };
         let text = run_call(w, cancel, call, prepared, &mut said).await?;
         results.push(ToolResult {
@@ -331,7 +365,8 @@ async fn run_tools(w: &mut Worker, cancel: &CancellationToken, step: Step) -> Re
         });
     }
     // The model reads it before its next step. After the last result, because each one must answer its call.
-    let landed = w.landed().await;
+    let mut landed = w.landed().await;
+    landed.extend(w.messages());
     if let Some(last) = results.last_mut() {
         for line in landed {
             let _ = write!(last.text, "\n\n{line}");
@@ -441,10 +476,18 @@ async fn permit(
     };
     let settings = Arc::clone(&w.rig.adapters.settings);
     let always = request.always.clone();
-    if always
-        .as_ref()
-        .is_some_and(|arg| settings.is_allowed(name, arg))
-    {
+    let is_allowed = || {
+        let allowed = always.as_ref();
+        allowed.is_some_and(|arg| settings.is_allowed(name, arg))
+    };
+    if is_allowed() {
+        tracing::info!(tool = name, "allowed before");
+        return Ok(None);
+    }
+    let asks = Arc::clone(&w.rig.asks);
+    let _turn = or_stop(cancel, asks.turn.lock()).await?;
+    // Another agent can have got the "always" meanwhile.
+    if is_allowed() {
         tracing::info!(tool = name, "allowed before");
         return Ok(None);
     }
@@ -475,19 +518,18 @@ async fn remember(
     saved.unwrap_or_else(|_| Err(NotSaved("the save crashed".into())))
 }
 
-/// Ask the user and wait for the answer.
+/// Ask the user and wait for the answer. The caller holds the turn to ask.
 async fn ask_user(
     w: &mut Worker,
     cancel: &CancellationToken,
     request: ApprovalRequest,
 ) -> Result<Answer, Outcome> {
-    let (answer, answered) = oneshot::channel();
     // Open before the event goes out, so no answer comes too early.
-    *w.question.lock() = Some(answer);
+    let answered = w.rig.asks.open();
     w.emit(EventKind::Approval(Box::new(request))).await;
     let answer = or_stop(cancel, answered).await;
     // Closed on every way out, so a late yes finds no question.
-    *w.question.lock() = None;
+    w.rig.asks.close();
     // The handle is gone without an answer: nobody is there.
     Ok(answer?.unwrap_or(Answer::Unattended))
 }
@@ -504,22 +546,29 @@ pub(crate) async fn or_stop<T>(
     }
 }
 
-/// `stop_task`: ends one background command and says how it went, so its end is no news later.
+/// `stop_task`: ends one background command or subagent and says how it went, so its end is no news later.
 async fn stop_task(w: &mut Worker, args: &str) -> PreparedCall<'static> {
     let args: serde_json::Value = serde_json::from_str(args).unwrap_or_default();
     let id = args.get("id").and_then(|id| id.as_str());
-    let id = id.and_then(|id| id.trim().parse::<ToolId>().ok());
+    let id = id.and_then(|id| id.trim().parse::<JobId>().ok());
     let ended = match id {
         Some(id) => w.jobs.stop(id).await,
         None => None,
     };
     let failed = ended.is_none();
     let text = match ended {
-        Some(ended) => format!("stopped {} · {}", ended.id, ended.how),
-        None => "error: no command with that id runs in the background".to_owned(),
+        Some(ended) => {
+            let text = format!("stopped {} · {}", ended.id(), ended.how());
+            // The user saw it start, and its reply is for the user.
+            if matches!(ended, Ended::Subagent(_)) {
+                w.emit(ended.event()).await;
+            }
+            text
+        }
+        None => "error: nothing with that id runs in the background".to_owned(),
     };
     PreparedCall {
-        label: id.map(|id| id.as_str().into()).unwrap_or_default(),
+        label: id.map(|id| id.to_string().into()).unwrap_or_default(),
         ask: None,
         run: Box::pin(ready(ToolOutput {
             text,
@@ -544,10 +593,10 @@ fn millis(took: Duration) -> u32 {
 }
 
 /// Write the assistant line, then report how the turn ended. Every turn with a conv ends here.
-async fn finish(w: &mut Worker, outcome: Outcome, reply: Reply, tick: TickId) {
+async fn finish(w: &mut Worker, outcome: Outcome, reply: Reply, tick: TickId) -> TurnResult {
     let took = stop(w, tick);
     let mut content = reply.text;
-    outcome.marker(&mut content);
+    outcome.marker(w.scope, &mut content);
 
     // All-zero counts mean the model never answered: nothing worth storing.
     let usage = (reply.usage != UsageDelta::default()).then(|| Usage {
@@ -555,21 +604,24 @@ async fn finish(w: &mut Worker, outcome: Outcome, reply: Reply, tick: TickId) {
         model: Arc::from(&*w.params.model),
         counts: reply.usage,
     });
+    // A turn that did not finish has not done what its digest says.
+    let digest = reply.digest.filter(|_| matches!(outcome, Outcome::Done));
     let line = NewMessage {
         turn: Turn::Same,
         role: Role::Assistant,
-        content,
-        // A turn that did not finish has not done what its digest says.
-        digest: reply.digest.filter(|_| matches!(outcome, Outcome::Done)),
+        content: content.clone(),
+        digest: digest.clone(),
         usage,
         duration: Some(millis(took)),
     };
     // A reply that could not be saved makes the turn an error, whatever the model did.
-    let outcome = match w.ledger.append(line) {
-        Ok(_) => outcome,
+    let (outcome, digest) = match w.ledger.append(line) {
+        Ok(_) => (outcome, digest),
         Err(err) => {
             let detail = err.to_string().into();
-            Outcome::Failed(Failure::Ledger { detail })
+            let outcome = Outcome::Failed(Failure::Ledger { detail });
+            outcome.marker(w.scope, &mut content);
+            (outcome, None)
         }
     };
 
@@ -588,4 +640,9 @@ async fn finish(w: &mut Worker, outcome: Outcome, reply: Reply, tick: TickId) {
         w.emit(EventKind::Failed(Box::new(failure))).await;
     }
     w.emit(EventKind::TurnEnd { status, took, cut }).await;
+    TurnResult {
+        status,
+        digest,
+        reply: content,
+    }
 }

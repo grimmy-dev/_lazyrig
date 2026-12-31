@@ -19,7 +19,7 @@ use lazyrig_tui::protocol::Opened;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::setup;
+use crate::{setup, subagents::Subagents};
 
 /// Event slots between the agents and the frontend.
 const EVENTS: usize = 256;
@@ -139,14 +139,21 @@ impl Host {
         // Each session has its own clock and tools: nothing of one can end up in the next.
         let clock: Arc<dyn Clock> = Arc::new(Ticker::new(Timeouts::default));
         let tools = Tools::new(&self.project, Arc::clone(&clock), Arc::clone(&session));
+        let limit = self.config.limits().auto_compaction_limit;
+        let children = Subagents {
+            project: self.project.clone(),
+            session: Arc::clone(&session),
+            clock: Arc::clone(&clock),
+            limit,
+        };
         let adapters = Adapters {
             models: Arc::clone(&self.client) as _,
             settings: Arc::clone(&self.config) as _,
             tools: Arc::new(tools),
             clock,
+            children: Some(Arc::new(children)),
         };
         let (events_tx, events) = mpsc::channel(EVENTS);
-        let limit = self.config.limits().auto_compaction_limit;
         let setup = Setup {
             scope: Scope::Session,
             params: params.clone(),

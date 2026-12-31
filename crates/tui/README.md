@@ -31,6 +31,8 @@ The screens of lazyrig. Today that is `plain`, the line frontend; the full-scree
 - When the model changes its plan, all of it follows: `1 [x] read the lexer`, `2 [>] split it`.
 - A piped stdin never answers. The question then goes to the terminal that started lazyrig. With no terminal, as in
   CI, the call is refused and the turn goes on.
+- A subagent shows when it starts, when it asks and when it ends, with its reply. Its steps are not shown.
+- When the input ends while a subagent runs, the session waits for it, so a script gets the result.
 - `--yes` allows every call, dangerous ones too, and still shows each question. It remembers nothing.
 - Each turn ends with a footer: `* done in 3.2s`, or why it failed. `Options::usage` adds its tokens, with
   cached ones apart: `* done in 3.2s · 24 in, 7 out, 5 cached`.

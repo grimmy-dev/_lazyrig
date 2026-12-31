@@ -9,6 +9,7 @@ mod logging;
 mod provider;
 mod sessions;
 mod setup;
+mod subagents;
 
 use std::{
     env,

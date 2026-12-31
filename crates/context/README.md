@@ -31,6 +31,9 @@ messages and never reads the database.
   oldest half and saves that, and one line `<first id>…<last id> <summary>` stands for those turns from then on. The turns
   stay in the store, so `recall` still finds each one.
 
+`TaskContext` is the one of a subagent: its task and its own steps, and nothing of the talk. It has one turn, so there is
+nothing to archive; only old tool results are dropped.
+
 ## Test
 
 ```sh

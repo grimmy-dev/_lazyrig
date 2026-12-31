@@ -5,9 +5,9 @@ use lazyrig_core::{
     ledger::{ArchiveFold, NewMessage, Role, ToolRecord, Turn},
 };
 use lazyrig_ports::{Ledger, LedgerError};
-use rusqlite::{ErrorCode, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
-use crate::{Session, StoreError, id::numbered, now_ms, redact::redact};
+use crate::{Session, StoreError, db::Db, id::numbered, now_ms, redact::redact};
 
 /// Largest line, in bytes. Above any model's context window.
 const LINE_MAX: usize = 1 << 20;
@@ -68,33 +68,41 @@ impl Session {
     /// # Errors
     /// Fails when the database cannot be read or holds an unknown role.
     pub fn turn(&self, id: ConvId) -> Result<Option<StoredTurn>, StoreError> {
-        let key = params![self.id.to_string(), conv_number(id)];
-        let conn = self.db.lock();
-        let mut query = conn.prepare(
-            "SELECT id, role, conv, digest, content FROM messages
-             WHERE session = ?1 AND conv = ?2 ORDER BY id",
-        )?;
-        let lines = read_lines(query.query(key)?)?;
-        if lines.is_empty() {
-            return Ok(None);
-        }
-        let mut query = conn.prepare(
-            "SELECT name, substr(args, 1, 200), output FROM tools
-             WHERE session = ?1 AND conv = ?2 ORDER BY id",
-        )?;
-        let tools = query.query_map(key, |row| {
-            let output: Option<String> = row.get(2)?;
-            Ok((row.get(0)?, row.get(1)?, output))
-        })?;
-        let tools = tools.map(|row| {
-            let (name, args, output) = row?;
-            let output = output.map(|id| id.parse()).transpose();
-            let output = output.map_err(|_| StoreError::Corrupt("output id"))?;
-            Ok(StoredCall { name, args, output })
-        });
-        let tools = tools.collect::<Result<_, StoreError>>()?;
-        Ok(Some(StoredTurn { lines, tools }))
+        read_turn(&self.db.lock(), &self.id.to_string(), conv_number(id))
     }
+}
+
+/// Turn `conv` of the session or subagent `id`.
+pub(crate) fn read_turn(
+    db: &Connection,
+    id: &str,
+    conv: i64,
+) -> Result<Option<StoredTurn>, StoreError> {
+    let key = params![id, conv];
+    let mut query = db.prepare(
+        "SELECT id, role, conv, digest, content FROM messages
+         WHERE session = ?1 AND conv = ?2 ORDER BY id",
+    )?;
+    let lines = read_lines(query.query(key)?)?;
+    if lines.is_empty() {
+        return Ok(None);
+    }
+    let mut query = db.prepare(
+        "SELECT name, substr(args, 1, 200), output FROM tools
+         WHERE session = ?1 AND conv = ?2 ORDER BY id",
+    )?;
+    let tools = query.query_map(key, |row| {
+        let output: Option<String> = row.get(2)?;
+        Ok((row.get(0)?, row.get(1)?, output))
+    })?;
+    let tools = tools.map(|row| {
+        let (name, args, output) = row?;
+        let output = output.map(|id| id.parse()).transpose();
+        let output = output.map_err(|_| StoreError::Corrupt("output id"))?;
+        Ok(StoredCall { name, args, output })
+    });
+    let tools = tools.collect::<Result<_, StoreError>>()?;
+    Ok(Some(StoredTurn { lines, tools }))
 }
 
 /// Reads rows of id, role, conv, digest and content.
@@ -114,48 +122,20 @@ fn read_lines(mut rows: rusqlite::Rows<'_>) -> Result<Vec<Line>, StoreError> {
 
 impl Ledger for Session {
     fn append(&self, msg: NewMessage) -> Result<ConvId, LedgerError> {
-        check(&msg)?;
         // Held to the end, so no line lands in a session that closes meanwhile.
         let closed = self.closed.lock();
         if *closed {
             return Err(LedgerError::Invalid("the session is closed".into()));
         }
-        insert(self, &msg).map_err(ledger_error)?
+        append(&self.db, &self.id.to_string(), &msg)
     }
 
     fn record_tool(&self, tool: ToolRecord<'_>) -> Result<(), LedgerError> {
-        let status = if tool.failed { "error" } else { "success" };
-        let args = redact(&tool.args[..tool.args.floor_char_boundary(ARGS_MAX)]);
         let closed = self.closed.lock();
         if *closed {
             return Err(LedgerError::Invalid("the session is closed".into()));
         }
-        // The conv comes from the last line, so a call before any line writes no row.
-        let written = self
-            .db
-            .lock()
-            .prepare_cached(
-                "INSERT INTO tools (session, conv, name, status, at, duration, bytes, args, output)
-                 SELECT session, conv, ?2, ?3, ?4, ?5, ?6, ?7, ?8 FROM messages
-                 WHERE session = ?1 ORDER BY id DESC LIMIT 1",
-            )
-            .and_then(|mut insert| {
-                insert.execute(params![
-                    self.id.to_string(),
-                    tool.name,
-                    status,
-                    now_ms(),
-                    tool.duration,
-                    i64::try_from(tool.bytes).unwrap_or(i64::MAX),
-                    args,
-                    tool.output.as_ref().map(ToolId::as_str),
-                ])
-            })
-            .map_err(ledger_error)?;
-        if written == 0 {
-            return Err(LedgerError::Invalid("no conv to join".into()));
-        }
-        Ok(())
+        record_tool(&self.db, &self.id.to_string(), &tool)
     }
 
     fn save_fold(&self, fold: &ArchiveFold) -> Result<(), LedgerError> {
@@ -165,6 +145,43 @@ impl Ledger for Session {
         }
         self.write_fold(fold).map_err(ledger_error)
     }
+}
+
+/// Saves a line of the session or subagent `id`.
+pub(crate) fn append(db: &Db, id: &str, msg: &NewMessage) -> Result<ConvId, LedgerError> {
+    check(msg)?;
+    insert(db, id, msg).map_err(ledger_error)?
+}
+
+/// Saves a tool call in the last conv of the session or subagent `id`.
+pub(crate) fn record_tool(db: &Db, id: &str, tool: &ToolRecord<'_>) -> Result<(), LedgerError> {
+    let status = if tool.failed { "error" } else { "success" };
+    let args = redact(&tool.args[..tool.args.floor_char_boundary(ARGS_MAX)]);
+    // The conv comes from the last line, so a call before any line writes no row.
+    let written = db
+        .lock()
+        .prepare_cached(
+            "INSERT INTO tools (session, conv, name, status, at, duration, bytes, args, output)
+             SELECT session, conv, ?2, ?3, ?4, ?5, ?6, ?7, ?8 FROM messages
+             WHERE session = ?1 ORDER BY id DESC LIMIT 1",
+        )
+        .and_then(|mut insert| {
+            insert.execute(params![
+                id,
+                tool.name,
+                status,
+                now_ms(),
+                tool.duration,
+                i64::try_from(tool.bytes).unwrap_or(i64::MAX),
+                args,
+                tool.output.as_ref().map(ToolId::as_str),
+            ])
+        })
+        .map_err(ledger_error)?;
+    if written == 0 {
+        return Err(LedgerError::Invalid("no conv to join".into()));
+    }
+    Ok(())
 }
 
 /// The rules a line must keep, checked before any write.
@@ -184,14 +201,13 @@ fn check(msg: &NewMessage) -> Result<(), LedgerError> {
 
 /// Writes the line and the session's time in one transaction. The outer error is SQLite's, the inner one a
 /// refusal; both leave nothing written.
-fn insert(session: &Session, msg: &NewMessage) -> rusqlite::Result<Result<ConvId, LedgerError>> {
-    let id = session.id.to_string();
+fn insert(db: &Db, id: &str, msg: &NewMessage) -> rusqlite::Result<Result<ConvId, LedgerError>> {
     let now = now_ms();
-    let mut db = session.db.lock();
+    let mut db = db.lock();
     let tx = db.transaction()?;
     let last: Option<i64> = tx
         .prepare_cached("SELECT conv FROM messages WHERE session = ?1 ORDER BY id DESC LIMIT 1")?
-        .query_row([&id], |row| row.get(0))
+        .query_row([id], |row| row.get(0))
         .optional()?;
     let conv = match (msg.turn, last) {
         (Turn::New, None) => 0,

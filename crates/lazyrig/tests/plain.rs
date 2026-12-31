@@ -168,7 +168,7 @@ fn one_run_can_leave_a_session_and_come_back_to_it() {
         "  not a session id, see /sessions\n",
         "  nothing used yet\n",
         "  nothing runs in the background\n",
-        "  no command with that id runs",
+        "  nothing with that id runs",
         "  limits.auto_compaction_limit  150000",
     ] {
         assert!(shown.contains(want), "{want:?}: {shown}");

@@ -45,17 +45,17 @@ enum What {
     Skills,
 }
 
-/// Checks a call. It needs no yes: the user put the skill there.
+/// Checks a call. It needs no yes: the user put the skill there. With a `session` it stays loaded in it.
 pub(crate) fn prepare_load<'a>(
     skills: &Skills,
-    session: &Arc<Session>,
+    session: Option<&Arc<Session>>,
     args: &str,
 ) -> PreparedCall<'a> {
     let Load { name } = match serde_json::from_str(args) {
         Ok(args) => args,
         Err(err) => return failed("", err.into()),
     };
-    let (skills, session) = (skills.clone(), Arc::clone(session));
+    let (skills, session) = (skills.clone(), session.map(Arc::clone));
     PreparedCall {
         label: printable(&name),
         ask: None,
@@ -65,7 +65,9 @@ pub(crate) fn prepare_load<'a>(
                 if loaded.skill.only_user {
                     return Err(ToolError::OnlyUser);
                 }
-                session.add_skill(&name, &loaded.text)?;
+                if let Some(session) = session {
+                    session.add_skill(&name, &loaded.text)?;
+                }
                 Ok(loaded.text.into())
             };
             output(blocking(move |_| load()).await)

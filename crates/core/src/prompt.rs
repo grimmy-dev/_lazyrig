@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::id::ToolId;
+use crate::id::JobId;
 
 /// One block of a message.
 #[derive(Clone, PartialEq, Debug)]
@@ -154,12 +154,12 @@ pub enum Frame {
     Done(StopReason),
 }
 
-/// A command that runs in the background.
+/// A command or a subagent that runs in the background.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Running {
-    /// The id of its output.
-    pub id: ToolId,
-    /// The command, on one line and cut when long.
+    /// Its id.
+    pub id: JobId,
+    /// The command or the name, on one line and cut when long.
     pub label: Box<str>,
 }
 

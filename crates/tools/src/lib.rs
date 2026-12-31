@@ -65,6 +65,20 @@ const DEFS: [ToolDef; 14] = [
     skill::LIST,
     skill::LOAD,
 ];
+/// The tools of a subagent. It has no plan and no memory of its own, and those of the session are not for it.
+const SUBAGENT_DEFS: [ToolDef; 11] = [
+    read_file::DEF,
+    list_dir::DEF,
+    search_files::DEF,
+    edit_file::DEF,
+    write_file::DEF,
+    delete::DEF,
+    shell::DEF,
+    fetch_url::DEF,
+    recall::DEF,
+    skill::LIST,
+    skill::LOAD,
+];
 /// Longest label, in chars.
 const LABEL_MAX: usize = 80;
 
@@ -82,6 +96,9 @@ pub struct Tools {
     memory: Arc<[PathBuf; 2]>,
     live: Live,
     skills: Skills,
+    /// What it offers. A call of any other tool fails.
+    defs: &'static [ToolDef],
+    is_subagent: bool,
 }
 
 impl Tools {
@@ -97,18 +114,33 @@ impl Tools {
             pages: Arc::default(),
             live: Live::default(),
             skills: Skills::at(&project.home),
+            defs: &DEFS,
+            is_subagent: false,
+        }
+    }
+
+    /// The tools of a subagent of `session`. What it has read counts for it alone, so it changes no file blindly.
+    #[must_use]
+    pub fn for_subagent(project: &Project, clock: Arc<dyn Clock>, session: Arc<Session>) -> Self {
+        Self {
+            defs: &SUBAGENT_DEFS,
+            is_subagent: true,
+            ..Self::new(project, clock, session)
         }
     }
 }
 
 impl ToolRunner for Tools {
     fn defs(&self) -> &[ToolDef] {
-        &DEFS
+        self.defs
     }
 
     fn prepare<'a>(&'a self, call: &'a ToolCall, stops: Stops<'a>) -> PrepareFuture<'a> {
         Box::pin(async move {
             let (args, stop) = (&call.args, stops.turn);
+            if !self.defs.iter().any(|def| *def.name == *call.name) {
+                return failed("", ToolError::UnknownTool);
+            }
             match &*call.name {
                 "read_file" => {
                     self.prepare_as::<read_file::Args>("read_file", args, stop)
@@ -138,7 +170,10 @@ impl ToolRunner for Tools {
                 "write_todos" => todo::prepare_write(&self.session, args),
                 "complete_todos" => todo::prepare_complete(&self.session, args),
                 "list_plugins" => skill::prepare_list(&self.skills, args),
-                "load_skill" => skill::prepare_load(&self.skills, &self.session, args),
+                "load_skill" => {
+                    let session = (!self.is_subagent).then_some(&self.session);
+                    skill::prepare_load(&self.skills, session, args)
+                }
                 _ => failed("", ToolError::UnknownTool),
             }
         })
@@ -750,6 +785,56 @@ pub(crate) mod tests {
         for id in ["c0000009", "t0000000", "x"] {
             let got = run(&tools, "recall", &json!({"id": id})).await;
             assert!(got.contains("no such id"), "{got}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_subagent_has_its_own_tools_and_its_work_can_be_read_when_it_is_over() {
+        let (_home, root, tools) = project();
+        let clock = Arc::new(Ticker::new(Timeouts::default));
+        let session = Arc::clone(&tools.session);
+        let own = Tools::for_subagent(&project_in(root.clone()), clock, session);
+        fs::write(root.join("a"), "one\n").unwrap();
+        run(&tools, "read_file", &json!({"path": "a"})).await;
+        // What the parent has read is new to the subagent.
+        let edit = json!({"path": "a", "old": "one", "new": "two"});
+        let got = run(&own, "edit_file", &edit).await;
+        assert!(got.contains("read the file first"), "{got}");
+
+        let params = EntityParams {
+            provider: "p".parse().unwrap(),
+            model: "m1".into(),
+            generation: Generation::default(),
+        };
+        let line = |turn, role, content: &str| NewMessage {
+            turn,
+            role,
+            content: content.to_owned(),
+            digest: None,
+            usage: None,
+            duration: None,
+        };
+        let child = tools.session.new_subagent(&params).unwrap();
+        let id = json!({"id": child.id().as_str()});
+        child.append(line(Turn::New, Role::User, "task")).unwrap();
+        let got = run(&tools, "recall", &id).await;
+        assert!(got.contains("still works"), "{got}");
+        let reply = line(Turn::Same, Role::Assistant, "found");
+        child.append(reply).unwrap();
+        let got = run(&tools, "recall", &id).await;
+        assert!(got.contains("user: task\nassistant: found"), "{got}");
+
+        // It reads no talk, and it has no memory or plan to write.
+        let first = line(Turn::New, Role::User, "private talk");
+        tools.session.append(first).unwrap();
+        for (name, args, why) in [
+            ("recall", json!({"id": "c0000000"}), "no such id"),
+            ("recall", id, "no such id"),
+            ("save_memory", json!({}), "no such tool"),
+            ("write_todos", json!({"items": []}), "no such tool"),
+        ] {
+            let got = run(&own, name, &args).await;
+            assert!(got.contains(why), "{name}: {got}");
         }
     }
 

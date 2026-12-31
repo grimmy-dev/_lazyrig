@@ -3,7 +3,7 @@
 use std::{error::Error, fmt, sync::Arc};
 
 use lazyrig_core::{
-    event::Answer, id::ToolId, prompt::Running, provider::EntityParams, scope::Scope,
+    event::Answer, id::JobId, prompt::Running, provider::EntityParams, scope::Scope,
 };
 use lazyrig_ports::{Context, Ledger};
 use parking_lot::Mutex;
@@ -11,13 +11,13 @@ use tokio::{
     sync::{
         Notify,
         mpsc::{self, error::TrySendError},
-        oneshot,
     },
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    asks::Asks,
     jobs::RunningJobs,
     rig::Rig,
     worker::{Input, Worker},
@@ -77,9 +77,6 @@ impl Error for AgentError {}
 /// The running turn's token, shared by the handle and the worker. `None` while idle.
 pub(crate) type TurnStop = Arc<Mutex<Option<CancellationToken>>>;
 
-/// Where the answer to the open question goes, shared like [`TurnStop`]. `None` with no question open.
-pub(crate) type OpenQuestion = Arc<Mutex<Option<oneshot::Sender<Answer>>>>;
-
 /// What the next turn runs on, when it changed. Shared like [`TurnStop`].
 pub(crate) type NextParams = Arc<Mutex<Option<EntityParams>>>;
 
@@ -87,7 +84,6 @@ pub(crate) type NextParams = Arc<Mutex<Option<EntityParams>>>;
 #[derive(Clone, Default)]
 pub(crate) struct Shared {
     pub(crate) turn_stop: TurnStop,
-    pub(crate) question: OpenQuestion,
     pub(crate) next_params: NextParams,
     pub(crate) running: RunningJobs,
     /// The user stopped a job.
@@ -100,6 +96,7 @@ pub struct Agent {
     inbox: mpsc::Sender<Input>,
     token: CancellationToken,
     shared: Shared,
+    asks: Arc<Asks>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -112,6 +109,7 @@ impl Agent {
         let token = root.child_token();
         let shared = Shared::default();
         let scope = setup.scope;
+        let asks = Arc::clone(&rig.asks);
         let worker = Worker::new(rig, setup, rx, token.clone(), shared.clone());
         let task = tokio::spawn(worker.run());
         Self {
@@ -119,6 +117,7 @@ impl Agent {
             inbox,
             token,
             shared,
+            asks,
             task: Some(task),
         }
     }
@@ -144,12 +143,10 @@ impl Agent {
         }
     }
 
-    /// Answer the open `Approval`. With none open it does nothing, so a late yes allows nothing.
+    /// Answer the open `Approval`, of this agent or of a subagent. With none open it does nothing, so a late yes
+    /// allows nothing.
     pub fn answer(&self, answer: Answer) {
-        if let Some(question) = self.shared.question.lock().take() {
-            // The turn may have stopped just now: then nobody waits for it.
-            let _ = question.send(answer);
-        }
+        self.asks.answer(answer);
     }
 
     /// Run the next turns on `params`. A running turn ends on what it started with.
@@ -157,16 +154,15 @@ impl Agent {
         *self.shared.next_params.lock() = Some(params);
     }
 
-    /// The commands that run in the background now, oldest first.
+    /// The commands and subagents that run in the background now, oldest first.
     #[must_use]
     pub fn running(&self) -> Vec<Running> {
         self.shared.running.list()
     }
 
-    /// Stop one background command. Its end comes as an event, and the model hears of it. False when no such
-    /// command runs.
+    /// Stop one of them. Its end comes as an event, and the model hears of it. False when no such one runs.
     #[must_use]
-    pub fn stop_task(&self, id: ToolId) -> bool {
+    pub fn stop_task(&self, id: JobId) -> bool {
         let is_running = self.shared.running.cancel(id);
         if is_running {
             self.shared.job_stopped.notify_one();

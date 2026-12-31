@@ -11,9 +11,11 @@ use std::{
 use lazyrig_core::{
     event::{
         Answer, ApprovalRequest, CredError, Cut, Event, EventKind, Failure, FileChange, ToolDone,
+        UNASKED_MAX,
     },
     ledger::todo_lines,
     prompt::UsageDelta,
+    scope::Scope,
     status::Status,
 };
 use tokio::{
@@ -142,76 +144,81 @@ pub async fn run_on(
     let mut end = PlainEnd::default();
     let tty = matches!(answers, Answers::Input);
     let mut answers = Source::new(answers);
+    // Subagents that run, and whether the input is over: then the session ends with the last one.
+    let mut subagents = 0_usize;
+    let mut is_over = false;
+    // Turns that started by themselves since the last line. After too many the agent waits for a line.
+    let mut unasked = 0_u8;
 
     loop {
+        if is_over && (subagents == 0 || unasked >= UNASKED_MAX) {
+            break;
+        }
         // A pipe gets no prompt, so a log holds no noise.
-        if tty {
+        if tty && !is_over {
             ask!("› ");
         }
 
+        let next = next_input(&mut lines, is_over, &mut events, &mut interrupts).await;
         let mut first = None;
-        let line = select! {
-            biased;
-            () = interrupts.next() => {
+        match next {
+            Next::Gone => break,
+            Next::Interrupted => {
                 end.interrupted = true;
                 break;
             }
-            line = lines.next_line() => line,
-            // A background command ended, and the model goes on by itself.
-            event = events.recv() => match event {
-                None => break,
-                Some(event) => {
-                    if tty {
-                        say!();
-                    }
-                    first = Some(event);
-                    Ok(None)
+            Next::Over => {
+                is_over = true;
+                if subagents > 0 {
+                    say!("  waiting for {subagents} in the background, Ctrl-C ends it");
                 }
-            },
-        };
-
-        match line {
-            Ok(Some(line)) => {
-                let outcome = select! {
-                    biased;
-                    () = interrupts.next() => {
-                        end.interrupted = true;
+                continue;
+            }
+            Next::Event(event) if event.scope != Scope::Session => {
+                let mut asker = Asker::new(options, &mut lines, &mut answers);
+                if from_subagent(event, &commands, &mut interrupts, &mut asker).await {
+                    end.interrupted = true;
+                    break;
+                }
+                continue;
+            }
+            Next::Event(event) => {
+                if tty {
+                    say!();
+                }
+                first = Some(event);
+                unasked = unasked.saturating_add(1);
+            }
+            Next::Line(line) => match read_line(&line, &commands, &mut interrupts).await {
+                None => {
+                    end.interrupted = true;
+                    break;
+                }
+                Some(Outcome::Show(rows)) => {
+                    show(&rows);
+                    continue;
+                }
+                Some(Outcome::Opened(opened)) => {
+                    events = opened.events;
+                    (subagents, unasked) = (0, 0);
+                    say!("{}", opened.header);
+                    if let Some(id) = opened.left {
+                        say!("  to go back: /resume {id}");
+                    }
+                    continue;
+                }
+                Some(Outcome::Send(rows, text)) => {
+                    show(&rows);
+                    unasked = 0;
+                    if commands.send(Command::Send { text }).await.is_err() {
                         break;
                     }
-                    outcome = read_line(&line, &commands) => outcome,
-                };
-                match outcome {
-                    None => continue,
-                    Some(Outcome::Show(rows)) => {
-                        show(&rows);
-                        continue;
-                    }
-                    Some(Outcome::Opened(opened)) => {
-                        events = opened.events;
-                        say!("{}", opened.header);
-                        if let Some(id) = opened.left {
-                            say!("  to go back: /resume {id}");
-                        }
-                        continue;
-                    }
-                    Some(Outcome::Send(rows, text)) => {
-                        show(&rows);
-                        if commands.send(Command::Send { text }).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Outcome::Exit | Outcome::Gone) => break,
                 }
-            }
-            Ok(None) | Err(_) if first.is_none() => break,
-            Ok(None) | Err(_) => {}
+                Some(Outcome::Exit | Outcome::Gone) => break,
+            },
         }
 
-        let mut asker = Asker {
-            yes: options.yes,
-            input: &mut lines,
-            source: &mut answers,
-        };
+        let mut asker = Asker::new(options, &mut lines, &mut answers);
         let turn = wait_turn(
             options,
             &commands,
@@ -225,6 +232,7 @@ pub async fn run_on(
             None => break,
             Some(turn) => {
                 end.last_failed = turn.failed;
+                subagents = (subagents + turn.started).saturating_sub(turn.ended);
                 if turn.interrupted {
                     end.interrupted = true;
                     break;
@@ -236,14 +244,68 @@ pub async fn run_on(
     end
 }
 
-/// What a typed line leads to. `None` for an empty one.
-async fn read_line(line: &str, commands: &mpsc::Sender<Command>) -> Option<Outcome> {
-    Some(match parse(line) {
-        Parsed::Empty => return None,
-        Parsed::Text(text) => Outcome::Send(Vec::new(), text.to_owned()),
-        Parsed::Slash(slash, rest) => slash::run(slash, rest, commands).await,
-        Parsed::Skill(name, rest) => slash::load_skill(name, rest, line, commands).await,
-    })
+/// What comes while no turn runs.
+enum Next {
+    Line(String),
+    /// Something in the background ended, and the model goes on by itself. Or a subagent sends its own events.
+    Event(Event),
+    /// The input has ended.
+    Over,
+    Interrupted,
+    /// The agent is gone.
+    Gone,
+}
+
+/// Waits for the next line or event. With `is_over` no line comes any more. The steps of a subagent are skipped here:
+/// only its questions are for the user.
+async fn next_input(
+    lines: &mut Lines<impl AsyncBufRead + Unpin>,
+    is_over: bool,
+    events: &mut mpsc::Receiver<Event>,
+    interrupts: &mut Interrupts,
+) -> Next {
+    loop {
+        let event = select! {
+            biased;
+            () = interrupts.next() => return Next::Interrupted,
+            line = lines.next_line(), if !is_over => return match line {
+                Ok(Some(line)) => Next::Line(line),
+                Ok(None) | Err(_) => Next::Over,
+            },
+            event = events.recv() => event,
+        };
+        match event {
+            None => return Next::Gone,
+            Some(event)
+                if event.scope == Scope::Session
+                    || matches!(event.kind, EventKind::Approval(_)) =>
+            {
+                return Next::Event(event);
+            }
+            Some(_) => {}
+        }
+    }
+}
+
+/// What a typed line leads to. `None` when the user interrupted it.
+async fn read_line(
+    line: &str,
+    commands: &mpsc::Sender<Command>,
+    interrupts: &mut Interrupts,
+) -> Option<Outcome> {
+    let read = async {
+        match parse(line) {
+            Parsed::Empty => Outcome::Show(Vec::new()),
+            Parsed::Text(text) => Outcome::Send(Vec::new(), text.to_owned()),
+            Parsed::Slash(slash, rest) => slash::run(slash, rest, commands).await,
+            Parsed::Skill(name, rest) => slash::load_skill(name, rest, line, commands).await,
+        }
+    };
+    select! {
+        biased;
+        () = interrupts.next() => None,
+        outcome = read => Some(outcome),
+    }
 }
 
 /// The lines of a command.
@@ -257,6 +319,9 @@ fn show(rows: &[String]) {
 struct TurnDone {
     failed: bool,
     interrupted: bool,
+    /// Subagents that started in it, and that ended.
+    started: usize,
+    ended: usize,
 }
 
 /// [`Answers`], opened when needed and then kept.
@@ -283,7 +348,12 @@ struct Asker<'a, I> {
     source: &'a mut Source,
 }
 
-impl<I: AsyncBufRead + Unpin> Asker<'_, I> {
+impl<'a, I: AsyncBufRead + Unpin> Asker<'a, I> {
+    fn new(options: &Options, input: &'a mut Lines<I>, source: &'a mut Source) -> Self {
+        let yes = options.yes;
+        Self { yes, input, source }
+    }
+
     /// The next typed line. The outer `None` means that nobody is there.
     async fn line(&mut self) -> Option<io::Result<Option<String>>> {
         match self.source {
@@ -339,6 +409,40 @@ impl<I: AsyncBufRead + Unpin> Asker<'_, I> {
     }
 }
 
+/// Shows an event of a subagent. Only its questions are for the user: its work is told when it ends. True when the
+/// user interrupted instead of an answer.
+async fn from_subagent(
+    event: Event,
+    commands: &mpsc::Sender<Command>,
+    interrupts: &mut Interrupts,
+    asker: &mut Asker<'_, impl AsyncBufRead + Unpin>,
+) -> bool {
+    let EventKind::Approval(request) = event.kind else {
+        return false;
+    };
+    say!("\n  subagent {} asks:", event.scope);
+    ask_and_answer(&request, commands, interrupts, asker).await
+}
+
+/// Puts a question to the user and sends the answer. An interrupt stops the turn instead, and gives true.
+async fn ask_and_answer(
+    request: &ApprovalRequest,
+    commands: &mpsc::Sender<Command>,
+    interrupts: &mut Interrupts,
+    asker: &mut Asker<'_, impl AsyncBufRead + Unpin>,
+) -> bool {
+    let (command, interrupted) = select! {
+        biased;
+        () = interrupts.next() => {
+            say!();
+            (Command::Stop, true)
+        }
+        answer = asker.ask(request) => (Command::Answer(answer), false),
+    };
+    let _ = commands.send(command).await;
+    interrupted
+}
+
 /// Print the turn's events until `TurnEnd`, `first` before the rest. `None` when the agent is gone.
 async fn wait_turn(
     options: &Options,
@@ -356,87 +460,118 @@ async fn wait_turn(
     let mut interrupted = false;
     // The question showed the change already.
     let mut change_shown = false;
+    let (mut started, mut ended) = (0, 0);
 
     loop {
-        select! {
+        let event = select! {
             biased;
             // The guard keeps a second Ctrl-C from sending a second stop.
             () = interrupts.next(), if !interrupted => {
                 let _ = commands.send(Command::Stop).await;
                 interrupted = true;
+                continue;
             }
             event = async {
                 match first.take() {
                     None => events.recv().await,
                     first => first,
                 }
-            } => match event?.kind {
-                EventKind::Text(delta) => {
-                    // After a stop the reader of stdout can be the one that hangs.
-                    if !interrupted && !write_unless(interrupts.next(), out, &delta).await {
-                        let _ = commands.send(Command::Stop).await;
-                        interrupted = true;
-                    }
-                    wrote = true;
-                    mid_line = !delta.ends_with('\n');
+            } => event?,
+        };
+        if event.scope != Scope::Session {
+            // After a stop the session ends, and that closes its question.
+            if !interrupted && matches!(event.kind, EventKind::Approval(_)) {
+                end_line(&mut mid_line);
+                interrupted = from_subagent(event, commands, interrupts, asker).await;
+            }
+            continue;
+        }
+        match event.kind {
+            EventKind::Text(delta) => {
+                // After a stop the reader of stdout can be the one that hangs.
+                if !interrupted && !write_unless(interrupts.next(), out, &delta).await {
+                    let _ = commands.send(Command::Stop).await;
+                    interrupted = true;
                 }
-                EventKind::Retrying { attempt, after, reason } => say!(
-                    "  retrying · attempt {attempt} failed ({reason:?}), next in {}s",
-                    after.as_secs()
-                ),
-                EventKind::ShellEnd { id, how } => {
+                wrote = true;
+                mid_line = !delta.ends_with('\n');
+            }
+            EventKind::Usage(step) => used.add(step.counts),
+            EventKind::Tool(tool) => {
+                end_line(&mut mid_line);
+                say!("{}", tool_line(&tool));
+                if let Some(change) = tool.change.as_ref().filter(|_| !change_shown) {
+                    ask!("{}", indented(&change.lines));
+                }
+                change_shown = false;
+            }
+            // After a stop the agent has closed the question already.
+            EventKind::Approval(_) if interrupted => {}
+            EventKind::Approval(request) => {
+                end_line(&mut mid_line);
+                change_shown = request.change.is_some();
+                interrupted = ask_and_answer(&request, commands, interrupts, asker).await;
+            }
+            EventKind::Failed(f) => failure = Some(f),
+            EventKind::TurnEnd { status, took, cut } => {
+                if wrote && interrupted {
+                    say!("");
+                } else if wrote {
+                    interrupted = !write_unless(interrupts.next(), out, "\n").await;
+                }
+                let used = options.usage.then_some(used);
+                say!("{}", footer(status, took, cut, failure.as_deref(), used));
+                return Some(TurnDone {
+                    failed: status == Status::Error,
+                    interrupted,
+                    started,
+                    ended,
+                });
+            }
+            other => {
+                started += usize::from(matches!(other, EventKind::SubagentStart { .. }));
+                ended += usize::from(matches!(other, EventKind::SubagentEnd(_)));
+                if let Some(text) = notice(&other) {
                     end_line(&mut mid_line);
-                    say!("  {id} in the background · {how}");
+                    say!("{text}");
                 }
-                EventKind::Todo(items) => {
-                    let plan = todo_lines(&items).unwrap_or_else(|| "all steps done".to_owned());
-                    say!("{}", indented(&plan));
-                }
-                EventKind::CondenseStart => say!("  condensing older turns…"),
-                EventKind::CondenseEnd => say!("  condensed older turns"),
-                EventKind::Usage(step) => used.add(step.counts),
-                EventKind::Tool(tool) => {
-                    end_line(&mut mid_line);
-                    say!("{}", tool_line(&tool));
-                    if let Some(change) = tool.change.as_ref().filter(|_| !change_shown) {
-                        ask!("{}", indented(&change.lines));
-                    }
-                    change_shown = false;
-                }
-                EventKind::NotSaved(why) => {
-                    say!("  not saved, so it counts until you quit · {why}");
-                }
-                // After a stop the agent has closed the question already.
-                EventKind::Approval(_) if interrupted => {}
-                EventKind::Approval(request) => {
-                    end_line(&mut mid_line);
-                    change_shown = request.change.is_some();
-                    let command = select! {
-                        biased;
-                        () = interrupts.next() => {
-                            say!();
-                            interrupted = true;
-                            Command::Stop
-                        }
-                        answer = asker.ask(&request) => Command::Answer(answer),
-                    };
-                    let _ = commands.send(command).await;
-                }
-                EventKind::Failed(f) => failure = Some(f),
-                EventKind::TurnEnd { status, took, cut } => {
-                    if wrote && interrupted {
-                        say!("");
-                    } else if wrote {
-                        interrupted = !write_unless(interrupts.next(), out, "\n").await;
-                    }
-                    let used = options.usage.then_some(used);
-                    say!("{}", footer(status, took, cut, failure.as_deref(), used));
-                    return Some(TurnDone { failed: status == Status::Error, interrupted });
-                }
-                _ => {}
-            },
+            }
         }
     }
+}
+
+/// What an event tells the user by itself, for the events that only need to be shown.
+fn notice(kind: &EventKind) -> Option<String> {
+    Some(match kind {
+        EventKind::Retrying {
+            attempt,
+            after,
+            reason,
+        } => format!(
+            "  retrying · attempt {attempt} failed ({reason:?}), next in {}s",
+            after.as_secs()
+        ),
+        EventKind::ShellEnd { id, how } => format!("  {id} in the background · {how}"),
+        EventKind::SubagentStart { id, name } => format!("  subagent {id} started · {name}"),
+        EventKind::SubagentEnd(done) => {
+            let line = format!(
+                "  subagent {} · {}\n{}",
+                done.id,
+                done.how,
+                indented(&done.reply)
+            );
+            line.trim_end().to_owned()
+        }
+        EventKind::Todo(items) => {
+            indented(&todo_lines(items).unwrap_or_else(|| "all steps done".to_owned()))
+        }
+        EventKind::CondenseStart => "  condensing older turns…".to_owned(),
+        EventKind::CondenseEnd => "  condensed older turns".to_owned(),
+        EventKind::NotSaved(why) => {
+            format!("  not saved, so it counts until you quit · {why}")
+        }
+        _ => return None,
+    })
 }
 
 /// Writes `text`, or gives up and returns false when `stop` comes first. A pipe that nobody reads can hold a write
@@ -576,7 +711,7 @@ fn reason(failure: Option<&Failure>) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use lazyrig_core::scope::Scope;
+    use lazyrig_core::event::SubagentDone;
 
     use super::*;
 
@@ -662,6 +797,61 @@ mod tests {
             };
             assert_eq!(*answer, want, "{input:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_end_of_input_waits_for_a_subagent_and_shows_only_its_questions() {
+        let (commands, mut sent) = mpsc::channel(8);
+        let (events_tx, events) = mpsc::channel(16);
+        let id = "sa000001".parse().unwrap();
+        let (session, subagent) = (Scope::Session, Scope::Subagent(id));
+        let end = |status| EventKind::TurnEnd {
+            status,
+            took: Duration::ZERO,
+            cut: None,
+        };
+        let request = ApprovalRequest {
+            tool: "shell".into(),
+            target: "make".into(),
+            why: "risky".into(),
+            change: None,
+            always: None,
+        };
+        let done = SubagentDone {
+            id,
+            how: "done".into(),
+            reply: "found it".into(),
+        };
+        let name = "look".into();
+        for (scope, kind) in [
+            (session, EventKind::SubagentStart { id, name }),
+            // Neither its text nor the end of its turn is one of the session.
+            (subagent, EventKind::Text("its own words".into())),
+            (session, end(Status::Closed)),
+            (subagent, EventKind::Approval(Box::new(request))),
+            (subagent, end(Status::Error)),
+            (session, EventKind::SubagentEnd(Box::new(done))),
+            (session, EventKind::Text("it found it".into())),
+            (session, end(Status::Closed)),
+        ] {
+            events_tx.send(Event { scope, kind }).await.unwrap();
+        }
+        let options = Options {
+            header: String::new(),
+            usage: false,
+            yes: true,
+        };
+        let mut out = Vec::new();
+        let nobody = Answers::Terminal(|| Err(io::ErrorKind::NotFound.into()));
+        let run = run_on(&options, commands, events, &b"hi\n"[..], nobody, &mut out);
+        let end = tokio::time::timeout(Duration::from_secs(5), run).await;
+
+        assert!(!end.expect("the session ends").last_failed);
+        assert_eq!(out, b"it found it\n");
+        assert!(matches!(sent.recv().await, Some(Command::Send { .. })));
+        let answer = sent.recv().await;
+        assert!(matches!(answer, Some(Command::Answer(Answer::Yes))));
+        assert!(sent.recv().await.is_none());
     }
 
     #[tokio::test]

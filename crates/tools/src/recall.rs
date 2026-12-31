@@ -1,14 +1,17 @@
 //! `recall`: an old turn of this session, the output of a tool call or a kept fact, in full.
 
-use std::{fmt::Write, sync::Arc};
+use std::{
+    fmt::{Display, Write},
+    sync::Arc,
+};
 
 use lazyrig_core::{
-    id::{ConvId, ToolId},
+    id::{ConvId, SubagentId, ToolId},
     ledger::Role,
     prompt::ToolDef,
 };
 use lazyrig_ports::PreparedCall;
-use lazyrig_store::StoredTurn;
+use lazyrig_store::{StoredTurn, SubagentEnd, SubagentTurn};
 use serde::Deserialize;
 
 use crate::{
@@ -27,7 +30,7 @@ pub(crate) const DEF: ToolDef = ToolDef {
     name: "recall",
     description: "Get something back in full by its id. An id from ARCHIVE gives that turn: what the user said, \
                   what you replied and which tools you called. An id from a tool result, such as t0000002, \
-                  gives the whole output of that call. An id from Memory, such as m:some-name, gives that fact. Says how to continue when there is more.",
+                  gives the whole output of that call. An id of a subagent, such as sa1b2c3d, gives all it did. An id from Memory, such as m:some-name, gives that fact. Says how to continue when there is more.",
     params: r#"{"type":"object","properties":{"id":{"type":"string","description":"The id, such as c0000004"},"offset":{"type":"integer","description":"First line to read, from 1"}},"required":["id"]}"#,
 };
 
@@ -41,6 +44,7 @@ struct Args {
 /// What an id stands for.
 enum Id {
     Turn(ConvId),
+    Subagent(SubagentId),
     Output(ToolId),
     Fact(Slug),
 }
@@ -53,9 +57,11 @@ pub(crate) fn prepare<'a>(tools: &Tools, args: &str) -> PreparedCall<'a> {
     };
     let label = printable(&args.id);
     let id = args.id.trim();
-    let id = match (id.parse(), id.parse(), Slug::from_id(id)) {
-        (Ok(turn), ..) => Id::Turn(turn),
-        (_, Ok(output), _) => Id::Output(output),
+    let id = match (id.parse(), id.parse(), id.parse(), Slug::from_id(id)) {
+        // A subagent does not read the talk that it was started from.
+        (Ok(turn), ..) if !tools.is_subagent => Id::Turn(turn),
+        (_, Ok(subagent), ..) if !tools.is_subagent => Id::Subagent(subagent),
+        (_, _, Ok(output), _) => Id::Output(output),
         (.., Some(fact)) => Id::Fact(fact),
         _ => return failed(id, ToolError::NoSuchId),
     };
@@ -69,6 +75,7 @@ pub(crate) fn prepare<'a>(tools: &Tools, args: &str) -> PreparedCall<'a> {
                 let mut age = None;
                 let text = match id {
                     Id::Turn(id) => session.turn(id)?.map(|turn| render(id, &turn)),
+                    Id::Subagent(id) => session.subagent_turn(id)?.map(|turn| subagent(id, &turn)),
                     Id::Output(id) => {
                         // Before the read: a command that ends in between must not look over with half its text.
                         age = live.age(id);
@@ -94,8 +101,20 @@ pub(crate) fn prepare<'a>(tools: &Tools, args: &str) -> PreparedCall<'a> {
     }
 }
 
+/// What a subagent did. Half of its work would only lead the model to do the other half itself.
+fn subagent(id: SubagentId, SubagentTurn { turn, end }: &SubagentTurn) -> String {
+    match end {
+        SubagentEnd::Replied => render(id, turn),
+        SubagentEnd::CutOff => format!("{}(it was cut off before its reply)\n", render(id, turn)),
+        SubagentEnd::Running => format!(
+            "{id} still works. Do not ask again and do not do its work: its result comes to you by itself in a \
+             [landed] line. Go on with something else, or end your turn now."
+        ),
+    }
+}
+
 /// The turn as text: its lines, then its tool calls.
-fn render(id: ConvId, turn: &StoredTurn) -> String {
+fn render(id: impl Display, turn: &StoredTurn) -> String {
     let mut text = format!("[{id}]\n");
     for line in &turn.lines {
         let who = match line.role {

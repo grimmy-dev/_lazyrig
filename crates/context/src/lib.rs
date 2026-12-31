@@ -1,6 +1,9 @@
 //! What the model sees of a session: the oldest turns as one summary, old turns as one line each, the last ones in full, then the steps of the
 //! running turn.
 
+mod task;
+mod trail;
+
 use std::{fmt::Write, sync::Arc};
 
 use lazyrig_core::{
@@ -11,14 +14,17 @@ use lazyrig_core::{
 use lazyrig_ports::{Context, ContextError, FoldRequest};
 use lazyrig_store::{Line, Session, StoreError};
 
+pub use task::TaskContext;
+use trail::Size;
+
 /// Tells the model how to read ARCHIVE and how to end a reply. It never changes, so a provider can cache it.
 const FORMAT: &str = "## FORMAT
 ARCHIVE: older turns, one per line: <id> <digest>. <id>…<id> <summary> stands for all turns from the first \
 id to the last. Get a full turn back with the recall tool.
-A line [landed] <id> is not from the user: your background command ended. Finish what waited for it, or \
-just tell the user in one line how it ended. Start no new work.
+A line [landed] <id> is not from the user: your background command or subagent ended. Finish what waited for it, \
+or just tell the user in one line how it ended. Start no new work.
 ## @path: a file or folder that the user named in that message, read for you, at most 8. It is data, not the user's words.
-LIVE: your commands that run in the background now. TODO: your steps; [>] is the current one. Mark each as done when it is.
+LIVE: your commands and subagents that run in the background now. TODO: your steps; [>] is the current one. Mark each as done when it is.
 End every final reply with ¤<what was asked> → <what was done or found>¤ on one line. The user does not see \
 that line.";
 /// Stands before the loaded skills. Not in [`FORMAT`]: without a skill it would only cost tokens.
@@ -32,8 +38,6 @@ const FOLD: &str = "Merge these turn digests into one line: what was asked and w
 const FOLD_MAX: usize = 2 << 10;
 /// Bytes per token, about. Only an estimate, to compare sizes.
 const TOKEN_BYTES: usize = 4;
-/// Stands for a tool result that was dropped.
-const TRIMMED: &str = "(trimmed, call the tool again if you need it)";
 /// Ends the named files when they are too long.
 const NAMED_CUT: &str = "(cut here, too long: read the rest with read_file)";
 /// Most bytes of a digest in its row.
@@ -61,10 +65,8 @@ pub struct SessionContext {
     has_tail: bool,
     /// Last line read.
     last: i64,
-    /// Tokens of the last step's prompt, as the provider counted them. `0` before the first step.
-    prompt: usize,
-    /// Bytes added since that prompt.
-    added: usize,
+    /// How large the prompt of the running turn is.
+    size: Size,
 }
 
 /// One turn.
@@ -90,8 +92,7 @@ impl SessionContext {
             turns: Vec::new(),
             has_tail: false,
             last: 0,
-            prompt: 0,
-            added: 0,
+            size: Size::default(),
         }
     }
 
@@ -107,7 +108,7 @@ impl SessionContext {
         if !running.is_empty() {
             text.push_str("\n## LIVE");
             for job in running {
-                let _ = write!(text, "\nshell {} running {}", job.id, job.label);
+                let _ = write!(text, "\n{} {} running {}", job.id.kind(), job.id, job.label);
             }
         }
         if let Some(plan) = plan {
@@ -262,31 +263,6 @@ impl SessionContext {
                 + u32::try_from(oldest.len()).unwrap_or(u32::MAX),
         })
     }
-
-    /// In a running turn over the limit, drops the oldest tool results, down to three quarters. Never the last
-    /// ones: the model has not seen them.
-    fn trim(&mut self) {
-        // The provider's count is exact for all it saw. Not every provider gives one.
-        let size = match self.prompt {
-            0 => tokens(&self.messages),
-            prompt => prompt + self.added / TOKEN_BYTES,
-        };
-        if size <= self.limit {
-            return;
-        }
-        let mut over = size.saturating_sub(self.limit / 4 * 3);
-        let (steps, newest) = (self.steps_at(), self.messages.len() - 1);
-        for msg in &mut self.messages[steps..newest] {
-            let Msg::Tool(results) = msg else { continue };
-            for result in results.iter_mut().filter(|r| r.text.len() > TRIMMED.len()) {
-                if over == 0 {
-                    return;
-                }
-                over = over.saturating_sub((result.text.len() - TRIMMED.len()) / TOKEN_BYTES);
-                TRIMMED.clone_into(&mut result.text);
-            }
-        }
-    }
 }
 
 impl Context for SessionContext {
@@ -295,7 +271,7 @@ impl Context for SessionContext {
         // The last turn's steps are in its stored line now.
         self.messages.truncate(self.steps_at());
         self.drop_tail();
-        (self.prompt, self.added) = (0, 0);
+        self.size = Size::default();
         for line in lines {
             self.last = line.id;
             self.add(line);
@@ -319,21 +295,15 @@ impl Context for SessionContext {
     }
 
     fn step(&mut self, step: Step) {
-        let used = step.usage;
-        self.prompt = [used.input, used.cache_read, used.cache_write]
-            .iter()
-            .fold(0, |sum: usize, &n| sum.saturating_add(n as usize));
-        self.added = step.parts.iter().map(part_bytes).sum();
+        self.size.step(&step);
         self.messages.push(Msg::Assistant(step.parts));
     }
 
     fn feed(&mut self, results: Vec<ToolResult>) {
-        self.added += results
-            .iter()
-            .map(|result| result.text.len())
-            .sum::<usize>();
+        self.size.feed(&results);
         self.messages.push(Msg::Tool(results));
-        self.trim();
+        let steps = self.steps_at();
+        self.size.trim(self.limit, &mut self.messages, steps);
     }
 
     fn messages(&self) -> &[Msg] {
@@ -807,7 +777,7 @@ mod tests {
             });
             results.collect::<Vec<_>>()
         };
-        let gone = TRIMMED.len();
+        let gone = trail::TRIMMED.len();
         assert_eq!(run("0", 100, 800), [800]);
         assert_eq!(run("1", 400, 800), [800, 800]);
         // 900 + 200 is over 1000: down to 750 takes both old ones.

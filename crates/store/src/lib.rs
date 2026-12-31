@@ -11,6 +11,7 @@ mod redact;
 mod session;
 mod skills;
 mod spool;
+mod subagent;
 mod todo;
 mod usage;
 
@@ -31,6 +32,7 @@ pub use messages::{Line, StoredCall, StoredTurn};
 pub use redact::redact;
 pub use session::Session;
 pub use spool::Spool;
+pub use subagent::{Subagent, SubagentEnd, SubagentTurn};
 
 /// The sessions of one project.
 pub struct Store {

@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use lazyrig_core::{
-    event::{Event, EventKind},
+    event::{Event, EventKind, UNASKED_MAX},
     provider::EntityParams,
     scope::Scope,
 };
@@ -13,14 +13,13 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, field::Empty};
 
 use crate::{
-    agent::{NextParams, OpenQuestion, Setup, Shared, TurnStop},
-    jobs::{Ended, Jobs},
+    agent::{NextParams, Setup, Shared, TurnStop},
+    jobs::Jobs,
     rig::Rig,
-    turn,
+    subagent::Inboxes,
+    turn::{self, TurnResult},
 };
 
-/// Most turns in a row that start by themselves.
-const UNASKED_MAX: u8 = 10;
 /// Longest wait for background work at the end. A command gets 2 s to clean up, then the kill.
 const STOP_MAX: Duration = Duration::from_secs(4);
 
@@ -38,8 +37,9 @@ pub(crate) struct Worker {
     pub(crate) params: EntityParams,
     pub(crate) ledger: Arc<dyn Ledger>,
     pub(crate) ctx: Box<dyn Context>,
-    pub(crate) question: OpenQuestion,
     pub(crate) jobs: Jobs,
+    /// The subagents that take messages.
+    pub(crate) inboxes: Inboxes,
     /// Turns in a row that no user line started.
     unasked: u8,
     inbox: mpsc::Receiver<Input>,
@@ -59,7 +59,6 @@ impl Worker {
     ) -> Self {
         let Shared {
             turn_stop,
-            question,
             next_params,
             running,
             job_stopped,
@@ -76,8 +75,8 @@ impl Worker {
             params,
             ledger,
             ctx,
-            question,
             jobs: Jobs::new(running),
+            inboxes: Inboxes::new(),
             unasked: 0,
             inbox,
             token,
@@ -119,14 +118,33 @@ impl Worker {
         let mut lines = Vec::new();
         for ended in self.jobs.ended() {
             lines.push(ended.line());
-            let Ended { id, how } = ended;
-            self.emit(EventKind::ShellEnd { id, how }).await;
+            self.emit(ended.event()).await;
         }
         lines
     }
 
+    /// What was sent to a subagent since its last step. The lines for a session wait for the next turn.
+    pub(crate) fn messages(&mut self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if matches!(self.scope, Scope::Subagent(_)) {
+            while let Ok(Input::Send(text)) = self.inbox.try_recv() {
+                lines.push(format!("[message] {text}"));
+            }
+        }
+        lines
+    }
+
+    /// The whole life of a subagent: one turn for `task`, then the end of all that it started.
+    pub(crate) async fn run_once(&mut self, task: String) -> TurnResult {
+        let result = self.run_turn(Some(task)).await;
+        // From here on a message is refused.
+        self.inbox.close();
+        self.jobs.stop_all(STOP_MAX).await;
+        result
+    }
+
     /// One turn for a user line, for jobs that ended, or for both.
-    async fn run_turn(&mut self, text: Option<String>) {
+    async fn run_turn(&mut self, text: Option<String>) -> TurnResult {
         let next = self.next_params.lock().take();
         if let Some(params) = next {
             self.params = params;
@@ -137,10 +155,11 @@ impl Worker {
         *self.turn_stop.lock() = Some(cancel.clone());
         // Every line logged inside a turn carries these, whatever crate it comes from.
         let span = tracing::info_span!("turn", scope = %self.scope, conv = Empty);
-        turn::run(self, text, landed, &cancel)
+        let result = turn::run(self, text, landed, &cancel)
             .instrument(span)
             .await;
         *self.turn_stop.lock() = None;
+        result
     }
 
     /// Send one event for this scope to the frontend.
