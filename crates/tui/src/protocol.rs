@@ -3,7 +3,7 @@
 use std::time::SystemTime;
 
 use lazyrig_core::{
-    event::{Answer, Event},
+    event::{Answer, AskId, Event},
     prompt::Running,
     provider::Effort,
     usage::Report,
@@ -18,8 +18,8 @@ pub enum Command {
         /// The line.
         text: String,
     },
-    /// Answer the open `Approval`.
-    Answer(Answer),
+    /// Answer the `Approval` with this id.
+    Answer(AskId, Answer),
     /// Stop the running turn.
     Stop,
     /// Leave this session for a new one, or for the one with this id.

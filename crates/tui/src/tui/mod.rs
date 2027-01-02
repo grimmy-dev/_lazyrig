@@ -11,6 +11,7 @@ mod view;
 use std::{
     future::{pending, poll_fn},
     io::{self, Stdout, stdout},
+    mem,
     pin::Pin,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -38,9 +39,10 @@ use tokio::{
 };
 
 use crate::{
+    bells::{BELL, Bells},
     clock::Hours,
     plain::{Cursor, CursorShape, Interrupts},
-    protocol::{Ask, Command, ModelInfo},
+    protocol::{Ask, Command, Reply},
     slash::{self, Outcome},
 };
 use model::{Edit, Effect, Model, Now, Press};
@@ -68,6 +70,8 @@ pub struct Options {
     pub cursor: Cursor,
     /// Let the cursor blink.
     pub blinks: bool,
+    /// When the terminal rings.
+    pub bells: Bells,
     /// Give work that is done a green dot.
     pub is_done_green: bool,
     /// Most lines of a change that show.
@@ -110,15 +114,17 @@ pub async fn run(
     let Options {
         folder,
         hours,
+        bells,
         change_max,
         header,
         ..
     } = options;
-    let mut model = Model::new(folder, hours, change_max, header);
+    let mut model = Model::new(folder, hours, bells, change_max, header);
     for warning in &options.warnings {
         model.warn(warning);
     }
-    let mut info = ask_model(&commands);
+    let mut info = ask(&commands, Ask::Model);
+    let mut running = None;
     let mut job: Option<Job> = None;
     let mut next_frame = Instant::now();
     let mut is_old = true;
@@ -133,11 +139,7 @@ pub async fn run(
         let wake = if is_old {
             next_frame
         } else {
-            let minute = MINUTE - u64::from(now.local.second().unsigned_abs().min(59));
-            let minute = now.at + Duration::from_secs(minute);
-            model
-                .next_change(now.at)
-                .map_or(minute, |at| at.min(minute))
+            next_change(&model, &now)
         };
 
         let effect = select! {
@@ -151,23 +153,17 @@ pub async fn run(
             event = events.recv() => {
                 // The agent is gone.
                 let Some(event) = event else { return Ok(End::Quit) };
-                let now = self::now();
-                model.event(event, &now);
-                for _ in 1..EVENTS_MAX {
-                    let Ok(event) = events.try_recv() else { break };
-                    model.event(event, &now);
-                }
-                Effect::None
+                Effect::Send(take(event, &mut events, &mut model))
             }
             (typed, mut outcome) = run_job(&mut job) => {
                 job = None;
                 if let Outcome::Opened(opened) = &mut outcome {
                     // Nothing of the session before may show up in this one.
                     let (_, closed) = mpsc::channel(1);
-                    events = std::mem::replace(&mut opened.events, closed);
+                    events = mem::replace(&mut opened.events, closed);
                 }
                 // It can have another model now.
-                info = ask_model(&commands);
+                info = ask(&commands, Ask::Model);
                 model.ran(&typed, outcome, &self::now())
             }
             answer = wait_for(&mut info) => {
@@ -175,14 +171,29 @@ pub async fn run(
                 model.info = answer.or(model.info.take());
                 Effect::None
             }
+            jobs = wait_for(&mut running) => {
+                running = None;
+                model.close(jobs.unwrap_or_default(), &self::now())
+            }
             () = sleep_until(wake.into()) => Effect::None,
         };
         is_old = true;
+        if mem::take(&mut model.rings) {
+            execute!(stdout(), Print(BELL))?;
+        }
         match effect {
             Effect::None => {}
-            Effect::Send(command) => {
-                // A full queue means that nobody reads it any more.
-                if commands.try_send(command).is_err() {
+            Effect::Send(all) => {
+                for command in all {
+                    // A full queue means that nobody reads it any more.
+                    if commands.try_send(command).is_err() {
+                        return Ok(End::Quit);
+                    }
+                }
+            }
+            Effect::AskToQuit => {
+                running = ask(&commands, Ask::Tasks);
+                if running.is_none() {
                     return Ok(End::Quit);
                 }
             }
@@ -196,6 +207,26 @@ pub async fn run(
             Effect::Quit => return Ok(End::Quit),
         }
     }
+}
+
+/// Gives the model `first` and all events that wait behind it, so a flood of them is drawn once.
+fn take(first: Event, events: &mut mpsc::Receiver<Event>, model: &mut Model) -> Vec<Command> {
+    let now = now();
+    let mut answers: Vec<_> = model.event(first, &now).into_iter().collect();
+    for _ in 1..EVENTS_MAX {
+        let Ok(event) = events.try_recv() else { break };
+        answers.extend(model.event(event, &now));
+    }
+    answers
+}
+
+/// When the screen changes by itself the next time: at the latest with the next minute of the clock.
+fn next_change(model: &Model, now: &Now) -> Instant {
+    let minute = MINUTE - u64::from(now.local.second().unsigned_abs().min(59));
+    let minute = now.at + Duration::from_secs(minute);
+    model
+        .next_change(now.at)
+        .map_or(minute, |at| at.min(minute))
 }
 
 fn now() -> Now {
@@ -216,19 +247,20 @@ async fn run_job(job: &mut Option<Job>) -> (String, Outcome) {
     }
 }
 
-/// The answer to come about the model.
-type Info = oneshot::Receiver<Result<ModelInfo, Box<str>>>;
+/// An answer of the binary that is to come.
+type Coming<T> = oneshot::Receiver<Result<T, Box<str>>>;
 
-fn ask_model(commands: &mpsc::Sender<Command>) -> Option<Info> {
-    let (reply, info) = oneshot::channel();
-    let asked = commands.try_send(Command::Ask(Ask::Model(reply)));
-    asked.is_ok().then_some(info)
+/// Asks the binary. `None` when it is gone.
+fn ask<T>(commands: &mpsc::Sender<Command>, question: fn(Reply<T>) -> Ask) -> Option<Coming<T>> {
+    let (reply, answer) = oneshot::channel();
+    let asked = commands.try_send(Command::Ask(question(reply)));
+    asked.is_ok().then_some(answer)
 }
 
 /// Waits for the answer. Never ends when nothing was asked.
-async fn wait_for(info: &mut Option<Info>) -> Option<ModelInfo> {
-    match info {
-        Some(info) => info.await.ok()?.ok(),
+async fn wait_for<T>(answer: &mut Option<Coming<T>>) -> Option<T> {
+    match answer {
+        Some(answer) => answer.await.ok()?.ok(),
         None => pending().await,
     }
 }

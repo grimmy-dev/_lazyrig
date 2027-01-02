@@ -27,7 +27,7 @@ use cli::{Cli, Command, ConfigCommand, KeyCommand, McpCommand, ProviderCommand};
 use lazyrig_config::Config;
 use lazyrig_disk::paths::{self, Project};
 use lazyrig_store::StoreError;
-use lazyrig_tui::{clock::Hours, plain, tui};
+use lazyrig_tui::{bells::Bells, clock::Hours, plain, tui};
 use tokio::{runtime::Runtime, sync::mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -143,6 +143,7 @@ fn look(config: &Config, verbose: bool) -> plain::Look {
         blinks: config.is_on("input.cursor_blink"),
         cursor: cursor(config),
         hours: hours(config),
+        bells: bells(config),
     }
 }
 
@@ -151,6 +152,13 @@ fn cursor(config: &Config) -> plain::Cursor {
         Some("bar") => plain::Cursor::Bar,
         Some("underline") => plain::Cursor::Underline,
         _ => plain::Cursor::Block,
+    }
+}
+
+fn bells(config: &Config) -> Bells {
+    Bells {
+        approval: config.is_on("notify.approval_bell"),
+        completion: config.time_or_off("notify.completion_bell"),
     }
 }
 
@@ -175,6 +183,7 @@ fn tui_options(config: &Config, project: &Project, header: String) -> tui::Optio
         warnings: config.warnings().to_vec(),
         folder: folder.to_string_lossy().into_owned(),
         hours: hours(config),
+        bells: bells(config),
         cursor: cursor(config),
         blinks: config.is_on("input.cursor_blink"),
         is_done_green: config.word("chat.completed_marker") == Some("green"),

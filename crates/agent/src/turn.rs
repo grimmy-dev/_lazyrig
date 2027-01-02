@@ -503,18 +503,8 @@ async fn permit(
     };
     let settings = Arc::clone(&w.rig.adapters.settings);
     let always = request.always.clone();
-    let is_allowed = || {
-        let allowed = always.as_ref();
-        allowed.is_some_and(|arg| settings.is_allowed(name, arg))
-    };
-    if is_allowed() {
-        tracing::info!(tool = name, "allowed before");
-        return Ok(None);
-    }
-    let asks = Arc::clone(&w.rig.asks);
-    let _turn = or_stop(cancel, asks.turn.lock()).await?;
-    // Another agent can have got the "always" meanwhile.
-    if is_allowed() {
+    let allowed = always.as_ref();
+    if allowed.is_some_and(|arg| settings.is_allowed(name, arg)) {
         tracing::info!(tool = name, "allowed before");
         return Ok(None);
     }
@@ -545,18 +535,18 @@ async fn remember(
     saved.unwrap_or_else(|_| Err(NotSaved("the save crashed".into())))
 }
 
-/// Ask the user and wait for the answer. The caller holds the turn to ask.
+/// Ask the user and wait for the answer.
 async fn ask_user(
     w: &mut Worker,
     cancel: &CancellationToken,
     request: ApprovalRequest,
 ) -> Result<Answer, Outcome> {
     // Open before the event goes out, so no answer comes too early.
-    let answered = w.rig.asks.open();
-    w.emit(EventKind::Approval(Box::new(request))).await;
+    let (id, answered) = w.rig.asks.open();
+    w.emit(EventKind::Approval(id, Box::new(request))).await;
     let answer = or_stop(cancel, answered).await;
     // Closed on every way out, so a late yes finds no question.
-    w.rig.asks.close();
+    w.rig.asks.close(id);
     // The handle is gone without an answer: nobody is there.
     Ok(answer?.unwrap_or(Answer::Unattended))
 }

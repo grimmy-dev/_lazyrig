@@ -223,6 +223,15 @@ impl Config {
         usize::try_from(self.values.number(key)).unwrap_or(usize::MAX)
     }
 
+    /// The time set for `key`, such as `notify.completion_bell`. `None` when it is off.
+    ///
+    /// # Panics
+    /// When `key` holds something else than a time or off.
+    #[must_use]
+    pub fn time_or_off(&self, key: &str) -> Option<Duration> {
+        self.values.time_or_off(key)
+    }
+
     /// How long a web page may take.
     #[must_use]
     pub fn web_timeout(&self) -> Duration {

@@ -39,8 +39,8 @@ pub enum EventKind {
         /// Why the attempt failed.
         reason: RetryReason,
     },
-    /// A tool call waits for the user's yes or no.
-    Approval(Box<ApprovalRequest>),
+    /// A tool call waits for the user's yes or no. More than one can wait, each from another scope.
+    Approval(AskId, Box<ApprovalRequest>),
     /// An "always" was not saved and counts for this run only. Holds the reason.
     NotSaved(Box<str>),
     /// A tool call starts to run. One that may not run has only its end.
@@ -153,6 +153,10 @@ pub struct ApprovalRequest {
     /// What an "always" covers: the path or the command, unescaped. `None` when each such call must ask.
     pub always: Option<Box<str>>,
 }
+
+/// Names one question of a session, so an answer can reach no other.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AskId(pub u32);
 
 /// The answer to an [`ApprovalRequest`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

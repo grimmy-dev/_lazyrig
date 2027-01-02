@@ -11,7 +11,7 @@ handle and talks to the worker through its inbox.
 | `Rig::new` | shares the ports and the event channel across a session's agents |
 | `Agent::start_session` | spawns the worker under a child of the root token |
 | `send` | queues a user line, never waits; a full inbox gives the text back |
-| `answer` | gives the answer to the open question: yes, always, no, or nobody is there; with none open it does nothing |
+| `answer` | gives the answer to one question: yes, always, no, or nobody is there; one that is closed already stays closed |
 | `set_params` | the model and its knobs from the next turn on |
 | `running`, `stop_task` | the background commands and subagents, and the end of one; the model hears of it |
 | `stop_turn` | cancels the running turn, the agent stays up |
@@ -56,7 +56,8 @@ its ledger, context and tools from the `Children` port. Its own rig has no `Chil
 - It runs in the background like a command: a stop of the turn leaves it, `close` and `stop_task` end it, and its end is a
   `[landed]` line. That line holds the digest only, and `SubagentEnd` has the whole reply for the user.
 - Its events carry its own scope, so a frontend can tell them from those of the session.
-- One question is open at a time in the whole session. The other agents wait for the answer.
+- Each agent has at most one open question, so many can wait in a session. Each has an id, and an answer reaches only
+  the question that it names.
 - `send_message` reaches it before its next step. One that comes in its last step is not read.
 - It ends after an hour, or after `limits.max_steps`.
 

@@ -60,6 +60,10 @@ pub(super) struct Theme {
     pub(super) primary: Color,
     /// A key in a faint text.
     pub(super) soft: Color,
+    /// The row that `⏎` takes.
+    pub(super) marked: Color,
+    /// Work in the background.
+    pub(super) cyan: Color,
     /// Added, succeeded.
     pub(super) green: Color,
     /// Waits for the user, or a warning.
@@ -87,6 +91,8 @@ impl Theme {
             faint: color(0x74_85_9b),
             primary: color(PRIMARY),
             soft: color(0x6a_89_b5),
+            marked: color(0x25_33_47),
+            cyan: color(0x6b_bb_bc),
             green: color(0x7d_a4_90),
             yellow: color(0xc5_b1_79),
             red: color(0xd0_80_95),

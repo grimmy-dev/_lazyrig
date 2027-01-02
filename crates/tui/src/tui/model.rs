@@ -1,17 +1,23 @@
 //! Everything the screen shows, and the only place where it changes. It reads no clock and touches no terminal.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::VecDeque,
+    mem,
+    time::{Duration, Instant},
+};
 
 use jiff::ZonedDateTime;
 use lazyrig_core::{
-    event::{Answer, ApprovalRequest, Cut, Event, EventKind, Failure},
+    event::{Answer, ApprovalRequest, AskId, Cut, Event, EventKind, Failure},
     ledger::TodoItem,
-    prompt::RetryReason,
+    prompt::{RetryReason, Running},
     scope::Scope,
     status::Status,
 };
 
 use crate::{
+    allowed::Allowed,
+    bells::Bells,
     clock::Hours,
     compose::{Parsed, Slash, parse},
     live::whole,
@@ -87,9 +93,11 @@ pub(super) enum Edit {
 #[derive(Debug)]
 pub(super) enum Effect {
     None,
-    Send(Command),
+    Send(Vec<Command>),
     /// Run what the user typed: a command or a skill.
     Run(String),
+    /// Ask what runs in the background, for [`Model::close`].
+    AskToQuit,
     Quit,
 }
 
@@ -127,18 +135,71 @@ pub(super) struct Retry {
     pub(super) why: &'static str,
 }
 
-/// A call that waits for a yes or a no.
+/// Something that the user has to decide.
 pub(super) struct Question {
-    /// Who asks.
-    pub(super) scope: Scope,
-    pub(super) request: Box<ApprovalRequest>,
-    /// From here on a key can answer it.
-    opens: Instant,
+    pub(super) subject: Subject,
+    /// From here on a key can answer it. `None` while it waits behind another one.
+    opens: Option<Instant>,
+    /// Which of its [`choices`](Self::choices) `⏎` takes.
+    pub(super) marked: usize,
     /// Rows of it above the view, and how many a page has. The view sets both right.
     pub(super) top: usize,
     pub(super) page: usize,
     /// Not all of it is in view. The view sets it.
     pub(super) is_long: bool,
+}
+
+/// What a question is about.
+pub(super) enum Subject {
+    /// A call that may run or not.
+    Call {
+        id: AskId,
+        /// Who asks.
+        scope: Scope,
+        request: Box<ApprovalRequest>,
+    },
+    /// The end of the session. Holds what stops then, each with its kind.
+    Close(Vec<(Box<str>, &'static str)>),
+}
+
+/// The keys that answer a question.
+const CHOICES: [(char, Answer); 3] = [('a', Answer::Always), ('y', Answer::Yes), ('n', Answer::No)];
+
+impl Question {
+    fn new(subject: Subject) -> Self {
+        let mut question = Self {
+            subject,
+            opens: None,
+            marked: 0,
+            top: 0,
+            page: 0,
+            is_long: false,
+        };
+        // A quick key makes no lasting rule, and ends no work.
+        let quick = match question.subject {
+            Subject::Call { .. } => Answer::Yes,
+            Subject::Close(_) => Answer::No,
+        };
+        let choices = question.choices().iter();
+        question.marked = choices.take_while(|choice| choice.1 != quick).count();
+        question
+    }
+
+    /// What can be answered, from the top.
+    pub(super) fn choices(&self) -> &'static [(char, Answer)] {
+        match &self.subject {
+            Subject::Call { request, .. } if request.always.is_some() => &CHOICES,
+            _ => &CHOICES[1..],
+        }
+    }
+
+    fn can_answer(&self, now: Instant) -> bool {
+        self.opens.is_some_and(|opens| now >= opens)
+    }
+
+    fn is_call(&self) -> bool {
+        matches!(self.subject, Subject::Call { .. })
+    }
 }
 
 /// A short text that goes by itself.
@@ -150,13 +211,22 @@ pub(super) struct Notice {
 }
 
 /// The whole state of the screen.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each says something of its own"
+)]
 pub(super) struct Model {
     pub(super) talk: Talk,
     pub(super) input: Input,
     pub(super) turn: Option<Turn>,
     /// The steps of the model. Empty with no plan.
     plan: Box<[TodoItem]>,
-    pub(super) question: Option<Question>,
+    /// The first one is on the screen, the others wait.
+    pub(super) questions: VecDeque<Question>,
+    allowed: Allowed,
+    bells: Bells,
+    /// The terminal has to ring. The runner takes it.
+    pub(super) rings: bool,
     pub(super) notice: Option<Notice>,
     /// What the session runs on, once it is known.
     pub(super) info: Option<ModelInfo>,
@@ -171,18 +241,29 @@ pub(super) struct Model {
     pub(super) is_too_small: bool,
     /// A command of the user still runs.
     is_busy: bool,
+    /// The user wants to quit, and what runs is not known yet.
+    is_closing: bool,
     /// Turns so far.
     turns: usize,
 }
 
 impl Model {
-    pub(super) fn new(folder: String, hours: Hours, change_max: usize, header: String) -> Self {
+    pub(super) fn new(
+        folder: String,
+        hours: Hours,
+        bells: Bells,
+        change_max: usize,
+        header: String,
+    ) -> Self {
         let mut model = Self {
             talk: Talk::new(change_max),
             input: Input::default(),
             turn: None,
             plan: Box::default(),
-            question: None,
+            questions: VecDeque::new(),
+            allowed: Allowed::default(),
+            bells,
+            rings: false,
             notice: None,
             info: None,
             folder,
@@ -191,6 +272,7 @@ impl Model {
             columns: 0,
             is_too_small: false,
             is_busy: false,
+            is_closing: false,
             turns: 0,
         };
         model.talk.push(Kind::Header, header);
@@ -205,7 +287,7 @@ impl Model {
     /// When the screen changes by itself the next time. `None` when only the clock does.
     pub(super) fn next_change(&self, now: Instant) -> Option<Instant> {
         // With a question open nothing turns.
-        let moves = self.turn.is_some() && self.question.is_none();
+        let moves = self.turn.is_some() && self.questions.is_empty();
         let picture = moves.then(|| now + PICTURE);
         let notice = self.notice.as_ref().map(|notice| notice.until);
         picture.into_iter().chain(notice).min()
@@ -231,7 +313,7 @@ impl Model {
         if press == Press::Interrupt {
             return self.interrupt(now);
         }
-        if self.question.is_some() {
+        if !self.questions.is_empty() {
             return self.press_in_question(press, now);
         }
         match press {
@@ -274,10 +356,21 @@ impl Model {
 
     /// The first one empties the input. In an empty one it asks, and the next one ends the session.
     fn interrupt(&mut self, now: &Now) -> Effect {
-        if self.notice.as_ref().is_some_and(|n| n.asks_to_quit) {
-            return Effect::Quit;
+        match self.questions.front() {
+            // The user insists.
+            Some(question) if !question.is_call() => {
+                return if question.can_answer(now.at) {
+                    Effect::Quit
+                } else {
+                    Effect::None
+                };
+            }
+            _ => {}
         }
-        if self.question.is_none() && !self.input.text().is_empty() {
+        if self.notice.as_ref().is_some_and(|n| n.asks_to_quit) {
+            return self.quit();
+        }
+        if self.questions.is_empty() && !self.input.text().is_empty() {
             self.input.take();
             return Effect::None;
         }
@@ -288,13 +381,43 @@ impl Model {
         Effect::None
     }
 
+    /// The user wants to quit. The second time nothing is asked.
+    fn quit(&mut self) -> Effect {
+        if mem::replace(&mut self.is_closing, true) {
+            Effect::Quit
+        } else {
+            Effect::AskToQuit
+        }
+    }
+
+    /// Ends the session, or asks first when that stops work. `running` is what runs in the background.
+    pub(super) fn close(&mut self, running: Vec<Running>, now: &Now) -> Effect {
+        self.is_closing = false;
+        let turn = self
+            .turn
+            .is_some()
+            .then(|| ("the turn that runs".into(), ""));
+        let running = running.into_iter().map(|job| (job.label, job.id.kind()));
+        let stops: Vec<_> = turn.into_iter().chain(running).collect();
+        if stops.is_empty() {
+            return Effect::Quit;
+        }
+        if let Some(waits) = self.questions.front_mut() {
+            waits.opens = None;
+        }
+        self.questions
+            .push_front(Question::new(Subject::Close(stops)));
+        self.open_question(now);
+        Effect::None
+    }
+
     /// Stops the turn. With none it goes back to the end of the conversation.
     fn escape(&mut self) -> Effect {
         match &mut self.turn {
             Some(turn) if turn.is_stopping => Effect::None,
             Some(turn) => {
                 turn.is_stopping = true;
-                Effect::Send(Command::Stop)
+                Effect::Send(vec![Command::Stop])
             }
             None => {
                 self.talk.follow_end();
@@ -336,7 +459,7 @@ impl Model {
         self.talk.follow_end();
         self.talk.push(Kind::User, text.trim_end().to_owned());
         self.start_turn(now);
-        Effect::Send(Command::Send { text })
+        Effect::Send(vec![Command::Send { text }])
     }
 
     fn start_turn(&mut self, now: &Now) {
@@ -354,28 +477,33 @@ impl Model {
         });
     }
 
-    /// Only a yes, a no or an always answers, and only after a pause. Any other text goes to the input.
+    /// Answers only after a pause with no key. Any other text goes to the input.
     fn press_in_question(&mut self, press: Press, now: &Now) -> Effect {
-        let Some(question) = &mut self.question else {
+        let Some(question) = self.questions.front_mut() else {
             return Effect::None;
         };
-        let can_answer = now.at >= question.opens && !self.is_too_small;
-        let answer = match press {
+        let can_answer = question.can_answer(now.at) && !self.is_too_small;
+        let choices = question.choices();
+        let of_key = |key| choices.iter().find(|choice| choice.0 == key);
+        match press {
             // A no is always safe.
-            Press::Escape => Answer::No,
-            Press::Char('n') if can_answer => Answer::No,
-            Press::Char('y') if can_answer => Answer::Yes,
-            Press::Char('a') if can_answer && question.request.always.is_some() => Answer::Always,
-            Press::PageUp => {
-                question.top = question.top.saturating_sub(question.page);
-                return Effect::None;
+            Press::Escape => return self.answer(Answer::No, true, now),
+            Press::Enter if can_answer => {
+                let (_, answer) = choices[question.marked];
+                return self.answer(answer, false, now);
             }
-            Press::PageDown => {
-                question.top += question.page;
-                return Effect::None;
+            Press::Char(key) if can_answer && of_key(key).is_some() => {
+                let answer = of_key(key).map_or(Answer::No, |choice| choice.1);
+                return self.answer(answer, false, now);
             }
+            Press::Edit(Edit::Up) => question.marked = question.marked.saturating_sub(1),
+            Press::Edit(Edit::Down) => {
+                question.marked = (question.marked + 1).min(choices.len() - 1);
+            }
+            Press::PageUp => question.top = question.top.saturating_sub(question.page),
+            Press::PageDown => question.top += question.page,
             press => {
-                question.opens = now.at + PAUSE;
+                question.opens = Some(now.at + PAUSE);
                 match press {
                     Press::Char(c) => self.write(c.encode_utf8(&mut [0; 4]), now),
                     Press::Paste(text) => self.write(&text, now),
@@ -383,11 +511,49 @@ impl Model {
                     Press::Edit(edit) => self.edit(edit),
                     _ => {}
                 }
-                return Effect::None;
             }
+        }
+        Effect::None
+    }
+
+    /// Answers the question on the screen. With `is_for_all` the calls that wait get the same answer.
+    fn answer(&mut self, answer: Answer, is_for_all: bool, now: &Now) -> Effect {
+        let Some(question) = self.questions.pop_front() else {
+            return Effect::None;
         };
-        self.question = None;
-        Effect::Send(Command::Answer(answer))
+        let mut commands = Vec::new();
+        match question.subject {
+            Subject::Close(_) if answer == Answer::Yes => return Effect::Quit,
+            Subject::Close(_) => {}
+            Subject::Call { id, request, .. } => {
+                commands.push(Command::Answer(id, answer));
+                if answer == Answer::Always {
+                    self.allowed.add(&request);
+                }
+                let allowed = &self.allowed;
+                self.questions.retain(|question| {
+                    let Subject::Call { id, request, .. } = &question.subject else {
+                        return true;
+                    };
+                    let answer = match answer {
+                        Answer::Always if allowed.covers(request) => Answer::Yes,
+                        answer if is_for_all => answer,
+                        _ => return true,
+                    };
+                    commands.push(Command::Answer(*id, answer));
+                    false
+                });
+            }
+        }
+        self.open_question(now);
+        Effect::Send(commands)
+    }
+
+    /// The first question can be answered after a pause.
+    fn open_question(&mut self, now: &Now) {
+        if let Some(question) = self.questions.front_mut() {
+            question.opens.get_or_insert(now.at + PAUSE);
+        }
     }
 
     /// Shows a short text for a moment.
@@ -415,7 +581,8 @@ impl Model {
                 }
             }
             Outcome::Opened(opened) => self.open(opened.header, opened.left.as_deref()),
-            Outcome::Exit | Outcome::Gone => return Effect::Quit,
+            Outcome::Exit => return self.quit(),
+            Outcome::Gone => return Effect::Quit,
         }
         Effect::None
     }
@@ -434,7 +601,8 @@ impl Model {
     fn open(&mut self, header: String, left: Option<&str>) {
         self.talk.clear();
         self.plan = Box::default();
-        (self.turn, self.question, self.context) = (None, None, 0);
+        self.questions.clear();
+        (self.turn, self.context) = (None, 0);
         self.talk.push(Kind::Header, header);
         if let Some(id) = left {
             let text = format!("to go back: /resume {id}");
@@ -442,23 +610,25 @@ impl Model {
         }
     }
 
-    /// Something happened in an agent.
-    pub(super) fn event(&mut self, event: Event, now: &Now) {
+    /// Something happened in an agent. Gives the answer to a question that the user has answered before.
+    pub(super) fn event(&mut self, event: Event, now: &Now) -> Option<Command> {
         let scope = event.scope;
         match event.kind {
-            EventKind::Approval(request) => {
-                self.question = Some(Question {
-                    scope,
-                    request,
-                    opens: now.at + PAUSE,
-                    top: 0,
-                    page: 0,
-                    is_long: false,
-                });
+            EventKind::Approval(id, request) => {
+                if self.allowed.covers(&request) {
+                    return Some(Command::Answer(id, Answer::Yes));
+                }
+                self.rings |= self.bells.approval;
+                let subject = Subject::Call { id, scope, request };
+                self.questions.push_back(Question::new(subject));
+                self.open_question(now);
             }
             EventKind::TurnEnd { status, took, cut } => {
                 // Nobody waits for the answer any more.
-                self.question.take_if(|question| question.scope == scope);
+                self.questions.retain(|question| {
+                    !matches!(&question.subject, Subject::Call { scope: asks, .. } if *asks == scope)
+                });
+                self.open_question(now);
                 if scope == Scope::Session {
                     self.end_turn(status, took, cut, now);
                 }
@@ -520,6 +690,7 @@ impl Model {
                 }
             }
         }
+        None
     }
 
     fn compacts(&mut self, is_compacting: bool) {
@@ -538,6 +709,7 @@ impl Model {
         // What it says about the turn is over too.
         self.notice.take_if(|notice| !notice.asks_to_quit);
         self.talk.stop_calls();
+        self.rings |= self.bells.ends_turn(took);
         let failure = self.turn.take().and_then(|turn| turn.failure);
         let (took, time) = (whole(took), self.hours.time(&now.local));
         let (kind, text) = match status {
@@ -588,7 +760,11 @@ pub(super) mod tests {
 
     pub(in crate::tui) fn model() -> Model {
         let header = "lazyrig 0.1.0 · p/m1 high · /help".to_owned();
-        Model::new("parser".to_owned(), Hours::Twelve, 40, header)
+        let bells = Bells {
+            approval: true,
+            completion: Some(Duration::from_secs(30)),
+        };
+        Model::new("parser".to_owned(), Hours::Twelve, bells, 40, header)
     }
 
     pub(in crate::tui) fn of_session(kind: EventKind) -> Event {
@@ -602,14 +778,23 @@ pub(super) mod tests {
         of_session(EventKind::TurnEnd { status, took, cut })
     }
 
-    pub(in crate::tui) fn asks(target: &str) -> Event {
-        of_session(EventKind::Approval(Box::new(ApprovalRequest {
+    pub(in crate::tui) fn asks(id: u32, target: &str) -> Event {
+        let request = ApprovalRequest {
             tool: "shell".into(),
             target: target.into(),
             why: "deletes files".into(),
             change: None,
             always: Some(target.into()),
-        })))
+        };
+        of_session(EventKind::Approval(AskId(id), Box::new(request)))
+    }
+
+    /// The commands of an effect, as text.
+    fn sent(effect: &Effect) -> String {
+        match effect {
+            Effect::Send(commands) => format!("{commands:?}"),
+            effect => format!("{effect:?}"),
+        }
     }
 
     pub(in crate::tui) fn type_in(model: &mut Model, text: &str, now: &Now) {
@@ -631,7 +816,9 @@ pub(super) mod tests {
         let mut model = model();
         type_in(&mut model, "hi", &now);
         let sent = model.press(Press::Enter, &now);
-        assert!(matches!(sent, Effect::Send(Command::Send { text }) if text == "hi"));
+        assert!(
+            matches!(&sent, Effect::Send(all) if matches!(&all[..], [Command::Send { text }] if text == "hi"))
+        );
 
         // Before the first event too: a second message would start after a stop.
         for kind in [
@@ -670,7 +857,9 @@ pub(super) mod tests {
         assert_eq!(told(&mut model), want);
         assert!(model.notice.is_none(), "no turn runs any more");
         let sent = model.press(Press::Enter, &now);
-        assert!(matches!(sent, Effect::Send(Command::Send { text }) if text == "xx"));
+        assert!(
+            matches!(&sent, Effect::Send(all) if matches!(&all[..], [Command::Send { text }] if text == "xx"))
+        );
     }
 
     #[test]
@@ -701,7 +890,7 @@ pub(super) mod tests {
     fn typing_never_answers_a_question() {
         let start = Instant::now();
         let mut model = model();
-        model.event(asks("rm x"), &later(start, 0));
+        model.event(asks(1, "rm x"), &later(start, 0));
         // The user is in the middle of a message, with no pause of half a second.
         for (at, c) in [(100, 'm'), (500, 'a'), (900, 'y'), (1300, ' ')] {
             let effect = model.press(Press::Char(c), &later(start, at));
@@ -711,25 +900,96 @@ pub(super) mod tests {
         assert!(matches!(paste, Effect::None));
         assert_eq!(model.input.text(), "may y");
         assert!(matches!(
-            model.press(Press::Enter, &later(start, 20_000)),
+            model.press(Press::Enter, &later(start, 9_100)),
             Effect::None
         ));
         model.is_too_small = true;
         let blind = model.press(Press::Char('y'), &later(start, 30_000));
         assert!(matches!(blind, Effect::None));
-        assert!(model.question.is_some());
+        assert_eq!(model.questions.len(), 1);
 
         model.is_too_small = false;
-        for (key, want) in [
-            (Press::Char('y'), Answer::Yes),
-            (Press::Char('a'), Answer::Always),
-            (Press::Char('n'), Answer::No),
-            (Press::Escape, Answer::No),
+        let (up, down) = (Press::Edit(Edit::Up), Press::Edit(Edit::Down));
+        for (keys, want) in [
+            (vec![Press::Char('y')], "Yes"),
+            (vec![Press::Char('n')], "No"),
+            (vec![Press::Escape], "No"),
+            (vec![Press::Enter], "Yes"),
+            (vec![down.clone(), down, Press::Enter], "No"),
+            (vec![up.clone(), up, Press::Enter], "Always"),
         ] {
-            model.event(asks("rm x"), &later(start, 40_000));
-            let effect = model.press(key, &later(start, 41_000));
-            assert!(matches!(effect, Effect::Send(Command::Answer(got)) if got == want));
-            assert!(model.question.is_none());
+            let mut model = self::model();
+            model.event(asks(7, "rm x"), &later(start, 40_000));
+            let effects = keys
+                .into_iter()
+                .map(|key| model.press(key, &later(start, 41_000)));
+            let effect = effects.last().unwrap();
+            assert_eq!(sent(&effect), format!("[Answer(AskId(7), {want})]"));
+            assert!(model.questions.is_empty());
+        }
+    }
+
+    #[test]
+    fn questions_wait_for_each_other_and_an_always_answers_the_same_ones() {
+        let start = Instant::now();
+        let ask = |model: &mut Model| {
+            for (id, target) in [(1, "make"), (2, "rm x"), (3, "make"), (4, "ls")] {
+                assert!(model.event(asks(id, target), &later(start, 0)).is_none());
+            }
+        };
+        let mut model = model();
+        ask(&mut model);
+        assert!(mem::take(&mut model.rings));
+        let effect = model.press(Press::Char('a'), &later(start, 1000));
+        assert_eq!(
+            sent(&effect),
+            "[Answer(AskId(1), Always), Answer(AskId(3), Yes)]"
+        );
+        // The next one came on the screen just now, so the same key does not count for it.
+        let effect = model.press(Press::Char('y'), &later(start, 1100));
+        assert_eq!(sent(&effect), "None");
+        let effect = model.press(Press::Escape, &later(start, 1200));
+        assert_eq!(
+            sent(&effect),
+            "[Answer(AskId(2), No), Answer(AskId(4), No)]"
+        );
+        // One that was on its way.
+        let answer = model.event(asks(5, "make"), &later(start, 1300));
+        assert_eq!(format!("{answer:?}"), "Some(Answer(AskId(5), Yes))");
+        assert!(model.questions.is_empty() && model.input.text() == "y");
+    }
+
+    #[test]
+    fn closing_asks_only_when_work_would_stop() {
+        let start = Instant::now();
+        let now = later(start, 0);
+        let job = || Running {
+            id: "sa000001".parse().unwrap(),
+            label: "callers".into(),
+        };
+        assert!(matches!(model().close(Vec::new(), &now), Effect::Quit));
+        for (key, want) in [
+            (Press::Enter, "Send([])"),
+            (Press::Char('n'), "Send([])"),
+            (Press::Escape, "Send([])"),
+            (Press::Char('y'), "Quit"),
+            (Press::Interrupt, "Quit"),
+        ] {
+            let mut model = model();
+            model.event(asks(1, "make"), &now);
+            let effect = model.close(vec![job()], &later(start, 1000));
+            assert!(matches!(effect, Effect::None));
+            // Too early, whatever the key is.
+            if key != Press::Escape {
+                let effect = model.press(Press::Interrupt, &later(start, 1100));
+                assert_eq!(format!("{effect:?}"), "None");
+            }
+            let effect = model.press(key, &later(start, 2000));
+            assert_eq!(format!("{effect:?}"), want);
+            if want != "Quit" {
+                let first = &model.questions[0];
+                assert!(first.is_call() && !first.can_answer(later(start, 2100).at));
+            }
         }
     }
 
@@ -739,13 +999,13 @@ pub(super) mod tests {
         let mut model = model();
         let subagent = Scope::Subagent("sa000001".parse().unwrap());
         for (scope, stays) in [(Scope::Session, true), (subagent, false)] {
-            let mut question = asks("make");
+            let mut question = asks(1, "make");
             question.scope = subagent;
             model.event(question, &now);
             let mut end = ends(Status::Cancelled);
             end.scope = scope;
             model.event(end, &now);
-            assert_eq!(model.question.is_some(), stays, "{scope}");
+            assert_eq!(!model.questions.is_empty(), stays, "{scope}");
         }
     }
 
@@ -758,11 +1018,17 @@ pub(super) mod tests {
         type_in(&mut model, "hi", &now);
         model.press(Press::Enter, &now);
         let stop = model.press(Press::Escape, &now);
-        assert!(matches!(stop, Effect::Send(Command::Stop)));
+        assert_eq!(sent(&stop), "[Stop]");
         assert!(matches!(model.press(Press::Escape, &now), Effect::None));
 
         type_in(&mut model, "draft", &now);
-        for (at, want) in [(0, "None"), (0, "None"), (3000, "None"), (5999, "Quit")] {
+        for (at, want) in [
+            (0, "None"),
+            (0, "None"),
+            (3000, "None"),
+            (5999, "AskToQuit"),
+            (5999, "Quit"),
+        ] {
             let effect = model.press(Press::Interrupt, &later(start, at));
             assert_eq!(format!("{effect:?}"), want, "at {at}");
             assert!(model.input.text().is_empty());

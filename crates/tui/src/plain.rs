@@ -13,8 +13,8 @@ use std::{
 use jiff::ZonedDateTime;
 use lazyrig_core::{
     event::{
-        Answer, ApprovalRequest, CallEnd, CredError, Cut, Event, EventKind, Failure, FileChange,
-        ToolDone, ToolRun, UNASKED_MAX,
+        Answer, ApprovalRequest, AskId, CallEnd, CredError, Cut, Event, EventKind, Failure,
+        FileChange, ToolDone, ToolRun, UNASKED_MAX,
     },
     prompt::UsageDelta,
     scope::Scope,
@@ -30,6 +30,8 @@ use tokio::{
 };
 
 use crate::{
+    allowed::Allowed,
+    bells::{BELL, Bells},
     calls::{Calls, problem, words},
     clock::Hours,
     live::{Live, TICK, WORKING},
@@ -83,6 +85,8 @@ pub struct Look {
     pub blinks: bool,
     /// How the time in a footer counts.
     pub hours: Hours,
+    /// When the terminal rings. Never in a pipe.
+    pub bells: Bells,
 }
 
 /// How much of the tool calls a plain session shows. A change of a file always shows.
@@ -137,6 +141,13 @@ const RED: &str = "31";
 const GREEN: &str = "32";
 const YELLOW: &str = "1;33";
 const BLUE: &str = "34";
+
+/// Rings the terminal, when `is_on` says so.
+fn ring(is_on: bool) {
+    if is_on {
+        ask!("{BELL}");
+    }
+}
 
 /// Whether the user wants no color at all: <https://no-color.org>.
 fn no_color() -> bool {
@@ -195,6 +206,7 @@ struct Screen<W> {
     change_max: usize,
     live: Live,
     hours: Hours,
+    bells: Bells,
 }
 
 impl<W: AsyncWrite + Unpin> Screen<W> {
@@ -210,6 +222,7 @@ impl<W: AsyncWrite + Unpin> Screen<W> {
             change_max: CHANGE_MAX,
             live: Live::new(false, false),
             hours: Hours::Twelve,
+            bells: Bells::OFF,
         }
     }
 
@@ -416,6 +429,7 @@ pub async fn run(
         change_max: look.change_max,
         live: Live::new(look.live && is_typed, look.spacing),
         hours: look.hours,
+        bells: if is_typed { look.bells } else { Bells::OFF },
         ..Screen::exact(tokio::io::stdout())
     };
     session(options, commands, events, input, answers, screen).await
@@ -450,10 +464,9 @@ async fn session(
 ) -> PlainEnd {
     let mut interrupts = Interrupts::new();
     screen.header(&options.header, None).await;
-    let mut lines = input.lines();
     let mut end = PlainEnd::default();
     let tty = matches!(answers, Answers::Input);
-    let mut answers = Source::new(answers);
+    let mut asker = Asker::new(options.yes, screen.bells, input, answers);
     // Subagents that run, and whether the input is over: then the session ends with the last one.
     let mut subagents = 0_usize;
     let mut is_over = false;
@@ -469,7 +482,7 @@ async fn session(
             screen.prompt().await;
         }
 
-        let next = next_input(&mut lines, is_over, &mut events, &mut interrupts).await;
+        let next = next_input(&mut asker.input, is_over, &mut events, &mut interrupts).await;
         let mut first = None;
         match next {
             Next::Gone => break,
@@ -486,7 +499,6 @@ async fn session(
             }
             Next::Event(event) if event.scope != Scope::Session => {
                 screen.last = Part::Work;
-                let mut asker = Asker::new(options, &mut lines, &mut answers);
                 if from_subagent(event, &commands, &mut interrupts, &mut asker).await {
                     end.interrupted = true;
                     break;
@@ -526,7 +538,6 @@ async fn session(
             },
         }
 
-        let mut asker = Asker::new(options, &mut lines, &mut answers);
         let turn = wait_turn(
             options,
             &commands,
@@ -587,7 +598,7 @@ async fn next_input(
             None => return Next::Gone,
             Some(event)
                 if event.scope == Scope::Session
-                    || matches!(event.kind, EventKind::Approval(_)) =>
+                    || matches!(event.kind, EventKind::Approval(..)) =>
             {
                 return Next::Event(event);
             }
@@ -647,21 +658,29 @@ impl Source {
 }
 
 /// Puts questions to the user.
-struct Asker<'a, I> {
+struct Asker<I> {
     yes: bool,
-    input: &'a mut Lines<I>,
-    source: &'a mut Source,
+    /// Ring for each question.
+    rings: bool,
+    allowed: Allowed,
+    input: Lines<I>,
+    source: Source,
 }
 
-impl<'a, I: AsyncBufRead + Unpin> Asker<'a, I> {
-    fn new(options: &Options, input: &'a mut Lines<I>, source: &'a mut Source) -> Self {
-        let yes = options.yes;
-        Self { yes, input, source }
+impl<I: AsyncBufRead + Unpin> Asker<I> {
+    fn new(yes: bool, bells: Bells, input: I, answers: Answers) -> Self {
+        Self {
+            yes,
+            rings: bells.approval,
+            allowed: Allowed::default(),
+            input: input.lines(),
+            source: Source::new(answers),
+        }
     }
 
     /// The next typed line. The outer `None` means that nobody is there.
     async fn line(&mut self) -> Option<io::Result<Option<String>>> {
-        match self.source {
+        match &mut self.source {
             Source::Input => Some(self.input.next_line().await),
             Source::Terminal(lines) => Some(lines.next_line().await),
             Source::Nobody | Source::Unopened(_) => None,
@@ -679,8 +698,9 @@ impl<'a, I: AsyncBufRead + Unpin> Asker<'a, I> {
             say!("  allowed by --yes");
             return Answer::Yes;
         }
-        if let Source::Unopened(open) = self.source {
-            *self.source = match open() {
+        ring(self.rings);
+        if let Source::Unopened(open) = &self.source {
+            self.source = match open() {
                 Ok(input) => Source::Terminal(input.lines()),
                 Err(e) => {
                     say!("  no terminal: {e}");
@@ -712,7 +732,10 @@ impl<'a, I: AsyncBufRead + Unpin> Asker<'a, I> {
         };
         match line.trim().to_ascii_lowercase().as_str() {
             "y" | "yes" => Answer::Yes,
-            "a" | "always" if request.always.is_some() => Answer::Always,
+            "a" | "always" if request.always.is_some() => {
+                self.allowed.add(request);
+                Answer::Always
+            }
             _ => Answer::No,
         }
     }
@@ -724,22 +747,27 @@ async fn from_subagent(
     event: Event,
     commands: &mpsc::Sender<Command>,
     interrupts: &mut Interrupts,
-    asker: &mut Asker<'_, impl AsyncBufRead + Unpin>,
+    asker: &mut Asker<impl AsyncBufRead + Unpin>,
 ) -> bool {
-    let EventKind::Approval(request) = event.kind else {
+    let EventKind::Approval(id, request) = event.kind else {
         return false;
     };
+    if asker.allowed.covers(&request) {
+        let _ = commands.send(Command::Answer(id, Answer::Yes)).await;
+        return false;
+    }
     let line = format!("  subagent {} asks:", event.scope);
     say!("\n{}", paint(YELLOW, &line));
-    ask_and_answer(&request, commands, interrupts, asker).await
+    ask_and_answer(id, &request, commands, interrupts, asker).await
 }
 
 /// Puts a question to the user and sends the answer. An interrupt stops the turn instead, and gives true.
 async fn ask_and_answer(
+    id: AskId,
     request: &ApprovalRequest,
     commands: &mpsc::Sender<Command>,
     interrupts: &mut Interrupts,
-    asker: &mut Asker<'_, impl AsyncBufRead + Unpin>,
+    asker: &mut Asker<impl AsyncBufRead + Unpin>,
 ) -> bool {
     let (command, interrupted) = select! {
         biased;
@@ -747,7 +775,7 @@ async fn ask_and_answer(
             say!();
             (Command::Stop, true)
         }
-        answer = asker.ask(request) => (Command::Answer(answer), false),
+        answer = asker.ask(request) => (Command::Answer(id, answer), false),
     };
     let _ = commands.send(command).await;
     interrupted
@@ -760,7 +788,7 @@ async fn wait_turn(
     mut first: Option<Event>,
     events: &mut mpsc::Receiver<Event>,
     interrupts: &mut Interrupts,
-    asker: &mut Asker<'_, impl AsyncBufRead + Unpin>,
+    asker: &mut Asker<impl AsyncBufRead + Unpin>,
     screen: &mut Screen<impl AsyncWrite + Unpin>,
 ) -> Option<TurnDone> {
     let mut wrote = false;
@@ -794,7 +822,7 @@ async fn wait_turn(
         };
         if event.scope != Scope::Session {
             // After a stop the session ends, and that closes its question.
-            if !interrupted && matches!(event.kind, EventKind::Approval(_)) {
+            if !interrupted && matches!(event.kind, EventKind::Approval(..)) {
                 screen.begin(Part::Work).await;
                 interrupted = from_subagent(event, commands, interrupts, asker).await;
             }
@@ -821,11 +849,15 @@ async fn wait_turn(
             }
             EventKind::Todo(items) => screen.live.set_plan(&items),
             // After a stop the agent has closed the question already.
-            EventKind::Approval(_) if interrupted => {}
-            EventKind::Approval(request) => {
+            EventKind::Approval(..) if interrupted => {}
+            // It was on its way when the user allowed the same call for a subagent.
+            EventKind::Approval(id, request) if asker.allowed.covers(&request) => {
+                let _ = commands.send(Command::Answer(id, Answer::Yes)).await;
+            }
+            EventKind::Approval(id, request) => {
                 screen.begin(Part::Work).await;
                 change_shown = request.change.is_some();
-                interrupted = ask_and_answer(&request, commands, interrupts, asker).await;
+                interrupted = ask_and_answer(id, &request, commands, interrupts, asker).await;
             }
             EventKind::Failed(f) => failure = Some(f),
             EventKind::TurnEnd { status, took, cut } => {
@@ -847,6 +879,7 @@ async fn wait_turn(
                 let time = screen.hours.time(&ZonedDateTime::now());
                 let line = footer(status, took, cut, failure.as_deref(), used, &time);
                 say!("{}", paint(code, &line));
+                ring(screen.bells.ends_turn(took));
                 return Some(TurnDone {
                     failed: status == Status::Error,
                     interrupted,
@@ -1133,7 +1166,7 @@ mod tests {
         };
         let took = Duration::ZERO;
         for kind in [
-            EventKind::Approval(Box::new(request)),
+            EventKind::Approval(AskId(1), Box::new(request)),
             EventKind::TurnEnd {
                 status: Status::Closed,
                 took,
@@ -1192,7 +1225,7 @@ mod tests {
             ("always\n", false, No),
         ] {
             let got = commands_after(input, Answers::Input, false, offered).await;
-            let [Command::Send { .. }, Command::Answer(answer)] = &got[..] else {
+            let [Command::Send { .. }, Command::Answer(AskId(1), answer)] = &got[..] else {
                 panic!("{input:?}: {got:?}");
             };
             assert_eq!(*answer, want, "{input:?}");
@@ -1228,7 +1261,7 @@ mod tests {
             // Neither its text nor the end of its turn is one of the session.
             (subagent, EventKind::Text("its own words".into())),
             (session, end(Status::Closed)),
-            (subagent, EventKind::Approval(Box::new(request))),
+            (subagent, EventKind::Approval(AskId(1), Box::new(request))),
             (subagent, end(Status::Error)),
             (session, EventKind::SubagentEnd(Box::new(done))),
             (session, EventKind::Text("it found it".into())),
@@ -1250,7 +1283,10 @@ mod tests {
         assert_eq!(out, b"it found it\n");
         assert!(matches!(sent.recv().await, Some(Command::Send { .. })));
         let answer = sent.recv().await;
-        assert!(matches!(answer, Some(Command::Answer(Answer::Yes))));
+        assert!(matches!(
+            answer,
+            Some(Command::Answer(AskId(1), Answer::Yes))
+        ));
         assert!(sent.recv().await.is_none());
     }
 
@@ -1271,7 +1307,7 @@ mod tests {
             let got = commands_after("n\n", Answers::Terminal(open), yes, true).await;
             let [
                 Command::Send { .. },
-                Command::Answer(answer),
+                Command::Answer(AskId(1), answer),
                 Command::Send { text },
             ] = &got[..]
             else {

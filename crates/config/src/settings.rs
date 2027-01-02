@@ -70,8 +70,8 @@ pub(crate) const SETTINGS: &[Setting] = {
         used("limits.idle_timeout", Time(10, HOUR), Some("2m")),
         used("limits.web_timeout", Time(5, 5 * MINUTE), Some("30s")),
         waits("notify.display_time", Time(1, 30), "3s"),
-        waits("notify.approval_bell", Switch, "on"),
-        waits("notify.completion_bell", TimeOrOff, "30s"),
+        used("notify.approval_bell", Switch, Some("on")),
+        used("notify.completion_bell", TimeOrOff, Some("30s")),
         waits("theme.name", Choice(&["nightfox-dim"]), "nightfox-dim"),
         waits("theme.contrast", Choice(&["normal", "high"]), "normal"),
         waits(
@@ -401,6 +401,18 @@ impl Values {
     pub(crate) fn time(&self, key: &str) -> Duration {
         match self.get(key) {
             Some(&SettingValue::Time(time)) => time,
+            other => unreachable!("{key} holds {other:?}"),
+        }
+    }
+
+    /// `None` when it is off.
+    ///
+    /// # Panics
+    /// When `key` is no setting for a time that can be off.
+    pub(crate) fn time_or_off(&self, key: &str) -> Option<Duration> {
+        match self.get(key) {
+            Some(SettingValue::Switch(false)) => None,
+            Some(&SettingValue::Time(time)) => Some(time),
             other => unreachable!("{key} holds {other:?}"),
         }
     }

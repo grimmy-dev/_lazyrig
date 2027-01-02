@@ -4,7 +4,7 @@ mod fakes;
 
 use lazyrig_agent::Agent;
 use lazyrig_core::{
-    event::{Answer, ApprovalRequest, CallEnd, Cut, Event, EventKind, Failure},
+    event::{Answer, ApprovalRequest, AskId, CallEnd, Cut, Event, EventKind, Failure},
     prompt::{Frame, StopReason, ToolCall, UsageDelta},
     scope::Scope,
     status::Status,
@@ -169,10 +169,10 @@ fn call_step(text: &str, tools: &[&str]) -> fakes::Script {
 }
 
 /// Events up to the question.
-async fn question(events: &mut mpsc::Receiver<Event>) -> Box<ApprovalRequest> {
+async fn question(events: &mut mpsc::Receiver<Event>) -> (AskId, Box<ApprovalRequest>) {
     loop {
         match events.recv().await.unwrap().kind {
-            EventKind::Approval(request) => return request,
+            EventKind::Approval(id, request) => return (id, request),
             EventKind::Tool(tool) => panic!("ran before the answer: {tool:?}"),
             EventKind::TurnEnd { .. } => panic!("no question"),
             _ => {}
@@ -257,7 +257,7 @@ async fn a_no_ends_the_turn_after_the_other_calls_of_its_step() {
         let (mut done, mut end) = (Vec::new(), None);
         while end.is_none() {
             match events.recv().await.unwrap().kind {
-                EventKind::Approval(_) => agent.answer(*left.next().unwrap()),
+                EventKind::Approval(id, _) => agent.answer(id, *left.next().unwrap()),
                 EventKind::Tool(tool) => done.push(tool.end),
                 EventKind::TurnEnd { status, cut, .. } => end = Some((status, cut)),
                 _ => {}
@@ -452,9 +452,9 @@ async fn a_subagent_works_apart_and_its_result_comes_by_itself() {
     while ends < 2 {
         let event = events.recv().await.unwrap();
         match event.kind {
-            EventKind::Approval(_) => {
+            EventKind::Approval(id, _) => {
                 asked = Some(event.scope);
-                agent.answer(Answer::Yes);
+                agent.answer(id, Answer::Yes);
             }
             EventKind::SubagentEnd(done) => reply = Some(done.reply),
             EventKind::TurnEnd { .. } if event.scope == Scope::Session => ends += 1,
@@ -582,7 +582,7 @@ async fn named_paths_are_read_before_the_model_starts() {
         .take_while(|kind| !matches!(kind, EventKind::Text(_)))
         .filter_map(|kind| match kind {
             EventKind::Tool(tool) => Some(&*tool.label),
-            EventKind::Approval(request) => panic!("asked: {request:?}"),
+            EventKind::Approval(_, request) => panic!("asked: {request:?}"),
             _ => None,
         })
         .collect();
@@ -623,8 +623,9 @@ async fn a_private_named_path_opens_only_after_a_yes_and_a_no_keeps_the_turn() {
         let agent = Agent::start_session(rig, setup, &CancellationToken::new());
 
         agent.send("see @.env".to_owned()).unwrap();
-        assert_eq!(&*question(&mut events).await.target, ".env");
-        agent.answer(answer);
+        let (id, request) = question(&mut events).await;
+        assert_eq!(&*request.target, ".env");
+        agent.answer(id, answer);
         turn(&mut events).await;
         let got = named.lock().unwrap()[0].clone();
         assert!(got.starts_with(want), "{answer:?}: {got}");
@@ -633,7 +634,7 @@ async fn a_private_named_path_opens_only_after_a_yes_and_a_no_keeps_the_turn() {
         if answer == Answer::Always {
             agent.send("again @.env".to_owned()).unwrap();
             let kinds = turn(&mut events).await;
-            assert!(!kinds.iter().any(|k| matches!(k, EventKind::Approval(_))));
+            assert!(!kinds.iter().any(|k| matches!(k, EventKind::Approval(..))));
         }
         agent.close().await.unwrap();
     }
@@ -656,7 +657,7 @@ async fn a_call_that_a_rule_forbids_does_not_run_and_asks_nobody() {
     assert!(
         !kinds
             .iter()
-            .any(|k| matches!(k, EventKind::Approval(_) | EventKind::ToolStart(_)))
+            .any(|k| matches!(k, EventKind::Approval(..) | EventKind::ToolStart(_)))
     );
     assert!(
         kinds
@@ -674,8 +675,8 @@ async fn an_always_is_asked_once_and_a_failed_save_is_shown() {
     let (rig, mut events, setup, _) = fakes::setup(scripts, false);
     let agent = Agent::start_session(rig, setup, &CancellationToken::new());
     agent.send("hi".to_owned()).unwrap();
-    question(&mut events).await;
-    agent.answer(Answer::Always);
+    let (id, _) = question(&mut events).await;
+    agent.answer(id, Answer::Always);
 
     let kinds = turn(&mut events).await;
     let ran = kinds
@@ -683,7 +684,7 @@ async fn an_always_is_asked_once_and_a_failed_save_is_shown() {
         .filter(|kind| matches!(kind, EventKind::Tool(tool) if tool.end == CallEnd::Done));
     assert_eq!(ran.count(), 2);
     let count = |is: fn(&EventKind) -> bool| kinds.iter().filter(|kind| is(kind)).count();
-    assert_eq!(count(|kind| matches!(kind, EventKind::Approval(_))), 0);
+    assert_eq!(count(|kind| matches!(kind, EventKind::Approval(..))), 0);
     assert_eq!(count(|kind| matches!(kind, EventKind::NotSaved(_))), 1);
     assert_eq!(count(|kind| matches!(kind, EventKind::ToolStart(_))), 2);
     agent.close().await.unwrap();
@@ -696,7 +697,7 @@ async fn a_stop_ends_the_question_and_a_late_yes_opens_nothing() {
     let agent = Agent::start_session(rig, setup, &CancellationToken::new());
 
     agent.send("one".to_owned()).unwrap();
-    question(&mut events).await;
+    let (old, _) = question(&mut events).await;
     agent.stop_turn();
     let kinds = turn(&mut events).await;
     let end = kinds.last().unwrap();
@@ -710,11 +711,11 @@ async fn a_stop_ends_the_question_and_a_late_yes_opens_nothing() {
         ),
         "{end:?}"
     );
-    agent.answer(Answer::Yes);
-
     agent.send("two".to_owned()).unwrap();
-    question(&mut events).await;
-    agent.answer(Answer::No);
+    let (id, _) = question(&mut events).await;
+    // It was meant for the question before.
+    agent.answer(old, Answer::Yes);
+    agent.answer(id, Answer::No);
     turn(&mut events).await;
     let reply = &ledger.contents()[3];
     assert!(reply.contains("was not allowed"), "{reply}");

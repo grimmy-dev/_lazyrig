@@ -3,7 +3,11 @@
 use std::{error::Error, fmt, sync::Arc};
 
 use lazyrig_core::{
-    event::Answer, id::JobId, prompt::Running, provider::EntityParams, scope::Scope,
+    event::{Answer, AskId},
+    id::JobId,
+    prompt::Running,
+    provider::EntityParams,
+    scope::Scope,
 };
 use lazyrig_ports::{Context, Ledger};
 use parking_lot::Mutex;
@@ -143,10 +147,10 @@ impl Agent {
         }
     }
 
-    /// Answer the open `Approval`, of this agent or of a subagent. With none open it does nothing, so a late yes
-    /// allows nothing.
-    pub fn answer(&self, answer: Answer) {
-        self.asks.answer(answer);
+    /// Answer the `Approval` with this id, of this agent or of a subagent. One that is closed already stays closed, so
+    /// a late yes allows nothing.
+    pub fn answer(&self, id: AskId, answer: Answer) {
+        self.asks.answer(id, answer);
     }
 
     /// Run the next turns on `params`. A running turn ends on what it started with.

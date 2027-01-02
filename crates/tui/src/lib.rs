@@ -1,5 +1,7 @@
 //! The screens of lazyrig: `tui` has the whole terminal, `plain` reads and writes lines.
 
+mod allowed;
+pub mod bells;
 mod calls;
 pub mod clock;
 pub mod compose;

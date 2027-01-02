@@ -19,7 +19,7 @@ use crate::{
 
 use super::{
     change::{ChangeRow, Sign, add_rows},
-    model::{Model, Now, Question, Turn},
+    model::{Model, Now, Question, Subject, Turn},
     talk::{Content, Kind, Row, State},
     text::{cut, drawn, rows, width},
     theme::Theme,
@@ -54,9 +54,10 @@ pub(super) fn draw(
     let air = u16::from(area.height >= ROOMY);
     let status = area.height - 2 - air;
     pen.status_line(model, status);
-    if let Some(question) = &mut model.question {
+    let waiting = model.questions.len().saturating_sub(1);
+    if let Some(question) = model.questions.front_mut() {
         let notice = model.notice.as_ref().map(|notice| notice.text);
-        let top = pen.question(question, notice, status);
+        let top = pen.question(question, waiting, notice, status);
         // One row stays free above the question.
         pen.talk(model, now, top - 1);
         pen.last_line(model, now, area.height - 1);
@@ -139,7 +140,7 @@ impl Pen<'_> {
         self.fill(0, y, self.right(), 1, self.theme.raised);
         let tabs = self.put(1, y, " main ", self.theme.tab());
 
-        let keys: &[(&str, &str)] = match (&model.question, &model.turn) {
+        let keys: &[(&str, &str)] = match (model.questions.front(), &model.turn) {
             (Some(question), _) if question.is_long => {
                 &[("pgup pgdn", "scroll"), ("ctrl-c", "quit")]
             }
@@ -294,7 +295,7 @@ impl Pen<'_> {
         let since = model.turn.as_ref().map(|turn| turn.since);
         let ran = since.map(|since| now.at.saturating_duration_since(since));
         // A turn that waits for the user does not move.
-        let waits = model.question.is_some();
+        let waits = !model.questions.is_empty();
         let is_lit = ran.is_none_or(|ran| waits || (ran.as_millis() / BLINK).is_multiple_of(2));
         model.talk.fit(columns.into(), usize::from(end - 2));
         for (y, row) in model.talk.view() {
@@ -405,20 +406,35 @@ impl Pen<'_> {
         self.put(x, y, text, color);
     }
 
-    /// A question, right above `bottom`. Gives its first row. All of it can be read: what does not fit scrolls.
-    fn question(&mut self, question: &mut Question, notice: Option<&str>, bottom: u16) -> u16 {
+    /// A question, right above `bottom`, with how many more wait. Gives its first row. All of it can be read: what
+    /// does not fit scrolls.
+    fn question(
+        &mut self,
+        question: &mut Question,
+        waiting: usize,
+        notice: Option<&str>,
+        bottom: u16,
+    ) -> u16 {
         let theme = self.theme;
-        let request = &question.request;
-        let (title, in_title) = self.title(request, question.scope);
-        let body = self.body(request, in_title);
-        let answers: &[(&str, &str)] = match request.always {
-            Some(_) => &[("a", "Always allow this"), ("y", "Yes"), ("n", "No")],
-            None => &[("y", "Yes"), ("n", "No")],
+        let (title, body, texts) = match &question.subject {
+            Subject::Call { scope, request, .. } => {
+                let (title, in_title) = self.title(request, *scope);
+                let texts = [&*always(request), "Yes", "No"].map(str::to_owned);
+                (title, self.body(request, in_title), texts)
+            }
+            Subject::Close(stops) => {
+                let them = if stops.len() == 1 { "it" } else { "them" };
+                let yes = format!("Yes, stop {them} and close");
+                let texts = [String::new(), yes, "No, stay".to_owned()];
+                (self.closing_title(), self.closing_body(stops), texts)
+            }
         };
+        let choices = question.choices();
+        let texts = &texts[texts.len() - choices.len()..];
 
         // Around the body: title, answers, keys, and the empty rows between them.
         // The body has two rows or more: the last one can say that there is more.
-        let fixed = 7 + count(answers.len());
+        let fixed = 7 + count(choices.len());
         let max = (self.buf.area.height * 6 / 10).clamp(fixed + 2, bottom - 3);
         let shown = body.len().min(usize::from(max - fixed));
         question.page = shown.saturating_sub(1).max(1);
@@ -426,47 +442,107 @@ impl Pen<'_> {
         question.top = question.top.min(body.len() - shown);
         let below = body.len() - shown - question.top;
 
-        let height = fixed + count(shown);
+        // On a small screen the line about the others takes the empty first row.
+        let extra = u16::from(waiting > 0 && self.buf.area.height >= ROOMY);
+        let height = fixed + count(shown) + extra;
         let top = bottom - height;
         self.fill(0, top, self.right(), height, theme.surface);
+        if waiting > 0 {
+            self.put(
+                SIDE,
+                top + extra,
+                &format!("+{waiting} more wait"),
+                theme.muted,
+            );
+        }
+        let mut y = top + extra + 1;
         let mut x = SIDE;
         for (text, style) in &title {
-            x = self.put(x, top + 1, text, *style);
+            x = self.put(x, y, text, *style);
         }
-        let mut y = top + 3;
+        y += 2;
         for (i, row) in body.iter().skip(question.top).take(shown).enumerate() {
             if below > 0 && i + 1 == shown {
                 let text = format!("… {} · pgdn", more(below + 1));
                 self.put(SIDE + 7, y, &text, theme.yellow);
             } else {
                 self.fill(SIDE + 2, y, count(self.columns()) - 2, 1, row.ground);
-                let x = self.put(SIDE, y, &row.lead, theme.faint);
-                self.put(x, y, &row.text, row.color);
+                let mut x = SIDE;
+                for (text, color) in &row.pieces {
+                    x = self.put(x, y, text, *color);
+                }
             }
             y += 1;
         }
         y += 1;
-        for (key, what) in answers {
-            self.put_all(
-                SIDE + 2,
-                y,
-                &[(key, theme.primary), ("  ", theme.text), (what, theme.text)],
-            );
+        for (i, ((key, _), text)) in choices.iter().zip(texts).enumerate() {
+            let (mark, color) = if i == question.marked {
+                self.fill(SIDE, y, count(self.columns()), 1, theme.marked);
+                ("› ", theme.bright)
+            } else {
+                ("  ", theme.text)
+            };
+            let key = format!("{key}  ");
+            let x = self.put_all(SIDE, y, &[(mark, theme.primary), (&key, theme.primary)]);
+            let text = cut(text, usize::from(self.right() - SIDE - x));
+            self.put(x, y, &text, color);
             y += 1;
         }
-        let keys = [("esc", theme.primary), (" no", theme.muted)];
+        let no = match question.subject {
+            Subject::Call { .. } if waiting > 0 => " no to all",
+            Subject::Call { .. } => " no",
+            Subject::Close(_) => " stay",
+        };
+        let (key, muted) = (theme.primary, theme.muted);
+        let keys = [
+            ("⏎", key),
+            (" confirm   ", muted),
+            ("esc", key),
+            (no, muted),
+        ];
         self.put_all(SIDE, y + 1, &keys);
         if let Some(text) = notice {
-            self.put_right(y + 1, text, theme.yellow);
+            self.put_right(y + 1, &format!("  {text}"), theme.yellow);
         }
         top
+    }
+
+    /// The title of what asks for care.
+    fn strong(&self) -> Style {
+        Style::new()
+            .fg(self.theme.yellow)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    fn closing_title(&self) -> Vec<(String, Style)> {
+        vec![
+            ("Close lazyrig?".to_owned(), self.strong()),
+            ("  this stops".to_owned(), self.theme.muted.into()),
+        ]
+    }
+
+    /// What stops, each with its kind.
+    fn closing_body(&self, stops: &[(Box<str>, &str)]) -> Vec<BodyRow> {
+        let theme = self.theme;
+        let room = self.columns().saturating_sub(4);
+        let row = |(what, kind): &(Box<str>, &str)| {
+            let what = cut(what, room.saturating_sub(width(kind) + 1)).into_owned();
+            BodyRow {
+                pieces: vec![
+                    ("  ● ".to_owned(), theme.cyan),
+                    (what, theme.text),
+                    (format!(" {kind}"), theme.muted),
+                ],
+                ground: theme.surface,
+            }
+        };
+        stops.iter().map(row).collect()
     }
 
     /// The first line of a question, and whether it has room for what the call works on.
     fn title(&self, request: &ApprovalRequest, scope: Scope) -> (Vec<(String, Style)>, bool) {
         let theme = self.theme;
         let what = words(&request.tool).map_or(&*request.tool, |words| words.ask);
-        let strong = Style::new().fg(theme.yellow).add_modifier(Modifier::BOLD);
         let mut after = Vec::new();
         if let Some(change) = &request.change {
             after.push((format!("  +{}", change.added), theme.green.into()));
@@ -486,7 +562,7 @@ impl Pen<'_> {
             (false, "shell") => "Run a command".to_owned(),
             (false, _) => what.to_owned(),
         };
-        let mut title = vec![(first, strong)];
+        let mut title = vec![(first, self.strong())];
         title.extend(after);
         (title, in_title)
     }
@@ -516,9 +592,7 @@ impl Pen<'_> {
                  }| {
                     let (color, ground) = self.colors_of(sign, theme.surface);
                     BodyRow {
-                        lead,
-                        text,
-                        color,
+                        pieces: vec![(lead, theme.faint), (text, color)],
                         ground,
                     }
                 },
@@ -542,9 +616,7 @@ impl Pen<'_> {
             };
             let text = text[row].to_owned();
             body.push(BodyRow {
-                lead,
-                text,
-                color,
+                pieces: vec![(lead, self.theme.faint), (text, color)],
                 ground,
             });
         }
@@ -553,11 +625,24 @@ impl Pen<'_> {
 
 /// One row between the title of a question and its answers.
 struct BodyRow {
-    /// What stands in front of the text.
-    lead: String,
-    text: String,
-    color: Color,
+    /// What stands there, each piece in its color.
+    pieces: Vec<(String, Color)>,
     ground: Color,
+}
+
+/// What an "always" to this call covers, in words.
+fn always(request: &ApprovalRequest) -> String {
+    let target = &request.target;
+    match &*request.tool {
+        "edit_file" => format!("Always allow edits of {target}"),
+        "write_file" => format!("Always allow writes to {target}"),
+        "read_file" => format!("Always allow reads of {target}"),
+        "shell" => "Always allow this exact command".to_owned(),
+        "fetch_url" => "Always allow this exact URL".to_owned(),
+        // Wider than what stands in the question.
+        "call_mcp_tool" => "Always allow, with any input".to_owned(),
+        _ => "Always allow this".to_owned(),
+    }
 }
 
 /// `1.2K`, and `48K` with no zero behind it.
@@ -587,6 +672,7 @@ mod tests {
     use lazyrig_core::{
         event::{CallEnd, EventKind, FileChange, ToolDone, ToolRun},
         ledger::TodoItem,
+        prompt::Running,
         provider::Effort,
         status::Status,
     };
@@ -754,11 +840,12 @@ mod tests {
         };
         for size in [(40, 17), (80, 24), (120, 32), (160, 44)] {
             let mut model = ready();
-            let mut question = asks(&lines);
-            if let EventKind::Approval(request) = &mut question.kind {
+            let mut question = asks(1, &lines);
+            if let EventKind::Approval(_, request) = &mut question.kind {
                 request.change = Some(change.clone());
             }
             model.event(question, &now);
+            model.event(asks(2, "ls"), &now);
             let mut seen = String::new();
             for _ in 0..60 {
                 seen += &screen(&mut model, &now, size).join("\n");
@@ -776,7 +863,10 @@ mod tests {
                 "1 - old",
                 "1 + new",
                 "7 more lines that",
-                "y  Yes",
+                "+1 more wait",
+                "Always allow this exact command",
+                "› y  Yes",
+                "esc no to all",
                 "pgdn",
             ] {
                 assert!(seen.contains(part), "{part} at {size:?}");
@@ -786,7 +876,7 @@ mod tests {
         // A notice fits beside it, and beside the input.
         let mut model = ready();
         model.press(Press::Paste("x".repeat(300 << 10)), &now);
-        for question in [None, Some(asks("rm x"))] {
+        for question in [None, Some(asks(1, "rm x"))] {
             if let Some(question) = question {
                 model.event(question, &now);
             }
@@ -796,7 +886,7 @@ mod tests {
 
         // With no room to read it, a yes does not count.
         let mut model = ready();
-        model.event(asks("rm x"), &now);
+        model.event(asks(1, "rm x"), &now);
         let got = screen(&mut model, &now, (40, 16));
         assert_eq!(got[0], "lazyrig needs 40 × 17 cells");
         let blind = model.press(Press::Char('y'), &later(start, 9000));
@@ -807,8 +897,8 @@ mod tests {
     fn a_long_path_is_never_cut_out_of_a_question() {
         let now = later(Instant::now(), 0);
         let path = format!("src/{}/end.rs", "deep/".repeat(30));
-        let mut question = asks(&path);
-        if let EventKind::Approval(request) = &mut question.kind {
+        let mut question = asks(1, &path);
+        if let EventKind::Approval(_, request) = &mut question.kind {
             request.tool = "write_file".into();
         }
         let mut model = ready();
@@ -816,5 +906,36 @@ mod tests {
         let shown = screen(&mut model, &now, (80, 24)).join("");
         let shown: String = shown.split_whitespace().collect();
         assert!(shown.contains(&path), "{shown}");
+    }
+
+    #[test]
+    fn closing_names_what_stops() {
+        let now = later(Instant::now(), 0);
+        let job = |id: &str, label: &str| Running {
+            id: id.parse().unwrap(),
+            label: label.into(),
+        };
+        let mut model = ready();
+        let jobs = vec![
+            job("sa000001", "cli-callers"),
+            job("t0000001", "cargo watch -x check"),
+        ];
+        model.close(jobs, &now);
+        let got = screen(&mut model, &now, (60, 30));
+        let want = [
+            "",
+            "  Close lazyrig?  this stops",
+            "",
+            "    ● cli-callers subagent",
+            "    ● cargo watch -x check shell",
+            "",
+            "    y  Yes, stop them and close",
+            "  › n  No, stay",
+            "",
+            "  ⏎ confirm   esc stay",
+            "",
+            "  m1 high ┊ parser ┊ ctx 0",
+        ];
+        assert_eq!(got[16..28], want);
     }
 }

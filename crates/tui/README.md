@@ -7,6 +7,8 @@ The screens of lazyrig: `tui` has the whole terminal, `plain` reads and writes l
 | --- | --- |
 | `compose` | `parse`: what a typed line means, the same for every frontend |
 | `panels` | the rows of each panel as text, the same for every frontend |
+| `allowed` | what the user answered with "always" in this run |
+| `bells` | when the terminal rings |
 | `calls` | what tool calls do in words, one line for each kind |
 | `live` | the line that says what runs now |
 | `markdown` | the light style, piece by piece while the text comes in |
@@ -32,12 +34,17 @@ The screens of lazyrig: `tui` has the whole terminal, `plain` reads and writes l
 | --- | --- |
 | `⏎` | sends |
 | `ctrl-j`, `shift-⏎` | a new line |
-| `esc` | stops the turn, says no to a question, or goes back to the end |
+| `esc` | stops the turn, says no to all questions, or goes back to the end |
 | `pageup`, `pagedown`, `ctrl-u`, `ctrl-d`, `ctrl-end` | scroll |
 | `ctrl-c` | empties the input; in an empty one, twice quits |
-| `y`, `n`, `a` | answer a question |
+| `y`, `n`, `a`, or `↑` `↓` and `⏎` | answer a question |
 
 - A key answers a question only after half a second with no key. Other letters go to the input, so typing never says yes.
+  The mark starts on Yes, so a quick `⏎` never makes a lasting rule.
+- When many questions wait, one shows and the others are counted. An "always" also answers those that it covers.
+- Quitting asks first when a turn, a command or a subagent would stop, and the mark starts on No. `ctrl-c` once more quits.
+- The terminal rings for a question (`notify.approval_bell`) and at the end of a long turn (`notify.completion_bell`). In
+  plain too, never in a pipe.
 - All of a question can be read: what does not fit scrolls. Of a change over 200 lines it says how many are missing. Below 40 × 17 cells nothing is shown and no yes counts.
 - While a turn runs you can write, and `⏎` keeps the text in the input. Commands work, but not `/clear` or `/resume <id>`.
 - It draws only after a change, at most 60 times a second. At rest that is once a minute, for the clock.
