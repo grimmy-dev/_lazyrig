@@ -18,7 +18,9 @@ pub use task::TaskContext;
 use trail::Size;
 
 /// Tells the model how to read ARCHIVE and how to end a reply. It never changes, so a provider can cache it.
-const FORMAT: &str = "## FORMAT
+const FORMAT: &str = "This message is from lazyrig, not from the user, and it holds no task. It explains the marks that can \
+come up in the talk. The user's own words start with the next message.
+## FORMAT
 ARCHIVE: older turns, one per line: <id> <digest>. <id>…<id> <summary> stands for all turns from the first \
 id to the last. Get a full turn back with the recall tool.
 A line [landed] <id> is not from the user: your background command or subagent ended. Finish what waited for it, \
@@ -624,7 +626,10 @@ mod tests {
     #[test]
     fn over_the_limit_old_turns_become_rows() {
         let (_home, session) = session();
-        let mut ctx = SessionContext::new(Arc::clone(&session), 1000);
+        // Half of it has room for the format and about 320 tokens of talk.
+        let limit = 2 * (FORMAT.len() / TOKEN_BYTES + 320);
+        let new = || SessionContext::new(Arc::clone(&session), u32::try_from(limit).unwrap());
+        let mut ctx = new();
         // About 200 tokens for each turn.
         let long = |name: &str| format!("{name} {}", "x".repeat(396));
         ask(&session, &format!("{}\nmore", long("q0")));
@@ -653,10 +658,10 @@ mod tests {
         assert_eq!(head(&ctx), rows);
         let first: Vec<_> = texts(&ctx).iter().map(|text| &text[..2]).collect();
         assert_eq!(first, ["no", "ok", "q5", "a5", "ne"]);
-        assert!(tokens(ctx.messages()) <= 500);
+        assert!(tokens(ctx.messages()) <= limit / 2);
 
         // Another process makes the same rows, and a later cut adds to them.
-        let mut other = SessionContext::new(Arc::clone(&session), 1000);
+        let mut other = new();
         other.build(&[], "").unwrap();
         assert_eq!(other.messages(), ctx.messages());
         for n in 6..12 {
