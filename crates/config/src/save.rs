@@ -252,12 +252,13 @@ mod tests {
         let path = dir.path().join("lazyrig.lua");
         fs::write(&path, "limits.max_steps = 100\nlimits.idle_timeout = '30s'").unwrap();
         change::<SaveError>(File::Lazyrig, &path, |said| {
-            said.set("defaults.model", SettingValue::Text("p/a".into()));
+            said.set(0, SettingValue::Text("p/a".into()));
             Ok(())
         })
         .unwrap();
         let text = fs::read_to_string(path).unwrap();
         assert!(!text.contains("max_steps"), "{text}");
+        assert!(text.contains("defaults.model = \"p/a\"\n"), "{text}");
         assert!(text.contains("idle_timeout"), "{text}");
     }
 

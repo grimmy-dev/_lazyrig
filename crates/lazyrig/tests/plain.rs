@@ -193,6 +193,47 @@ fn one_run_can_leave_a_session_and_come_back_to_it() {
 }
 
 #[test]
+fn the_settings_can_be_changed_from_a_session() {
+    let home = home();
+    let file = home.path().join("warm.lua");
+    fs::write(&file, "chat.message_style = 'bar'\nlimits.max_steps = 500").unwrap();
+    let file = file.display();
+    let script = format!(
+        "/config set limits.idle_timeout 5m plain.markdown raw\n/config set limits.idle_timeout 10m nope 1\n\
+         /config set defaults.model p/m2\n/config set limits.idle_timeout\n/config import {file}\n\
+         /config import write {file}\n/config import nope.lua\n"
+    );
+    let out = run(lazyrig(home.path(), &["--plain"]), script.as_bytes());
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let shown = stderr(&out);
+    for want in [
+        "  ✓ limits.idle_timeout  2m → 5m\n  ✓ plain.markdown       light → raw  not used yet\n  this counts from the next start\n",
+        "  nope: unknown setting, see /config\n",
+        "  defaults.model: init.lua:1 sets it and wins, change it there\n",
+        "  usage: /config set <key> <value>",
+        "  chat.message_style  filled → bar  not used yet\n  plain.markdown      raw → light  not used yet\n  1 skipped: ",
+        "  nothing is written yet. To write it: /config import write /",
+        "  ✓ chat.message_style  filled → bar",
+        "  to go back: /config import write /",
+        "nope.lua cannot be read: entity not found\n",
+    ] {
+        assert!(shown.contains(want), "{want:?}: {shown}");
+    }
+    let text = fs::read_to_string(home.path().join("config/lazyrig.lua")).unwrap();
+    assert!(
+        text.ends_with(
+            "format = 1\n\nchat.message_style = \"bar\"\nlimits.idle_timeout = \"5m\"\n"
+        ),
+        "{text}"
+    );
+
+    let out = run(lazyrig(home.path(), &["config", "schema"]), b"");
+    let schema = String::from_utf8(out.stdout).unwrap();
+    let row = "limits.idle_timeout\ttime\t10s to 1h\t2m\tno\n";
+    assert!(schema.contains(row), "{schema}");
+}
+
+#[test]
 fn a_closed_terminal_ends_the_session_in_order() {
     let home = home();
     for signal in ["-HUP", "-TERM", "-INT"] {

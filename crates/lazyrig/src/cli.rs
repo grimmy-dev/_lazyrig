@@ -45,6 +45,16 @@ pub(crate) enum Command {
     /// Manage MCP servers.
     #[command(subcommand)]
     Mcp(McpCommand),
+    /// Look at the settings.
+    #[command(subcommand)]
+    Config(ConfigCommand),
+}
+
+/// What to do with the settings.
+#[derive(clap::Subcommand)]
+pub(crate) enum ConfigCommand {
+    /// Print every setting, what passes and its default, with tabs between.
+    Schema,
 }
 
 /// What to do with an MCP server.

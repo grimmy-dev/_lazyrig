@@ -2,6 +2,7 @@
 //! model. A bad value costs one warning and that value, never the session.
 
 mod add;
+mod change;
 mod eval;
 mod files;
 mod instructions;
@@ -25,10 +26,12 @@ use lazyrig_disk::paths::Project;
 use lazyrig_ports::{NotSaved, Settings};
 
 pub use add::{AddError, NewProvider, add_provider};
+pub use change::{Change, ChangeError, Import, import, set};
 use files::{File, Layers, Source};
 use permissions::{Permissions, Rules};
 pub use save::SaveError;
 use settings::Values;
+pub use settings::schema;
 
 /// The name of the user's own settings file. Lua errors name it too.
 pub const INIT_FILE: &str = "init.lua";

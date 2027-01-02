@@ -27,7 +27,7 @@ const EVENTS: usize = 256;
 
 /// What every session of this run shares.
 pub(crate) struct Host {
-    project: Project,
+    pub project: Project,
     pub config: Arc<Config>,
     client: Arc<Client>,
     pub store: Store,

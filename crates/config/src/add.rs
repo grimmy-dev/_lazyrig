@@ -9,7 +9,7 @@ use crate::{
     files::File,
     save::{self, SaveError},
     sections,
-    settings::SettingValue,
+    settings::{self, SettingValue},
 };
 
 /// A provider to declare. `base_url` and `default_model` can come from the network: they are checked here.
@@ -87,7 +87,9 @@ pub fn add_provider(home: &Path, new: &NewProvider<'_>) -> Result<(), AddError> 
     if needs_model {
         let model = format!("{}/{}", new.name, new.default_model);
         save::change::<SaveError>(File::Lazyrig, &settings, |said| {
-            said.set("defaults.model", SettingValue::Text(model.into()));
+            if let Some(place) = settings::place("defaults.model") {
+                said.set(place, SettingValue::Text(model.into()));
+            }
             Ok(())
         })?;
     }

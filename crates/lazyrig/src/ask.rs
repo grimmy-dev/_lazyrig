@@ -1,16 +1,23 @@
 //! Answers the questions of a frontend from the open session and the project's data.
 
+use lazyrig_config::{Change, ChangeError};
 use lazyrig_core::provider::Effort;
+use lazyrig_disk::paths::{self, Project};
 use lazyrig_mcp::ServerInfo;
 use lazyrig_ports::Settings;
 use lazyrig_skills::Skill;
 use lazyrig_store::{SessionId, StoreError};
-use lazyrig_tui::protocol::{Ask, ModelInfo, Opened, ServerRow, SkillRow, UsageOf};
+use lazyrig_tui::protocol::{
+    Ask, ChangeRow, ConfigChange, ModelInfo, Opened, ServerRow, SkillRow, UsageOf,
+};
 
 use crate::{
     boot::{Host, Open},
     sessions,
 };
+
+/// Most problems of an imported file that are shown.
+const PROBLEMS_SHOWN: usize = 5;
 
 /// Why not, for the user.
 type Refused = Box<str>;
@@ -63,6 +70,16 @@ pub(crate) fn answer(host: &Host, open: &mut Open, question: Ask) {
         Ask::Config(reply) => {
             let _ = reply.send(Ok(host.config.rows()));
         }
+        Ask::SetConfig(pairs, reply) => {
+            let _ = reply.send(set_config(&host.project, &pairs));
+        }
+        Ask::ImportConfig {
+            file,
+            is_dry,
+            reply,
+        } => {
+            let _ = reply.send(import_config(&host.project, &file, is_dry));
+        }
     }
 }
 
@@ -106,6 +123,73 @@ fn set_model(
     open.agent.set_params(params.clone());
     open.params = params;
     Ok(model_info(host, open))
+}
+
+fn set_config(project: &Project, pairs: &[(Box<str>, Box<str>)]) -> Result<ConfigChange, Refused> {
+    let pairs: Vec<_> = pairs
+        .iter()
+        .map(|(key, value)| (&**key, &**value))
+        .collect();
+    let changes = lazyrig_config::set(&project.home, Some(project), &pairs);
+    Ok(ConfigChange {
+        rows: changes
+            .map_err(chain)?
+            .into_iter()
+            .map(change_row)
+            .collect(),
+        notes: Vec::new(),
+        is_written: true,
+    })
+}
+
+fn import_config(project: &Project, file: &str, is_dry: bool) -> Result<ConfigChange, Refused> {
+    // No shell reads the line, so nobody else knows what `~` is.
+    let home = file.strip_prefix("~/").zip(paths::user_home());
+    let file = match home {
+        Some((rest, home)) => home.join(rest),
+        None => project.dir.join(file),
+    };
+    let done = lazyrig_config::import(&project.home, Some(project), &file, is_dry);
+    let done = done.map_err(chain)?;
+
+    let mut notes = Vec::new();
+    for (key, winner) in &done.overruled {
+        notes.push(format!("{key} stays: {winner} sets it and wins"));
+    }
+    if done.skipped > 0 {
+        let what = "a file can change only theme, chat, input and plain";
+        notes.push(format!("{} skipped: {what}", done.skipped));
+    }
+    let more = done.problems.len().saturating_sub(PROBLEMS_SHOWN);
+    notes.extend(done.problems.into_iter().take(PROBLEMS_SHOWN));
+    if more > 0 {
+        notes.push(format!("{more} more lines that lazyrig cannot use"));
+    }
+    if let Some(backup) = done.backup {
+        notes.push(format!(
+            "to go back: /config import write {}",
+            backup.display()
+        ));
+    }
+    Ok(ConfigChange {
+        rows: done.changes.into_iter().map(change_row).collect(),
+        notes: notes.into_iter().map(Into::into).collect(),
+        is_written: !is_dry,
+    })
+}
+
+fn change_row(change: Change) -> ChangeRow {
+    ChangeRow {
+        key: change.key.into(),
+        old: change.old.map(Into::into),
+        new: change.new.into(),
+        is_used: change.is_used,
+    }
+}
+
+/// The error and its causes, on one line.
+fn chain(err: ChangeError) -> Refused {
+    format!("{:#}", anyhow::Error::from(err)).into()
 }
 
 fn skill_rows(host: &Host, open: &Open) -> Result<Vec<SkillRow>, Refused> {

@@ -33,6 +33,8 @@ pub(crate) enum File {
     Init,
     /// What counts for one project only. lazyrig writes it.
     Project,
+    /// A `lazyrig.lua` from somewhere else, such as the web. It is read once and is never a layer.
+    Import,
 }
 
 /// Who set a value.
@@ -67,6 +69,7 @@ impl File {
             Self::Plugins => PLUGINS_FILE,
             Self::Init => INIT_FILE,
             Self::Project => "project.lua",
+            Self::Import => "imported file",
         }
     }
 
@@ -95,7 +98,7 @@ impl File {
         match self {
             Self::Init => Source::Init { line },
             Self::Project => Source::Project,
-            Self::Lazyrig | Self::Plugins => Source::File,
+            Self::Lazyrig | Self::Plugins | Self::Import => Source::File,
         }
     }
 
@@ -139,13 +142,11 @@ pub(crate) struct Said {
 }
 
 impl Said {
-    /// Puts `value` in place of the one of `key`.
-    pub(crate) fn set(&mut self, key: &str, value: SettingValue) {
-        if let Some(place) = settings::place(key) {
-            self.settings.retain(|(known, ..)| *known != place);
-            self.settings.push((place, value, Source::File));
-            self.settings.sort_unstable_by_key(|(place, ..)| *place);
-        }
+    /// Puts `value` in place of the one at `place` in [`SETTINGS`].
+    pub(crate) fn set(&mut self, place: usize, value: SettingValue) {
+        self.settings.retain(|(known, ..)| *known != place);
+        self.settings.push((place, value, Source::File));
+        self.settings.sort_unstable_by_key(|(place, ..)| *place);
     }
 }
 

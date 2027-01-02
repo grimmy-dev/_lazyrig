@@ -38,7 +38,7 @@ pub enum Slash {
     Skills,
     /// List the MCP servers.
     Mcp,
-    /// Show the settings.
+    /// Show or change the settings.
     Config,
     /// End the session.
     Exit,
@@ -105,7 +105,12 @@ pub const COMMANDS: [SlashDef; 13] = [
         "list the MCP servers and what is wrong with them",
         Slash::Mcp,
     ),
-    def("config", "", "show the settings", Slash::Config),
+    def(
+        "config",
+        "[set|import]",
+        "show or change the settings",
+        Slash::Config,
+    ),
     def("exit", "", "end the session", Slash::Exit),
 ];
 

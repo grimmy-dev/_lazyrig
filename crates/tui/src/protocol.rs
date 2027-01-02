@@ -56,6 +56,17 @@ pub enum Ask {
     Mcp(Reply<Vec<ServerRow>>),
     /// The settings that count, as key and value.
     Config(Reply<Vec<(String, String)>>),
+    /// Set each key to its value, or none of them.
+    SetConfig(Vec<(Box<str>, Box<str>)>, Reply<ConfigChange>),
+    /// Take the look from the file at this path. With `is_dry` only say what would change.
+    ImportConfig {
+        /// The path, as typed.
+        file: Box<str>,
+        /// Write nothing.
+        is_dry: bool,
+        /// Where the answer goes.
+        reply: Reply<ConfigChange>,
+    },
 }
 
 /// What [`Ask::Usage`] adds up.
@@ -102,6 +113,30 @@ pub struct ServerRow {
     pub tools: Option<usize>,
     /// Why its last start failed, then the last lines that it wrote.
     pub problem: Vec<Box<str>>,
+}
+
+/// What a change of the settings does, or would do.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ConfigChange {
+    /// The settings that get another value.
+    pub rows: Vec<ChangeRow>,
+    /// What else the user has to know, one line each.
+    pub notes: Vec<Box<str>>,
+    /// It is saved.
+    pub is_written: bool,
+}
+
+/// One setting that gets another value.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ChangeRow {
+    /// Its `group.name`.
+    pub key: Box<str>,
+    /// The value before, when there was one.
+    pub old: Option<Box<str>>,
+    /// The value then.
+    pub new: Box<str>,
+    /// Something in lazyrig acts on it already.
+    pub is_used: bool,
 }
 
 /// A session that was opened. The one before is gone, and so are its events.

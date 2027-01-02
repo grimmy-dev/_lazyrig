@@ -129,9 +129,55 @@ async fn answer(
         }
         Slash::Skills => panels::skills(&ask(commands, Ask::Skills).await?),
         Slash::Mcp => panels::mcp(&ask(commands, Ask::Mcp).await?),
-        Slash::Config => panels::config(&ask(commands, Ask::Config).await?),
+        Slash::Config => config(rest, commands).await?,
     };
     Ok(Outcome::Show(lines))
+}
+
+/// How to change the settings.
+const CONFIG_USAGE: [&str; 2] = [
+    "usage: /config set <key> <value> [<key> <value> ...]",
+    "       /config import <file>          shows what would change, then: /config import write <file>",
+];
+
+/// `/config`, and what can stand after it.
+async fn config(rest: &str, commands: &mpsc::Sender<Command>) -> Result<Vec<String>, Failed> {
+    let (verb, rest) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    let rest = rest.trim();
+    let change = match verb {
+        "" => return Ok(panels::config(&ask(commands, Ask::Config).await?)),
+        "set" => {
+            let words: Vec<_> = rest.split_whitespace().collect();
+            let (pairs, left) = words.as_chunks::<2>();
+            if pairs.is_empty() || !left.is_empty() {
+                return Ok(CONFIG_USAGE.map(str::to_owned).into());
+            }
+            let pairs = pairs
+                .iter()
+                .map(|[key, value]| ((*key).into(), (*value).into()));
+            let pairs = pairs.collect();
+            ask(commands, |reply| Ask::SetConfig(pairs, reply)).await?
+        }
+        "import" if !rest.is_empty() => {
+            let write = rest.strip_prefix("write ").map(str::trim);
+            let (file, is_dry) = (write.unwrap_or(rest).into(), write.is_none());
+            let import = |reply| Ask::ImportConfig {
+                file,
+                is_dry,
+                reply,
+            };
+            let change = ask(commands, import).await?;
+            let mut lines = panels::config_change(&change);
+            if is_dry && !change.rows.is_empty() {
+                lines.push(format!(
+                    "nothing is written yet. To write it: /config import write {rest}"
+                ));
+            }
+            return Ok(lines);
+        }
+        _ => return Ok(CONFIG_USAGE.map(str::to_owned).into()),
+    };
+    Ok(panels::config_change(&change))
 }
 
 /// Asks one question and waits for its answer.

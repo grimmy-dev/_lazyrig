@@ -103,6 +103,15 @@ in `lazyrig.lua`.
 
 `add_provider` puts the provider in `plugins.lua`. When no usable model is set, it puts the provider's own in `lazyrig.lua`.
 
+`/config set` checks every pair first, and one bad pair writes nothing. A setting that `init.lua` or `project.lua` sets is
+refused with the place, because the new value would not count.
+
+`/config import` takes a `lazyrig.lua` from somewhere else, at most 64 KiB. It changes only `theme`, `chat`, `input` and
+`plain`. What it does not name there goes back to its default, and everything else stays yours. The file of before goes to
+`$ROOT/data/backups/config/lazyrig.lua`, in place of the one before it. Import that one to go back.
+
+`lazyrig config schema` prints every setting with what passes and its default.
+
 ## When something is wrong
 
 | Problem | Result |

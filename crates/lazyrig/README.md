@@ -19,6 +19,9 @@ session ended into an exit code. It is the only crate that names a concrete adap
 
 `/model` changes the model of the open session from its next turn on. The next session starts on `defaults.model`.
 
+`/config` shows the settings. `/config set chat.message_style bar plain.markdown raw` changes one or more, and
+`/config import <file>` shows what a file would change before it writes anything. Both count from the next start.
+
 Each run is a new session, saved in `~/.lazyrig/data/projects/<project>/sessions.db`. A run with no message leaves
 no session.
 

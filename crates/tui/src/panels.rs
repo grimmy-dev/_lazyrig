@@ -8,7 +8,7 @@ use lazyrig_core::{
     usage::{ModelUse, Report},
 };
 
-use crate::protocol::{ModelInfo, ServerRow, SessionRow, SkillRow};
+use crate::protocol::{ChangeRow, ConfigChange, ModelInfo, ServerRow, SessionRow, SkillRow};
 
 /// Most chars shown of a session's title.
 const TITLE_MAX: usize = 60;
@@ -154,6 +154,28 @@ pub fn config(rows: &[(String, String)]) -> Vec<String> {
     let widest = rows.iter().map(|(key, _)| key.len()).max().unwrap_or(0);
     let row = |(key, value): &(String, String)| format!("{key:<widest$}  {}", one_line(value));
     rows.iter().map(row).collect()
+}
+
+/// The settings that get another value, in columns, then what else there is to know.
+#[must_use]
+pub fn config_change(change: &ConfigChange) -> Vec<String> {
+    let widest = change.rows.iter().map(|row| row.key.len()).max();
+    let widest = widest.unwrap_or(0);
+    let mark = if change.is_written { "✓ " } else { "" };
+    let row = |row: &ChangeRow| {
+        let old = row.old.as_deref().unwrap_or("none");
+        let note = if row.is_used { "" } else { "  not used yet" };
+        let step = one_line(&format!("{old} → {}", row.new));
+        format!("{mark}{:<widest$}  {step}{note}", row.key)
+    };
+    let mut lines: Vec<_> = change.rows.iter().map(row).collect();
+    if lines.is_empty() {
+        lines.push("no setting changes".to_owned());
+    } else if change.is_written {
+        lines.push("this counts from the next start".to_owned());
+    }
+    lines.extend(change.notes.iter().map(|note| one_line(note)));
+    lines
 }
 
 /// `just now`, then whole minutes, hours or days.

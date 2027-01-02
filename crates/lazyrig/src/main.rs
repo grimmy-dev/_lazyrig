@@ -22,7 +22,7 @@ use std::{
 
 use anyhow::{Context, anyhow};
 use clap::Parser;
-use cli::{Cli, Command, KeyCommand, McpCommand, ProviderCommand};
+use cli::{Cli, Command, ConfigCommand, KeyCommand, McpCommand, ProviderCommand};
 use lazyrig_disk::paths::{self, Project};
 use lazyrig_store::{SessionId, StoreError};
 use lazyrig_tui::plain;
@@ -114,6 +114,10 @@ async fn run_command(command: Command, home: &Path) -> u8 {
             provider::add(home, &provider).await
         }
         Command::Mcp(McpCommand::Key { server, env }) => mcp::set_key(home, &server, &env).await,
+        // Not `print!`: it would panic when the reader of a pipe is gone.
+        Command::Config(ConfigCommand::Schema) => io::stdout()
+            .write_all(lazyrig_config::schema().as_bytes())
+            .context("cannot print the settings"),
     };
     match done {
         Ok(()) => 0,

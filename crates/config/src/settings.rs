@@ -1,6 +1,9 @@
 //! Every setting: its key, which values pass and what counts when nobody sets it. The one place to add a setting.
 
-use std::{fmt, time::Duration};
+use std::{
+    fmt::{self, Write},
+    time::Duration,
+};
 
 use lazyrig_core::provider::{Effort, ProviderName};
 use mlua::Value;
@@ -158,6 +161,18 @@ pub(crate) enum SettingValue {
 }
 
 impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Switch => "switch",
+            Self::Number(..) => "number",
+            Self::Tokens(..) => "tokens",
+            Self::Time(..) => "time",
+            Self::TimeOrOff => "time or off",
+            Self::Choice(_) => "choice",
+            Self::Model => "model",
+        }
+    }
+
     /// The value that `text` stands for, in the form that [`SettingValue`] shows. The error says what would pass.
     pub(crate) fn parse(self, text: &str) -> Result<SettingValue, String> {
         let in_range = |n: &u32, least, most| (least..=most).contains(n);
@@ -277,16 +292,40 @@ fn seconds(text: &str) -> Option<u32> {
     whole(digits)?.checked_mul(unit)
 }
 
+impl Setting {
+    /// What counts when nobody sets it.
+    pub(crate) fn default_value(&self) -> Option<SettingValue> {
+        // A test proves that each one passes.
+        self.kind.parse(self.default?).ok()
+    }
+
+    /// Whether it is only about how lazyrig looks, so a file from the web may set it.
+    pub(crate) fn is_look(&self) -> bool {
+        let group = self.key.split('.').next();
+        matches!(group, Some("theme" | "chat" | "input" | "plain"))
+    }
+}
+
+/// Every setting on one line with tabs between: its key, its kind, what passes, its default, and whether an import
+/// can set it. The first line names them.
+#[must_use]
+pub fn schema() -> String {
+    let mut text = "key\tkind\tvalues\tdefault\timport\n".to_owned();
+    for setting in SETTINGS {
+        let (key, kind) = (setting.key, setting.kind);
+        let default = setting.default.unwrap_or("none");
+        let import = if setting.is_look() { "yes" } else { "no" };
+        let _ = writeln!(text, "{key}\t{}\t{kind}\t{default}\t{import}", kind.name());
+    }
+    text
+}
+
 /// What counts for each setting, and who said so.
 pub(crate) struct Values(Vec<(Option<SettingValue>, Source)>);
 
 impl Default for Values {
     fn default() -> Self {
-        let default = |setting: &Setting| {
-            let value = setting.default.map(|text| setting.kind.parse(text));
-            // A test proves that each one passes.
-            (value.and_then(Result::ok), Source::Default)
-        };
+        let default = |setting: &Setting| (setting.default_value(), Source::Default);
         Self(SETTINGS.iter().map(default).collect())
     }
 }
@@ -306,6 +345,12 @@ impl Values {
             .iter()
             .zip(values)
             .map(|(setting, (value, source))| (setting, value.as_ref(), *source))
+    }
+
+    /// The value at `place` in [`SETTINGS`], and who set it.
+    pub(crate) fn at(&self, place: usize) -> (Option<&SettingValue>, Source) {
+        let (value, source) = &self.0[place];
+        (value.as_ref(), *source)
     }
 
     fn get(&self, key: &str) -> Option<&SettingValue> {
