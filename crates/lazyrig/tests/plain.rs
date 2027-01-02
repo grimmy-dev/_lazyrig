@@ -220,11 +220,11 @@ fn the_settings_can_be_changed_from_a_session() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let shown = stderr(&out);
     for want in [
-        "  ✓ limits.idle_timeout  2m → 5m\n  ✓ plain.markdown       light → raw  not used yet\n  this counts from the next start\n",
+        "  ✓ limits.idle_timeout  2m → 5m\n  ✓ plain.markdown       light → raw\n  this counts from the next start\n",
         "  nope: unknown setting, see /config\n",
         "  defaults.model: init.lua:1 sets it and wins, change it there\n",
         "  usage: /config set <key> <value>",
-        "  chat.message_style  filled → bar  not used yet\n  plain.markdown      raw → light  not used yet\n  1 skipped: ",
+        "  chat.message_style  filled → bar  not used yet\n  plain.markdown      raw → light\n  1 skipped: ",
         "  nothing is written yet. To write it: /config import write /",
         "  ✓ chat.message_style  filled → bar",
         "  to go back: /config import write /",

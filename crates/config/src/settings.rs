@@ -94,10 +94,10 @@ pub(crate) const SETTINGS: &[Setting] = {
         waits("chat.diff_preview", Number(3, 200), "40"),
         waits("chat.time_format", Choice(&["12h", "24h"]), "12h"),
         waits("input.copy_on_select", Switch, "on"),
-        waits(
+        used(
             "input.cursor",
             Choice(&["block", "bar", "underline"]),
-            "block",
+            Some("block"),
         ),
         waits("input.cursor_blink", Switch, "off"),
         waits(
@@ -107,7 +107,7 @@ pub(crate) const SETTINGS: &[Setting] = {
         ),
         waits("input.collapse_pastes_over", Number(3, 100), "10"),
         waits("input.key_hints", Switch, "on"),
-        waits("plain.markdown", Choice(&["light", "raw"]), "light"),
+        used("plain.markdown", Choice(&["light", "raw"]), Some("light")),
         waits(
             "plain.tool_activity",
             Choice(&["off", "steps", "calls"]),
@@ -115,7 +115,7 @@ pub(crate) const SETTINGS: &[Setting] = {
         ),
         waits("plain.live_status", Switch, "on"),
         waits("plain.token_summary", Switch, "off"),
-        waits("plain.spacing", Switch, "on"),
+        used("plain.spacing", Switch, Some("on")),
     ]
 };
 
@@ -362,6 +362,15 @@ impl Values {
             Some(SettingValue::Text(text)) => Some(text),
             None => None,
             Some(other) => unreachable!("{key} holds {other:?}"),
+        }
+    }
+
+    /// # Panics
+    /// When `key` is no switch.
+    pub(crate) fn is_on(&self, key: &str) -> bool {
+        match self.get(key) {
+            Some(&SettingValue::Switch(on)) => on,
+            other => unreachable!("{key} holds {other:?}"),
         }
     }
 

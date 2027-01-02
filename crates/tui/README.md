@@ -6,6 +6,7 @@ The screens of lazyrig. Today that is `plain`, the line frontend; the full-scree
 | --- | --- |
 | `compose` | `parse`: what a typed line means, the same for every frontend |
 | `panels` | the rows of each panel as text, the same for every frontend |
+| `markdown` | the light style, piece by piece while the text comes in |
 | `protocol` | `Command`: what a frontend asks the binary to do, each question with its own type of answer |
 | `plain` | `run`: one stdin line per turn; `run_on` does the same on any input and output |
 
@@ -13,6 +14,9 @@ The screens of lazyrig. Today that is `plain`, the line frontend; the full-scree
 
 - stdout carries model text only, so `lazyrig --plain > out.md` is a clean transcript. Prompts, footers and
   logs go to stderr.
+- On a terminal the model's text is shown in a light style: bold, headings, lists and code. Its control characters are
+  left out there, also with `plain.markdown raw`. In a pipe or a file the text is exact.
+- `plain.spacing` and `input.cursor` set the empty lines and the cursor. `NO_COLOR` turns every color off.
 - The `›` prompt shows only when stdin is a terminal.
 - `/help` lists the commands. A command is the first word of a line and prints on stderr. An unknown one, or one with a
   space in front, goes to the model as typed.

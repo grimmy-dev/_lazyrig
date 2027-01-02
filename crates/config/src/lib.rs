@@ -196,6 +196,24 @@ impl Config {
         }
     }
 
+    /// Whether plain shows the markdown of the model in a light style.
+    #[must_use]
+    pub fn has_light_markdown(&self) -> bool {
+        self.values.text("plain.markdown") == Some("light")
+    }
+
+    /// Whether plain puts an empty line between two parts.
+    #[must_use]
+    pub fn has_spacing(&self) -> bool {
+        self.values.is_on("plain.spacing")
+    }
+
+    /// The shape of the cursor: `block`, `bar` or `underline`.
+    #[must_use]
+    pub fn cursor(&self) -> &str {
+        self.values.text("input.cursor").unwrap_or("block")
+    }
+
     /// How long a web page may take.
     #[must_use]
     pub fn web_timeout(&self) -> Duration {

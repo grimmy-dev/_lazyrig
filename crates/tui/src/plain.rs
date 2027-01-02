@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Cow,
+    env,
     future::poll_fn,
     io::{self, IsTerminal, Write},
     task::Poll,
@@ -24,10 +25,12 @@ use tokio::{
     select,
     signal::unix::{Signal, SignalKind, signal},
     sync::mpsc,
+    time::sleep,
 };
 
 use crate::{
     compose::{Parsed, parse},
+    markdown::Painter,
     protocol::Command,
     slash::{self, Outcome},
 };
@@ -55,6 +58,182 @@ pub struct Options {
     pub usage: bool,
     /// Allow every call without waiting for an answer.
     pub yes: bool,
+}
+
+/// How a plain session looks on a terminal. In a pipe the text of the model stays exact and nothing has a color.
+#[derive(Clone, Copy, Debug)]
+pub struct Look {
+    /// Show bold, lists and code in the text of the model.
+    pub markdown: bool,
+    /// Put an empty line between two parts.
+    pub spacing: bool,
+    /// The shape of the cursor.
+    pub cursor: Cursor,
+}
+
+/// The shape of a cursor that does not blink.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cursor {
+    /// The whole cell.
+    Block,
+    /// A line in front of the next character.
+    Bar,
+    /// A line below it.
+    Underline,
+}
+
+/// Gives the terminal a cursor, and its own one back when this drops, so also after a crash.
+struct CursorShape<W: Write>(W);
+
+impl<W: Write> CursorShape<W> {
+    fn set(mut terminal: W, cursor: Cursor) -> Self {
+        let code = match cursor {
+            Cursor::Block => 2,
+            Cursor::Underline => 4,
+            Cursor::Bar => 6,
+        };
+        let _ = write!(terminal, "\x1b[{code} q");
+        Self(terminal)
+    }
+}
+
+impl<W: Write> Drop for CursorShape<W> {
+    fn drop(&mut self) {
+        let _ = write!(self.0, "\x1b[0 q");
+    }
+}
+
+// The colors of the terminal itself, so they fit its theme.
+const BOLD: &str = "1";
+const GREY: &str = "2";
+const RED: &str = "31";
+const GREEN: &str = "32";
+const YELLOW: &str = "1;33";
+const BLUE: &str = "34";
+
+/// Whether the user wants no color at all: <https://no-color.org>.
+fn no_color() -> bool {
+    env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
+}
+
+/// `text` for stderr, in a color when that is a terminal.
+fn paint<'a>(code: &str, text: &'a str) -> Cow<'a, str> {
+    if text.is_empty() || no_color() || !io::stderr().is_terminal() {
+        return text.into();
+    }
+    format!("\x1b[{code}m{text}\x1b[0m").into()
+}
+
+/// The lines of a change: green came in, red went out.
+fn paint_change(lines: &str) -> String {
+    let paint = |line| {
+        let mark = str::trim_start_matches(line, |c: char| c == ' ' || c.is_ascii_digit());
+        let code = match mark.chars().next() {
+            Some('+') => GREEN,
+            Some('-') => RED,
+            _ => GREY,
+        };
+        paint(code, line)
+    };
+    lines.split_inclusive('\n').map(paint).collect()
+}
+
+/// How long the end of an answer may take. A terminal that nobody reads must not hold the session.
+const LAST_WRITE_MAX: Duration = Duration::from_millis(300);
+
+/// What stands on the screen. An empty line goes between two different ones.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Prompt,
+    Answer,
+    /// Tool calls, questions, and the rows of a command.
+    Work,
+    Footer,
+}
+
+/// Where the text of the model goes, and what stands on the screen last.
+struct Screen<W> {
+    out: W,
+    /// `None` when `out` is no terminal.
+    painter: Option<Painter>,
+    spacing: bool,
+    last: Part,
+}
+
+impl<W: AsyncWrite + Unpin> Screen<W> {
+    /// Gives out the exact text, with nothing around it.
+    fn exact(out: W) -> Self {
+        Self {
+            out,
+            painter: None,
+            spacing: false,
+            last: Part::Work,
+        }
+    }
+
+    /// Goes on with `next`, on a line of its own.
+    async fn begin(&mut self, next: Part) {
+        if next != Part::Answer
+            && let Some(painter) = &mut self.painter
+        {
+            let rest = painter.finish();
+            // An answer so short that all of it still waited.
+            if self.last != Part::Answer && !rest.trim().is_empty() {
+                self.change_to(Part::Answer);
+            }
+            if self.last == Part::Answer {
+                write_unless(sleep(LAST_WRITE_MAX), &mut self.out, &rest).await;
+            }
+        }
+        self.change_to(next);
+    }
+
+    fn change_to(&mut self, next: Part) {
+        if self.spacing && self.last != next {
+            say!();
+        }
+        self.last = next;
+    }
+
+    async fn prompt(&mut self) {
+        self.begin(Part::Prompt).await;
+        ask!("{}", paint(BLUE, "› "));
+    }
+
+    /// Leaves the cursor on a line of its own, with no style open, however the session ends.
+    async fn end(&mut self) {
+        let has_answer = self.painter.as_ref().is_some_and(Painter::is_open);
+        if self.last == Part::Prompt && !has_answer {
+            say!();
+        } else {
+            self.begin(Part::Work).await;
+        }
+    }
+
+    /// The line that says what runs, with the name of lazyrig in front, and how to return to the session that was
+    /// `left`.
+    async fn header(&mut self, line: &str, left: Option<&str>) {
+        self.begin(Part::Work).await;
+        let (name, rest) = line.split_at(line.find(' ').unwrap_or(line.len()));
+        say!("{}{}", paint(BOLD, name), paint(GREY, rest));
+        if let Some(id) = left {
+            say!("  to go back: /resume {id}");
+        }
+    }
+
+    /// Shows a piece of the answer. False when `stop` came first.
+    async fn answer(&mut self, text: &str, stop: impl Future<Output = ()>) -> bool {
+        let text = match &mut self.painter {
+            None => Cow::Borrowed(text),
+            Some(painter) => painter.push(text).into(),
+        };
+        // All of it waits for the next piece.
+        if text.is_empty() {
+            return true;
+        }
+        self.begin(Part::Answer).await;
+        write_unless(stop, &mut self.out, &text).await
+    }
 }
 
 /// Input that answers are read from.
@@ -110,6 +289,7 @@ pub struct PlainEnd {
 /// Read stdin until EOF or Ctrl-C. Each line is one turn, and the next prompt waits for its end.
 pub async fn run(
     options: &Options,
+    look: Look,
     commands: mpsc::Sender<Command>,
     events: mpsc::Receiver<Event>,
 ) -> PlainEnd {
@@ -119,8 +299,15 @@ pub async fn run(
     } else {
         Answers::Terminal(open_terminal)
     };
-    let out = tokio::io::stdout();
-    run_on(options, commands, events, input, answers, out).await
+    let is_shown = io::stdout().is_terminal();
+    let is_typed = matches!(answers, Answers::Input) && io::stderr().is_terminal();
+    let _cursor = is_typed.then(|| CursorShape::set(io::stderr(), look.cursor));
+    let screen = Screen {
+        painter: is_shown.then(|| Painter::new(look.markdown && !no_color())),
+        spacing: look.spacing && is_typed,
+        ..Screen::exact(tokio::io::stdout())
+    };
+    session(options, commands, events, input, answers, screen).await
 }
 
 /// The terminal lazyrig was started from. A job with none, as in CI, cannot open it.
@@ -129,17 +316,29 @@ fn open_terminal() -> io::Result<Terminal> {
     Ok(Box::new(BufReader::new(File::from_std(terminal))))
 }
 
-/// [`run`] on any input and output, so a test needs no process.
+/// [`run`] on any input and output, so a test needs no process. The output gets the exact text.
 pub async fn run_on(
+    options: &Options,
+    commands: mpsc::Sender<Command>,
+    events: mpsc::Receiver<Event>,
+    input: impl AsyncBufRead + Unpin,
+    answers: Answers,
+    out: impl AsyncWrite + Unpin,
+) -> PlainEnd {
+    let screen = Screen::exact(out);
+    session(options, commands, events, input, answers, screen).await
+}
+
+async fn session(
     options: &Options,
     commands: mpsc::Sender<Command>,
     mut events: mpsc::Receiver<Event>,
     input: impl AsyncBufRead + Unpin,
     answers: Answers,
-    mut out: impl AsyncWrite + Unpin,
+    mut screen: Screen<impl AsyncWrite + Unpin>,
 ) -> PlainEnd {
     let mut interrupts = Interrupts::new();
-    say!("{}", options.header);
+    screen.header(&options.header, None).await;
     let mut lines = input.lines();
     let mut end = PlainEnd::default();
     let tty = matches!(answers, Answers::Input);
@@ -156,7 +355,7 @@ pub async fn run_on(
         }
         // A pipe gets no prompt, so a log holds no noise.
         if tty && !is_over {
-            ask!("› ");
+            screen.prompt().await;
         }
 
         let next = next_input(&mut lines, is_over, &mut events, &mut interrupts).await;
@@ -175,6 +374,7 @@ pub async fn run_on(
                 continue;
             }
             Next::Event(event) if event.scope != Scope::Session => {
+                screen.last = Part::Work;
                 let mut asker = Asker::new(options, &mut lines, &mut answers);
                 if from_subagent(event, &commands, &mut interrupts, &mut asker).await {
                     end.interrupted = true;
@@ -195,20 +395,17 @@ pub async fn run_on(
                     break;
                 }
                 Some(Outcome::Show(rows)) => {
-                    show(&rows);
+                    show(&rows, &mut screen).await;
                     continue;
                 }
                 Some(Outcome::Opened(opened)) => {
                     events = opened.events;
                     (subagents, unasked) = (0, 0);
-                    say!("{}", opened.header);
-                    if let Some(id) = opened.left {
-                        say!("  to go back: /resume {id}");
-                    }
+                    screen.header(&opened.header, opened.left.as_deref()).await;
                     continue;
                 }
                 Some(Outcome::Send(rows, text)) => {
-                    show(&rows);
+                    show(&rows, &mut screen).await;
                     unasked = 0;
                     if commands.send(Command::Send { text }).await.is_err() {
                         break;
@@ -226,7 +423,7 @@ pub async fn run_on(
             &mut events,
             &mut interrupts,
             &mut asker,
-            &mut out,
+            &mut screen,
         );
         match turn.await {
             None => break,
@@ -241,6 +438,7 @@ pub async fn run_on(
         }
     }
 
+    screen.end().await;
     end
 }
 
@@ -309,7 +507,11 @@ async fn read_line(
 }
 
 /// The lines of a command.
-fn show(rows: &[String]) {
+async fn show(rows: &[String], screen: &mut Screen<impl AsyncWrite + Unpin>) {
+    if rows.is_empty() {
+        return;
+    }
+    screen.begin(Part::Work).await;
     for row in rows {
         say!("  {row}");
     }
@@ -365,7 +567,15 @@ impl<'a, I: AsyncBufRead + Unpin> Asker<'a, I> {
 
     /// Show what a call wants and read the answer. Only `y`, `yes` and an offered `a` or `always` allow it.
     async fn ask(&mut self, request: &ApprovalRequest) -> Answer {
-        ask!("{}", question(request));
+        let text = question(request);
+        // The change stands below, in its own colors.
+        let change = request
+            .change
+            .as_ref()
+            .map(|change| indented(&change.lines));
+        let change = change.unwrap_or_default();
+        let wants = text.strip_suffix(&*change).unwrap_or(&text);
+        ask!("{}{}", paint(YELLOW, wants), paint_change(&change));
         if self.yes {
             say!("  allowed by --yes");
             return Answer::Yes;
@@ -387,7 +597,7 @@ impl<'a, I: AsyncBufRead + Unpin> Asker<'a, I> {
             Some(_) => "y/N/always",
             None => "y/N",
         };
-        ask!("  allow? [{choices}] ");
+        ask!("  allow? {} ", paint(BLUE, &format!("[{choices}]")));
         let line = match self.line().await {
             None => return Answer::Unattended,
             Some(Err(e)) => {
@@ -420,7 +630,8 @@ async fn from_subagent(
     let EventKind::Approval(request) = event.kind else {
         return false;
     };
-    say!("\n  subagent {} asks:", event.scope);
+    let line = format!("  subagent {} asks:", event.scope);
+    say!("\n{}", paint(YELLOW, &line));
     ask_and_answer(&request, commands, interrupts, asker).await
 }
 
@@ -451,10 +662,9 @@ async fn wait_turn(
     events: &mut mpsc::Receiver<Event>,
     interrupts: &mut Interrupts,
     asker: &mut Asker<'_, impl AsyncBufRead + Unpin>,
-    out: &mut (impl AsyncWrite + Unpin),
+    screen: &mut Screen<impl AsyncWrite + Unpin>,
 ) -> Option<TurnDone> {
     let mut wrote = false;
-    let mut mid_line = false;
     let mut failure = None;
     let mut used = UsageDelta::default();
     let mut interrupted = false;
@@ -481,7 +691,7 @@ async fn wait_turn(
         if event.scope != Scope::Session {
             // After a stop the session ends, and that closes its question.
             if !interrupted && matches!(event.kind, EventKind::Approval(_)) {
-                end_line(&mut mid_line);
+                screen.begin(Part::Work).await;
                 interrupted = from_subagent(event, commands, interrupts, asker).await;
             }
             continue;
@@ -489,38 +699,48 @@ async fn wait_turn(
         match event.kind {
             EventKind::Text(delta) => {
                 // After a stop the reader of stdout can be the one that hangs.
-                if !interrupted && !write_unless(interrupts.next(), out, &delta).await {
+                if !interrupted && !screen.answer(&delta, interrupts.next()).await {
                     let _ = commands.send(Command::Stop).await;
                     interrupted = true;
                 }
                 wrote = true;
-                mid_line = !delta.ends_with('\n');
             }
             EventKind::Usage(step) => used.add(step.counts),
             EventKind::Tool(tool) => {
-                end_line(&mut mid_line);
-                say!("{}", tool_line(&tool));
+                screen.begin(Part::Work).await;
+                let code = if tool.failed { RED } else { GREY };
+                say!("{}", paint(code, &tool_line(&tool)));
                 if let Some(change) = tool.change.as_ref().filter(|_| !change_shown) {
-                    ask!("{}", indented(&change.lines));
+                    ask!("{}", paint_change(&indented(&change.lines)));
                 }
                 change_shown = false;
             }
             // After a stop the agent has closed the question already.
             EventKind::Approval(_) if interrupted => {}
             EventKind::Approval(request) => {
-                end_line(&mut mid_line);
+                screen.begin(Part::Work).await;
                 change_shown = request.change.is_some();
                 interrupted = ask_and_answer(&request, commands, interrupts, asker).await;
             }
             EventKind::Failed(f) => failure = Some(f),
             EventKind::TurnEnd { status, took, cut } => {
-                if wrote && interrupted {
-                    say!("");
-                } else if wrote {
-                    interrupted = !write_unless(interrupts.next(), out, "\n").await;
+                // With a painter the next part starts a new line by itself.
+                if wrote && screen.painter.is_none() {
+                    if interrupted {
+                        say!();
+                    } else {
+                        let stop = interrupts.next();
+                        interrupted = !write_unless(stop, &mut screen.out, "\n").await;
+                    }
                 }
+                screen.begin(Part::Footer).await;
                 let used = options.usage.then_some(used);
-                say!("{}", footer(status, took, cut, failure.as_deref(), used));
+                let code = match status {
+                    Status::Error => RED,
+                    _ => GREY,
+                };
+                let line = footer(status, took, cut, failure.as_deref(), used);
+                say!("{}", paint(code, &line));
                 return Some(TurnDone {
                     failed: status == Status::Error,
                     interrupted,
@@ -532,8 +752,8 @@ async fn wait_turn(
                 started += usize::from(matches!(other, EventKind::SubagentStart { .. }));
                 ended += usize::from(matches!(other, EventKind::SubagentEnd(_)));
                 if let Some(text) = notice(&other) {
-                    end_line(&mut mid_line);
-                    say!("{text}");
+                    screen.begin(Part::Work).await;
+                    say!("{}", paint(GREY, &text));
                 }
             }
         }
@@ -589,14 +809,6 @@ async fn write_unless(
             out.flush().await
         } => true,
     }
-}
-
-/// Close a half text line before a line on stderr: on a terminal both streams share the screen.
-fn end_line(mid_line: &mut bool) {
-    if *mid_line && std::io::stdout().is_terminal() {
-        say!();
-    }
-    *mid_line = false;
 }
 
 /// What a call wants, and the lines it would change.
@@ -714,6 +926,70 @@ mod tests {
     use lazyrig_core::event::SubagentDone;
 
     use super::*;
+
+    #[test]
+    fn the_cursor_of_the_terminal_comes_back() {
+        for (cursor, code) in [(Cursor::Block, 2), (Cursor::Underline, 4), (Cursor::Bar, 6)] {
+            let mut terminal = Vec::new();
+            drop(CursorShape::set(&mut terminal, cursor));
+            let want = format!("\x1b[{code} q\x1b[0 q");
+            assert_eq!(String::from_utf8(terminal).unwrap(), want);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_ends_when_nobody_reads_its_answer() {
+        let (stuck, _reader) = tokio::io::duplex(1);
+        let mut screen = Screen {
+            painter: Some(Painter::new(true)),
+            ..Screen::exact(stuck)
+        };
+        assert!(!screen.answer("**long", tokio::task::yield_now()).await);
+        let end = tokio::time::timeout(Duration::from_secs(5), screen.end());
+        end.await.expect("no write waits for the reader");
+    }
+
+    /// The same answer, with a tool call in it, on `screen`.
+    async fn answered(mut screen: Screen<Vec<u8>>) -> String {
+        for piece in ["\n\n**a", "**\x07"] {
+            assert!(screen.answer(piece, std::future::pending()).await);
+        }
+        screen.begin(Part::Work).await;
+        assert!(screen.answer("\n\nb\n", std::future::pending()).await);
+        screen.begin(Part::Footer).await;
+        String::from_utf8(screen.out).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_pipe_gets_the_exact_text_and_a_terminal_a_clean_one() {
+        let exact = answered(Screen::exact(Vec::new())).await;
+        assert_eq!(exact, "\n\n**a**\x07\n\nb\n");
+        let shown = Screen {
+            painter: Some(Painter::new(true)),
+            ..Screen::exact(Vec::new())
+        };
+        assert_eq!(answered(shown).await, "\x1b[1ma\x1b[22m\nb\n");
+
+        // Nothing of an answer gets lost, whatever its pieces are and however the session ends.
+        for (pieces, want) in [
+            (&["-", "3"][..], "-3\n"),
+            (&["-"], "-\n"),
+            (&["``", "`rs\nx", "\n```"], "\x1b[36mx\x1b[39m\n"),
+            (&["**a"], "\x1b[1ma\x1b[22m\n"),
+            (&["\n", "\n"], ""),
+        ] {
+            let mut screen = Screen {
+                painter: Some(Painter::new(true)),
+                last: Part::Prompt,
+                ..Screen::exact(Vec::new())
+            };
+            for piece in pieces {
+                assert!(screen.answer(piece, std::future::pending()).await);
+            }
+            screen.end().await;
+            assert_eq!(String::from_utf8(screen.out).unwrap(), want, "{pieces:?}");
+        }
+    }
 
     /// The commands of one turn that asks one question, with `input` after the user line.
     async fn commands_after(

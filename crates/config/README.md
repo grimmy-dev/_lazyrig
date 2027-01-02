@@ -39,9 +39,9 @@ code in them is an error.
 | `defaults.model` | `"<provider>/<model id>"`, split at the first `/`; the provider must be declared |
 
 Every other setting is a row of `SETTINGS` in [`src/settings.rs`](src/settings.rs), with its range and default. On and off
-are `true` and `false`, a time is `"30s"`, `"10m"` or `"2h"`, and tokens are `"150K"` or `"1M"`. lazyrig acts on
-`defaults.model`, `defaults.effort` and `limits` so far, without `parallel_tool_calls` and `max_sub_sessions`. `/config` shows
-them with their source, and marks one of the others as "not used yet" when you set it.
+are `true` and `false`, a time is `"30s"`, `"10m"` or `"2h"`, and tokens are `"150K"` or `"1M"`. Some wait
+for a screen that does not exist yet: `/config` shows each one that counts with its source, and marks the others as "not used
+yet" when you set them.
 
 An MCP server is one entry of `mcps`, in `plugins.lua` or `project.lua`:
 

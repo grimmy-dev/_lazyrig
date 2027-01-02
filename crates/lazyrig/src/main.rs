@@ -23,6 +23,7 @@ use std::{
 use anyhow::{Context, anyhow};
 use clap::Parser;
 use cli::{Cli, Command, ConfigCommand, KeyCommand, McpCommand, ProviderCommand};
+use lazyrig_config::Config;
 use lazyrig_disk::paths::{self, Project};
 use lazyrig_store::{SessionId, StoreError};
 use lazyrig_tui::plain;
@@ -125,6 +126,19 @@ async fn run_command(command: Command, home: &Path) -> u8 {
     }
 }
 
+/// How the user wants plain to look.
+fn look(config: &Config) -> plain::Look {
+    plain::Look {
+        markdown: config.has_light_markdown(),
+        spacing: config.has_spacing(),
+        cursor: match config.cursor() {
+            "bar" => plain::Cursor::Bar,
+            "underline" => plain::Cursor::Underline,
+            _ => plain::Cursor::Block,
+        },
+    }
+}
+
 /// A plain session, new or resumed, from boot to close. Gives the exit code.
 async fn chat(
     project: &Project,
@@ -144,12 +158,13 @@ async fn chat(
         }
         Err(e) => return refuse(&e.into(), 2),
     };
+    let look = look(&host.config);
     let (commands, commands_rx) = mpsc::channel(COMMANDS);
     let control = tokio::spawn(control::run(host, open, commands_rx));
 
     // `commands` moves in; its drop on return is what ends the control loop.
     options.header = opened.header;
-    let end = plain::run(&options, commands, opened.events).await;
+    let end = plain::run(&options, look, commands, opened.events).await;
 
     let session = match control.await {
         Ok(Ok(session)) => session,
