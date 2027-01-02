@@ -52,7 +52,7 @@ pub(crate) enum Command {
 pub(crate) enum McpCommand {
     /// Save a secret of a server in the OS keyring. Asks for it, or reads it from a pipe.
     Key {
-        /// Server name from init.lua.
+        /// Server name from plugins.lua.
         server: String,
         /// Name of the environment value, from its `secrets`.
         env: String,
@@ -62,7 +62,7 @@ pub(crate) enum McpCommand {
 /// What to do with a provider.
 #[derive(clap::Subcommand)]
 pub(crate) enum ProviderCommand {
-    /// Declare a provider from the registry in init.lua, then ask for its key.
+    /// Declare a provider from the registry in plugins.lua, then ask for its key.
     Add {
         /// Provider name in the registry.
         provider: ProviderName,
@@ -74,7 +74,7 @@ pub(crate) enum ProviderCommand {
 pub(crate) enum KeyCommand {
     /// Check a key and save it in the OS keyring. Asks for it, or reads it from a pipe.
     Set {
-        /// Provider name from init.lua.
+        /// Provider name from plugins.lua.
         provider: ProviderName,
     },
 }

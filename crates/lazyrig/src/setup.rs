@@ -1,4 +1,4 @@
-//! First start: asks for a provider, its model and its key, so nobody has to write `init.lua` first.
+//! First start: asks for a provider, its model and its key, so nobody has to write a file first.
 
 use std::{
     fs::File,
@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use lazyrig_config::{AddError, Config, INIT_FILE, NewProvider, add_provider};
+use lazyrig_config::{AddError, Config, NewProvider, PLUGINS_FILE, add_provider};
 use lazyrig_core::provider::{Dialect, ProviderName};
 use lazyrig_ports::Settings;
 
@@ -27,8 +27,8 @@ pub(crate) fn is_needed(config: &Config) -> bool {
     config.providers().is_empty() && config.warnings().is_empty()
 }
 
-/// Asks on the terminal, never on stdin: a piped script waits there for its session. Writes `init.lua` in
-/// `home` and saves the key.
+/// Asks on the terminal, never on stdin: a piped script waits there for its session. Writes the
+/// files in `home` and saves the key.
 ///
 /// # Errors
 /// Fails without a terminal, when the user ends the input, or when no key is accepted.
@@ -84,7 +84,7 @@ fn declare(home: &Path, input: &mut impl BufRead) -> anyhow::Result<ProviderName
         }
     }
     // Shown before the key prompt: this is where the key will go.
-    eprintln!("{name} added to {INIT_FILE}: {base_url}, model {model}");
+    eprintln!("{name} added to {PLUGINS_FILE}: {base_url}, model {model}");
     Ok(name)
 }
 
@@ -114,7 +114,7 @@ fn ask(input: &mut impl BufRead, question: &str) -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use lazyrig_config::{Defaults, init_path};
+    use lazyrig_config::{Defaults, plugins_path};
 
     use super::*;
 
@@ -150,11 +150,11 @@ mod tests {
     fn an_early_end_and_a_broken_file_change_nothing() {
         let home = tempfile::tempdir().unwrap();
         assert!(declare(home.path(), &mut &b"2\np\n"[..]).is_err());
-        let init = init_path(home.path());
-        assert!(!init.exists());
+        let plugins = plugins_path(home.path());
+        assert!(!plugins.exists());
 
-        std::fs::create_dir(init.parent().unwrap()).unwrap();
-        std::fs::write(&init, "model = = 1").unwrap();
+        std::fs::create_dir(plugins.parent().unwrap()).unwrap();
+        std::fs::write(&plugins, "providers = = 1").unwrap();
         assert!(!is_needed(&Config::load(home.path(), None).unwrap()));
     }
 }

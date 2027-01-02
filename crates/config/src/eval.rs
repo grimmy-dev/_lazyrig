@@ -85,17 +85,6 @@ pub(crate) fn run<R>(
         .map_err(|e| describe(name, &e))
 }
 
-/// Like [`run`], for the value that the file `name` returns.
-pub(crate) fn returned<R>(
-    name: &str,
-    text: &str,
-    build: impl FnOnce(Value) -> mlua::Result<R>,
-) -> Result<R, String> {
-    exec(name, text, Power::Logic, &[])
-        .and_then(|(_lua, _, returned)| build(returned))
-        .map_err(|e| describe(name, &e))
-}
-
 /// The globals that `text` set, what it returned, and the state they live in.
 fn exec(
     name: &str,

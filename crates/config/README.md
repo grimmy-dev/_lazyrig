@@ -12,18 +12,24 @@ Settings come from lua files, read once at start. A later one wins, and a missin
 | `$ROOT/config/init.lua` | you | the same settings, with logic |
 | `$ROOT/data/projects/<project>/project.lua` | lazyrig | `defaults.model`, `defaults.effort` and `mcps` for one project |
 
-lazyrig only reads the three that are its own so far. Until it writes them, `init.lua` also takes `providers`, `mcps` and
-`model`, the old word for `defaults.model`:
+In `plugins.lua`:
 
 ```lua
-providers.gemini = {
+providers["gemini"] = {
   dialect = "chat-completions",
   base_url = "https://generativelanguage.googleapis.com/v1beta/openai",
 }
+```
 
+In `init.lua`, with logic when you like:
+
+```lua
 defaults.model = "gemini/gemini-3.1-flash-lite"
 if os.getenv("SSH_TTY") then limits.idle_timeout = "5m" end
 ```
+
+You can edit the files of lazyrig by hand too. Your settings stay there, your comments are lost at its next change, and
+code in them is an error.
 
 | Key | Rule |
 | --- | --- |
@@ -37,7 +43,7 @@ are `true` and `false`, a time is `"30s"`, `"10m"` or `"2h"`, and tokens are `"1
 `defaults.model`, `defaults.effort`, `limits.auto_compact_at`, `limits.command_timeout` and `limits.idle_timeout`. `/config`
 shows them with their source, and marks one of the others as "not used yet" when you set it.
 
-An MCP server is one line in `mcps`:
+An MCP server is one entry of `mcps`, in `plugins.lua` or `project.lua`:
 
 ```lua
 mcps = {
@@ -57,10 +63,10 @@ Keys never go in this file.
 
 ## Lasting permissions
 
-An "always" adds one line to `$ROOT/data/projects/<project>/lua/permissions.lua`:
+An "always" adds one line to the `project.lua` of the project:
 
 ```lua
-return {
+permissions.allow = {
   ["shell"] = {
     "make build",
   },
@@ -88,17 +94,20 @@ The system prompt is built once at start: `src/system.md`, the name of the proje
 After that come the kept facts: `$ROOT/data/memory/MEMORY.md`, yours for every project, then the one of the project. They are
 read on each turn. [`tools`](../tools/README.md) says how the model saves one.
 
-## Adding a provider
+## Writing
 
-`add_provider` puts one block at the end of `init.lua` and changes no line of yours. It sets `model` only when
-the file has none. It runs the new text before it writes, so a file with a lua error is refused and stays as
-it was.
+lazyrig never changes `init.lua`. It changes one of its own files in one way: take a lock on the folder, read the file
+again, change it and write it whole. So two lazyrigs at the same moment both keep their change. A file with anything in
+it that lazyrig cannot read stays as it is, and the error names the line. A value at its default is not written
+in `lazyrig.lua`.
+
+`add_provider` puts the provider in `plugins.lua`. When no usable model is set, it puts the provider's own in `lazyrig.lua`.
 
 ## When something is wrong
 
 | Problem | Result |
 | --- | --- |
-| no file | empty settings, no warning |
+| no file | the defaults, no warning |
 | lua error | that file is dropped, the others count, one warning with the line |
 | bad provider block | that block is skipped, one warning with the key path |
 | `defaults.model` with no declared provider | the model of the file before counts, or none is set; one warning |
@@ -107,7 +116,7 @@ it was.
 | bad server | that one is skipped, one warning without its values |
 | unknown key | one warning |
 | `init.lua` unreadable or not UTF-8 | `Config::load` fails; one of the others gives a warning |
-| `permissions.lua` broken | it allows nothing, one warning; a bad line alone is skipped |
+| `project.lua` broken | it allows nothing, one warning; a bad line alone is skipped |
 | `AGENTS.md` unreadable, too large or a wrong link | it is not used, one warning |
 
 A warning names keys and types, never a value, because `os.getenv` can put a secret in any value.

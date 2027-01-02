@@ -6,6 +6,7 @@ mod eval;
 mod files;
 mod instructions;
 mod permissions;
+mod save;
 mod sections;
 mod settings;
 
@@ -20,21 +21,30 @@ use lazyrig_core::{
     provider::{Effort, EntityParams, ProviderRecord},
     time::{Budget, Timeouts},
 };
-use lazyrig_disk::paths::{self, Project};
+use lazyrig_disk::paths::Project;
 use lazyrig_ports::{NotSaved, Settings};
 
 pub use add::{AddError, NewProvider, add_provider};
 use files::{File, Layers, Source};
-use permissions::Permissions;
+use permissions::{Permissions, Rules};
+pub use save::SaveError;
 use settings::Values;
 
 /// The name of the user's own settings file. Lua errors name it too.
 pub const INIT_FILE: &str = "init.lua";
+/// The name of the file with the providers and the MCP servers.
+pub const PLUGINS_FILE: &str = "plugins.lua";
 
 /// Where the user's own settings file is in `home`. It may not exist.
 #[must_use]
 pub fn init_path(home: &Path) -> PathBuf {
-    paths::config_dir(home).join(INIT_FILE)
+    File::Init.in_config(home)
+}
+
+/// Where the file with the providers and the MCP servers is in `home`. It may not exist.
+#[must_use]
+pub fn plugins_path(home: &Path) -> PathBuf {
+    File::Plugins.in_config(home)
 }
 
 /// `init.lua` could not be read.
@@ -95,24 +105,26 @@ impl Config {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(source) if file == File::Init => return Err(ConfigError { path, source }),
                 // lazyrig wrote it, so the defaults can stand in for it.
-                Err(e) => warnings.push(format!("{}: cannot be read: {}", file.name(), e.kind())),
+                Err(e) => warnings.push(files::unreadable(file, &e)),
             }
         }
         let texts = texts.iter().map(|(file, text)| (*file, &**text));
-        let mut config = Self::from_texts(texts, warnings);
+        let (mut config, allowed) = Self::from_texts(texts, warnings);
         if let Some(project) = project {
             config.system = instructions::system(&project.dir, &mut config.warnings).into();
             config.memory = Some(project.memory());
-            config.permissions = Some(Permissions::load(&project.data(), &mut config.warnings));
+            config.permissions = File::Project
+                .path(home, Some(project))
+                .map(|file| Permissions::new(file, allowed));
         }
         Ok(config)
     }
 
-    /// Settings from the text of each file, the last one on top.
+    /// Settings from the text of each file, the last one on top, and the calls that the project allows.
     fn from_texts<'a>(
         texts: impl Iterator<Item = (File, &'a str)>,
         mut warnings: Vec<String>,
-    ) -> Self {
+    ) -> (Self, Rules) {
         let mut said = Vec::new();
         for (file, text) in texts {
             match files::read(file, text, &mut warnings) {
@@ -124,6 +136,7 @@ impl Config {
             values,
             providers,
             servers,
+            allowed,
         } = Layers::of(said, &mut warnings);
         let mut config = Self {
             providers: providers.into(),
@@ -139,12 +152,12 @@ impl Config {
         if let Some(Ok(params)) = model.map(|model| config.model(model)) {
             config.defaults = Defaults::Ready(params);
         }
-        config
+        (config, allowed)
     }
 
     #[cfg(test)]
     fn of(texts: &[(File, &str)]) -> Self {
-        Self::from_texts(texts.iter().copied(), Vec::new())
+        Self::from_texts(texts.iter().copied(), Vec::new()).0
     }
 
     /// What a new session runs on.
@@ -260,24 +273,14 @@ impl Settings for Config {
     }
 }
 
-/// The text of `init.lua` in `home`, empty when there is no file.
-fn read_init(home: &Path) -> Result<String, ConfigError> {
-    let path = init_path(home);
-    match fs::read_to_string(&path) {
-        Ok(text) => Ok(text),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-        Err(source) => Err(ConfigError { path, source }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const P: &str = "providers.p = { dialect = 'chat-completions', base_url = 'https://x.test' }\n";
 
-    fn init(text: &str) -> Config {
-        Config::of(&[(File::Init, text)])
+    fn plugins(text: &str) -> Config {
+        Config::of(&[(File::Plugins, text)])
     }
 
     /// The row of `key`, as `/config` shows it.
@@ -431,9 +434,7 @@ mod tests {
 
     #[test]
     fn a_model_is_picked_from_the_declared_providers() {
-        let config = init(
-            "providers.p = { dialect = 'chat-completions', base_url = 'https://x.test' }\nmodel = 'p/a'",
-        );
+        let config = plugins(P);
         let picked = config.model("p/vendor/b").unwrap();
         assert_eq!(
             (picked.provider.as_str(), &*picked.model),
@@ -446,7 +447,7 @@ mod tests {
 
     #[test]
     fn a_bad_server_is_skipped_whole_and_no_value_is_shown() {
-        let config = init(
+        let config = plugins(
             "mcps = {
                { name = 'git', cmd = 'npx  -y pkg@1.2.3', env = { B = '2', A = '1' }, secrets = { 'TOKEN' } },
                { name = 'git', cmd = 'x' },
@@ -467,24 +468,24 @@ mod tests {
         let warnings = config.warnings();
         assert_eq!(warnings.len(), 6, "{warnings:?}");
         assert!(!warnings.concat().contains("k-4417"), "{warnings:?}");
-        let config = init("mcps = { git = { name = 'git', cmd = 'x' } }");
+        let config = plugins("mcps = { git = { name = 'git', cmd = 'x' } }");
         assert_eq!((config.servers().len(), config.warnings().len()), (0, 1));
     }
 
     #[test]
     fn a_lua_error_drops_the_file_and_names_the_line() {
-        let good = "providers.p = { dialect = 'chat-completions', base_url = 'https://x.test' }\n";
+        let good = "limits.auto_compact_at = '60K'\n";
         for (bad, want) in [
-            ("model = = 1", "init.lua:2: "),
-            ("model = nope.x", "init.lua:2: "),
+            ("x = = 1", "init.lua:2: "),
+            ("x = nope.x", "init.lua:2: "),
             ("while true do end", "init.lua: runs too long"),
             (
                 "local s = ('x'):rep(1 << 30)",
                 "init.lua: not enough memory",
             ),
         ] {
-            let config = init(&format!("{good}{bad}"));
-            assert!(config.providers().is_empty(), "{bad}");
+            let config = Config::of(&[(File::Init, &format!("{good}{bad}"))]);
+            assert_eq!(config.auto_compact_at(), 150_000, "{bad}");
             let [warning] = config.warnings() else {
                 panic!("{bad}: {:?}", config.warnings());
             };

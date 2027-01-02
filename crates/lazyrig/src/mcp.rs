@@ -4,7 +4,7 @@ use std::path::Path;
 
 use anyhow::{Context, bail};
 use lazyrig_auth::{Auth, parse_key};
-use lazyrig_config::INIT_FILE;
+use lazyrig_config::PLUGINS_FILE;
 
 use crate::{boot, keys};
 
@@ -16,11 +16,11 @@ pub(crate) async fn set_key(home: &Path, server: &str, env: &str) -> anyhow::Res
     let config = boot::config(home, None)?;
     let declared = config.servers().iter().find(|s| *s.name == *server);
     let Some(declared) = declared else {
-        bail!("no server with that name is declared in {INIT_FILE}");
+        bail!("no server with that name is declared in {PLUGINS_FILE}");
     };
     if !declared.secrets.iter().any(|name| **name == *env) {
         // Not shown: the value itself can be here by mistake.
-        bail!("that server has no such name in its secrets in {INIT_FILE}");
+        bail!("that server has no such name in its secrets in {PLUGINS_FILE}");
     }
     let value = keys::typed_or_piped(&format!("{env} of {server}"));
     let value = parse_key(value.context("cannot read the value")?)?;

@@ -11,11 +11,21 @@ use std::{
 use tempfile::TempDir;
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
-/// A fresh home that holds `init`.
-fn home(init: &str) -> TempDir {
+/// A fresh home with `text` in the settings file `name`.
+fn home_with(name: &str, text: &str) -> TempDir {
     let home = tempfile::tempdir().unwrap();
-    fs::create_dir(home.path().join("config")).unwrap();
-    fs::write(home.path().join("config/init.lua"), init).unwrap();
+    let config = home.path().join("config");
+    fs::create_dir(&config).unwrap();
+    fs::write(config.join(name), text).unwrap();
+    home
+}
+
+/// A fresh home with the provider `p`, which nobody can reach, and the model `p/m1`.
+fn home() -> TempDir {
+    let provider = "providers.p = { dialect = 'chat-completions', base_url = 'https://p.invalid' }";
+    let home = home_with("plugins.lua", provider);
+    let init = home.path().join("config/init.lua");
+    fs::write(init, "defaults.model = 'p/m1'").unwrap();
     home
 }
 
@@ -52,7 +62,10 @@ fn stderr(out: &Output) -> String {
 
 #[test]
 fn a_broken_config_exits_2_and_names_the_line() {
-    let out = run(lazyrig(home("model = = 1").path(), &["--plain"]), b"hi\n");
+    let out = run(
+        lazyrig(home_with("init.lua", "x = = 1").path(), &["--plain"]),
+        b"hi\n",
+    );
 
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     assert!(out.stdout.is_empty(), "{out:?}");
@@ -65,12 +78,7 @@ fn a_broken_config_exits_2_and_names_the_line() {
 #[cfg(target_os = "linux")]
 #[test]
 fn without_a_keyring_the_turn_fails_and_only_the_log_has_details() {
-    let init = r#"
-        providers.p = { dialect = "chat-completions", base_url = "https://p.invalid" }
-        model = "p/m1"
-    "#;
-
-    let home = home(init);
+    let home = home();
     let out = run(lazyrig(home.path(), &["--plain"]), b"my question\n");
 
     assert_eq!(out.status.code(), Some(1), "{out:?}");
@@ -106,12 +114,7 @@ fn without_a_keyring_the_turn_fails_and_only_the_log_has_details() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_session_can_be_listed_and_opened_again() {
-    let home = home(
-        r#"
-        providers.p = { dialect = "chat-completions", base_url = "https://p.invalid" }
-        model = "p/m1"
-    "#,
-    );
+    let home = home();
     let out = run(lazyrig(home.path(), &["-r"]), b"");
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(out.stdout.is_empty(), "{out:?}");
@@ -143,9 +146,7 @@ fn a_session_can_be_listed_and_opened_again() {
 #[cfg(target_os = "linux")]
 #[test]
 fn one_run_can_leave_a_session_and_come_back_to_it() {
-    let home = home(
-        "providers.p = { dialect = 'chat-completions', base_url = 'https://p.invalid' }\nmodel = 'p/m1'",
-    );
+    let home = home();
     let skill = home.path().join(".agents/skills/plan");
     fs::create_dir_all(&skill).unwrap();
     fs::write(
@@ -193,9 +194,7 @@ fn one_run_can_leave_a_session_and_come_back_to_it() {
 
 #[test]
 fn a_closed_terminal_ends_the_session_in_order() {
-    let home = home(
-        "providers.p = { dialect = 'chat-completions', base_url = 'https://p.invalid' }\nmodel = 'p/m1'",
-    );
+    let home = home();
     for signal in ["-HUP", "-TERM", "-INT"] {
         let mut child = lazyrig(home.path(), &["--plain"])
             .stdin(Stdio::piped())
@@ -219,9 +218,7 @@ fn a_closed_terminal_ends_the_session_in_order() {
 
 #[test]
 fn an_unknown_session_exits_2_and_says_what_to_do() {
-    let home = home(
-        "providers.p = { dialect = 'chat-completions', base_url = 'https://p.invalid' }\nmodel = 'p/m1'",
-    );
+    let home = home();
     let unknown = "01a2c5e9-440f-727e-924e-c91335bac9d2";
     for (id, why) in [
         (
@@ -253,7 +250,7 @@ async fn provider_add_writes_the_block_and_a_refused_key_is_not_printed() {
         .expect(1)
         .mount(&server)
         .await;
-    let home = home("-- mine\n");
+    let home = home_with("init.lua", "-- mine\n");
     let mut command = lazyrig(home.path(), &["provider", "add", "p"]);
     command.env("LAZYRIG_REGISTRY", server.uri());
 
@@ -262,14 +259,14 @@ async fn provider_add_writes_the_block_and_a_refused_key_is_not_printed() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(out.stdout.is_empty(), "{out:?}");
     let stderr = stderr(&out);
-    assert!(stderr.contains("p added to init.lua"), "{stderr}");
+    assert!(stderr.contains("p added to plugins.lua"), "{stderr}");
     assert!(
         stderr.contains("p refused the key (HTTP 401); nothing saved"),
         "{stderr}"
     );
     assert!(!stderr.contains("not-a-real-key"), "{stderr}");
-    let init = fs::read_to_string(home.path().join("config/init.lua")).unwrap();
-    assert!(init.starts_with("-- mine\n"), "{init}");
-    assert!(init.contains("providers[\"p\"]"), "{init}");
-    assert!(init.ends_with("model = \"p/m1\"\n"), "{init}");
+    let text = |name: &str| fs::read_to_string(home.path().join("config").join(name)).unwrap();
+    assert_eq!(text("init.lua"), "-- mine\n");
+    assert!(text("plugins.lua").contains("providers[\"p\"]"));
+    assert!(text("lazyrig.lua").ends_with("defaults.model = \"p/m1\"\n"));
 }

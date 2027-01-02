@@ -124,7 +124,7 @@ pub fn skills(rows: &[SkillRow]) -> Vec<String> {
 #[must_use]
 pub fn mcp(rows: &[ServerRow]) -> Vec<String> {
     if rows.is_empty() {
-        return vec!["no MCP servers, declare one under mcps in init.lua".to_owned()];
+        return vec!["no MCP servers, declare one under mcps in plugins.lua".to_owned()];
     }
     let mut lines = Vec::new();
     for row in rows {

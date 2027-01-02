@@ -1,7 +1,7 @@
 //! The four files that hold settings: who writes each one, what may be in it, and which one wins.
 
 use std::{
-    fmt,
+    fmt, io,
     path::{Path, PathBuf},
 };
 
@@ -10,14 +10,15 @@ use lazyrig_disk::paths::{self, Project};
 use mlua::{Error, Value};
 
 use crate::{
-    INIT_FILE,
+    INIT_FILE, PLUGINS_FILE,
     eval::{self, Globals, Power},
+    permissions::{self, Rules},
     sections::{self, shown, text},
     settings::{self, Kind, SETTINGS, Setting, SettingValue, Values},
 };
 
 /// The form of the files that lazyrig writes. They name it in `format`.
-const FORMAT: i64 = 1;
+pub(crate) const FORMAT: i64 = 1;
 /// What a project can set for itself.
 const OF_A_PROJECT: [&str; 2] = ["defaults.model", "defaults.effort"];
 
@@ -63,7 +64,7 @@ impl File {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Lazyrig => "lazyrig.lua",
-            Self::Plugins => "plugins.lua",
+            Self::Plugins => PLUGINS_FILE,
             Self::Init => INIT_FILE,
             Self::Project => "project.lua",
         }
@@ -71,11 +72,15 @@ impl File {
 
     /// Where it is. `None` for the one of a project when there is no project.
     pub(crate) fn path(self, home: &Path, project: Option<&Project>) -> Option<PathBuf> {
-        let dir = match self {
-            Self::Project => project?.data(),
-            _ => paths::config_dir(home),
-        };
-        Some(dir.join(self.name()))
+        match self {
+            Self::Project => Some(project?.data().join(self.name())),
+            _ => Some(self.in_config(home)),
+        }
+    }
+
+    /// Where it is, for one that counts in every project.
+    pub(crate) fn in_config(self, home: &Path) -> PathBuf {
+        paths::config_dir(home).join(self.name())
     }
 
     fn power(self) -> Power {
@@ -98,20 +103,17 @@ impl File {
         self != Self::Plugins
     }
 
-    // Until `provider add` writes `plugins.lua`, `init.lua` holds providers and servers too.
-    fn has_providers(self) -> bool {
-        matches!(self, Self::Plugins | Self::Init)
-    }
-
+    // Providers and servers name addresses and programs, so they stand only where no import reaches.
     fn has_servers(self) -> bool {
-        self != Self::Lazyrig
+        matches!(self, Self::Plugins | Self::Project)
     }
 
     /// The tables that are there before the file runs.
-    pub(crate) fn groups(self) -> Vec<&'static str> {
+    fn groups(self) -> Vec<&'static str> {
         let settings = settings::groups().filter(|_| self.has_settings());
         settings
-            .chain(self.has_providers().then_some("providers"))
+            .chain((self == Self::Plugins).then_some("providers"))
+            .chain((self == Self::Project).then_some("permissions"))
             .collect()
     }
 
@@ -120,19 +122,36 @@ impl File {
         match name {
             "format" => self.power() == Power::Data,
             "mcps" => self.has_servers(),
-            "model" => self == Self::Init,
             _ => self.groups().contains(&name),
         }
     }
 }
 
 /// What one file says, checked.
-#[derive(Default)]
+#[derive(Clone, PartialEq, Debug, Default)]
 pub(crate) struct Said {
     /// Places in [`SETTINGS`] with their values.
     pub settings: Vec<(usize, SettingValue, Source)>,
     pub providers: Vec<ProviderRecord>,
     pub servers: Vec<McpServer>,
+    /// The calls that the user allowed for good.
+    pub allowed: Rules,
+}
+
+impl Said {
+    /// Puts `value` in place of the one of `key`.
+    pub(crate) fn set(&mut self, key: &str, value: SettingValue) {
+        if let Some(place) = settings::place(key) {
+            self.settings.retain(|(known, ..)| *known != place);
+            self.settings.push((place, value, Source::File));
+            self.settings.sort_unstable_by_key(|(place, ..)| *place);
+        }
+    }
+}
+
+/// What to tell the user about a file that the OS does not give.
+pub(crate) fn unreadable(file: File, err: &io::Error) -> String {
+    format!("{}: cannot be read: {}", file.name(), err.kind())
 }
 
 /// Runs `text` as `file`. The error is one line: then nothing in the file counts, because half a file is worse
@@ -145,11 +164,7 @@ pub(crate) fn read(file: File, text: &str, warnings: &mut Vec<String>) -> Result
 }
 
 /// Checks what `file` set.
-pub(crate) fn said(
-    file: File,
-    globals: &Globals,
-    warnings: &mut Vec<String>,
-) -> mlua::Result<Said> {
+fn said(file: File, globals: &Globals, warnings: &mut Vec<String>) -> mlua::Result<Said> {
     if file.power() == Power::Data {
         check_format(&globals.get("format")?)?;
     }
@@ -163,11 +178,14 @@ pub(crate) fn said(
     }
 
     let mut said = Said::default();
-    if file.has_providers() {
+    if file == File::Plugins {
         said.providers = sections::providers(globals.get("providers")?, &mut warn)?;
     }
     if file.has_servers() {
         said.servers = sections::servers(globals.get("mcps")?, &mut warn)?;
+    }
+    if file == File::Project {
+        said.allowed = permissions::read(globals.get("permissions")?, &mut warn)?;
     }
     if file.has_settings() {
         said.settings = read_settings(file, globals, warnings)?;
@@ -218,18 +236,8 @@ fn read_settings(
             }
         }
     }
-    // The old word for it, until `provider add` writes `plugins.lua`.
-    let old = globals.get("model")?;
-    if file == File::Init && !old.is_nil() {
-        match check(file, "defaults.model", &old) {
-            Ok((place, value)) => {
-                // `defaults.model` wins when both are there.
-                found.insert(0, (place, value, file.source(None)));
-            }
-            Err(why) => problems.push((None, format!("model: {why}"))),
-        }
-    }
     // Lua gives a table in no fixed order.
+    found.sort_unstable_by_key(|(place, ..)| *place);
     problems.sort_unstable();
     warnings.extend(problems.into_iter().map(|(line, why)| match line {
         Some(line) => format!("{}:{line}: {why}", file.name()),
@@ -254,6 +262,7 @@ pub(crate) struct Layers {
     /// Sorted by name.
     pub providers: Vec<ProviderRecord>,
     pub servers: Vec<McpServer>,
+    pub allowed: Rules,
 }
 
 impl Layers {
@@ -268,6 +277,7 @@ impl Layers {
             });
             put(&mut layers.servers, said.servers, |a, b| a.name == b.name);
             settings.extend(said.settings);
+            layers.allowed.extend(said.allowed);
         }
         let by_name = |a: &ProviderRecord, b: &ProviderRecord| a.name.as_str().cmp(b.name.as_str());
         layers.providers.sort_unstable_by(by_name);

@@ -49,6 +49,8 @@ pub(crate) fn providers(
             Err(why) => warn(format!("{path}{why}")),
         }
     }
+    // Lua gives them in no fixed order.
+    records.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
     Ok(records)
 }
 
@@ -274,23 +276,21 @@ mod tests {
     use crate::{Config, Defaults, files::File};
 
     fn parse(lua: &str) -> (Config, Vec<String>) {
-        let config = Config::of(&[(File::Init, lua)]);
+        let config = Config::of(&[(File::Plugins, lua)]);
         let warnings = config.warnings().to_vec();
         (config, warnings)
     }
 
     #[test]
     fn blocks_and_model_become_records_and_defaults() {
-        let (config, warnings) = parse(
-            r#"
-            local function url(host) return "https://" .. host .. "/v1" end
-            providers.router = { dialect = "chat-completions", base_url = url("r.test") }
+        let blocks = r#"
+            providers.router = { dialect = "chat-completions", base_url = "https://r.test/v1" }
             providers["local"] = { dialect = "chat-completions", base_url = "http://localhost:11434/v1" }
-            model = "router/vendor/m-1"
-            "#,
-        );
+            "#;
+        let model = "local id = 'm-1' defaults.model = 'router/vendor/' .. id";
+        let config = Config::of(&[(File::Plugins, blocks), (File::Init, model)]);
 
-        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(config.warnings().is_empty(), "{:?}", config.warnings());
         let providers = config.providers();
         let urls: Vec<_> = providers
             .iter()
@@ -357,7 +357,7 @@ mod tests {
                 panic!("{lua}: {warnings:?}");
             };
             assert!(
-                warning.starts_with(&format!("init.lua: {want}")),
+                warning.starts_with(&format!("plugins.lua: {want}")),
                 "{lua}: {warning}"
             );
         }
@@ -366,23 +366,32 @@ mod tests {
     #[test]
     fn a_bad_model_or_key_warns() {
         for (lua, want) in [
-            ("model = 5", "model: expected a string"),
-            ("model = 'm1'", "model: expected provider/model-id"),
-            ("model = 'p/'", "model: the model id must"),
-            ("model = 'p/m\\27[0m'", "model: the model id must"),
+            ("defaults.model = 5", "1: defaults.model: expected a string"),
             (
-                "model = 'p/m'",
-                "defaults.model: names no declared provider",
+                "defaults.model = 'm1'",
+                "1: defaults.model: expected provider/model-id",
             ),
-            ("modle = 'p/m'", "modle: unknown key"),
+            (
+                "defaults.model = 'p/'",
+                "1: defaults.model: the model id must",
+            ),
+            (
+                "defaults.model = 'p/m\\27[0m'",
+                "1: defaults.model: the model id must",
+            ),
+            (
+                "defaults.model = 'p/m'",
+                "1: defaults.model: names no declared provider",
+            ),
+            ("modle = 'p/m'", " modle: unknown key"),
         ] {
-            let (config, warnings) = parse(lua);
+            let config = Config::of(&[(File::Init, lua)]);
             assert_eq!(*config.defaults(), Defaults::Unset, "{lua}");
-            let [warning] = warnings.as_slice() else {
-                panic!("{lua}: {warnings:?}");
+            let [warning] = config.warnings() else {
+                panic!("{lua}: {:?}", config.warnings());
             };
             assert!(
-                warning.starts_with(&format!("init.lua: {want}")),
+                warning.starts_with(&format!("init.lua:{want}")),
                 "{lua}: {warning}"
             );
         }

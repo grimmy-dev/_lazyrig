@@ -18,7 +18,7 @@ What works now:
 - A question before anything outside the project, private or risky. "Always" remembers the answer for the project.
 - Sessions that are saved as they go, and that `-r` goes on with.
 - Subagents: the model can give up to 4 tasks away and goes on until their results come.
-- MCP servers that you declare in `init.lua`. [`crates/config`](crates/config/README.md) has the format.
+- MCP servers that you declare in `plugins.lua`. [`crates/config`](crates/config/README.md) has the format.
 - Skills, the same ones that other agent tools use. `/<skill>` loads one, and the model can look for one itself.
   [`crates/skills`](crates/skills/README.md) says how to install one.
 - `/` commands to change the session or its model, see the usage and stop a background command. `/help` lists them.
@@ -50,15 +50,11 @@ lazyrig --plain
 ```
 
 The first start asks for a provider and its key. I test with Gemini. The key goes in the OS
-keyring, and the rest in `~/.lazyrig/config/init.lua`, where you can change it:
+keyring, and the rest in `~/.lazyrig/config/`. Your own settings go in `init.lua` there, which lazyrig never changes:
 
 ```lua
-providers.gemini = {
-  dialect = "chat-completions",
-  base_url = "https://generativelanguage.googleapis.com/v1beta/openai",
-}
-
-model = "gemini/gemini-3.1-flash-lite"
+defaults.model = "gemini/gemini-3.1-flash-lite"
+limits.command_timeout = "20m"
 ```
 
 [`crates/lazyrig`](crates/lazyrig/README.md) has the flags, the exit codes and the log.

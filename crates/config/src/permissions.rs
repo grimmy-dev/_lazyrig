@@ -1,34 +1,25 @@
-//! What the user allowed for good in one project: a lua file that each "always" adds one line to.
+//! What the user allowed for good in one project. Each "always" adds one line to its `project.lua`.
 
-use std::{
-    collections::BTreeMap,
-    fmt::Write,
-    fs, io,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, path::PathBuf};
 
 use lazyrig_core::event::ALWAYS_MAX;
-use lazyrig_disk::{lock, write};
 use lazyrig_ports::NotSaved;
-use mlua::{Error, Value};
+use mlua::{Table, Value};
 use parking_lot::RwLock;
 
-use crate::{add::lua_string, eval, sections::shown};
+use crate::{
+    files::File,
+    save::{self, SaveError},
+    sections::{shown, text},
+};
 
-/// The file, also the name in its warnings.
-const FILE: &str = "permissions.lua";
 /// Most patterns of one tool.
 const PATTERNS_MAX: usize = 256;
 /// What a `*` never stands for. They join, nest or redirect commands, so `git *` must not allow `git log; rm x`.
 const STOP: [char; 10] = [';', '&', '|', '`', '$', '(', ')', '<', '>', '\n'];
-const HEADER: &str = "\
--- What runs in this project without a question. lazyrig adds a line when you answer \"always\".
--- Edit it freely, but other comments are lost at the next one. A * stands for any text without
--- ; & | ` $ ( ) < > or a line break. Write \\\\* for a real star.
-";
 
 /// The patterns of each tool, as the file has them.
-type Rules = BTreeMap<String, Vec<String>>;
+pub(crate) type Rules = BTreeMap<String, Vec<String>>;
 
 /// The lasting permissions of one project.
 pub(crate) struct Permissions {
@@ -45,13 +36,8 @@ struct Known {
 }
 
 impl Permissions {
-    /// Reads the file under `data`, the project's data folder. A broken one allows nothing.
-    pub(crate) fn load(data: &Path, warnings: &mut Vec<String>) -> Self {
-        let file = data.join("lua").join(FILE);
-        let saved = read(&file, warnings).unwrap_or_else(|why| {
-            warnings.push(why);
-            Rules::new()
-        });
+    /// The ones that the `project.lua` at `file` holds: `saved`.
+    pub(crate) fn new(file: PathBuf, saved: Rules) -> Self {
         let unsaved = Rules::new();
         Self {
             file,
@@ -77,33 +63,26 @@ impl Permissions {
             Err(why) => {
                 let patterns = known.unsaved.entry(tool.to_owned()).or_default();
                 patterns.push(escape(arg));
-                Err(NotSaved(why.into()))
+                Err(NotSaved(why.to_string().into()))
             }
         }
     }
 
-    /// Adds `arg` to the file as it is on disk now, so an edit or another lazyrig loses nothing.
-    fn save(&self, tool: &str, arg: &str) -> Result<Rules, String> {
-        let dir = self.file.parent().unwrap_or(Path::new("."));
-        // Freed when this function returns.
-        let _turn = lock::folder(dir).map_err(|e| e.to_string())?;
-
-        let mut problems = Vec::new();
-        let mut rules = read(&self.file, &mut problems)?;
-        // A rewrite would drop what could not be read.
-        if let Some(problem) = problems.pop() {
-            return Err(format!("fix this first: {problem}"));
-        }
-        if covers(&rules, tool, arg) {
-            return Ok(rules);
-        }
-        let patterns = rules.entry(tool.to_owned()).or_default();
-        if patterns.len() >= PATTERNS_MAX {
-            return Err(format!("{FILE}: {tool} has {PATTERNS_MAX} lines already"));
-        }
-        patterns.push(escape(arg));
-        write::atomic(&self.file, render(&rules).as_bytes()).map_err(|e| e.to_string())?;
-        Ok(rules)
+    /// Adds `arg` to the file as it is on disk now.
+    fn save(&self, tool: &str, arg: &str) -> Result<Rules, SaveError> {
+        let said = save::change(File::Project, &self.file, |said| {
+            if covers(&said.allowed, tool, arg) {
+                return Ok(());
+            }
+            let patterns = said.allowed.entry(tool.to_owned()).or_default();
+            if patterns.len() >= PATTERNS_MAX {
+                let why = format!("{tool} has {PATTERNS_MAX} lines already");
+                return Err(SaveError::Full(why));
+            }
+            patterns.push(escape(arg));
+            Ok(())
+        })?;
+        Ok(said.allowed)
     }
 }
 
@@ -112,65 +91,57 @@ fn covers(rules: &Rules, tool: &str, arg: &str) -> bool {
     patterns.any(|pattern| parse(pattern).is_ok_and(|glob| matches(&glob, arg)))
 }
 
-/// The rules in `file`. No file is no rules. A bad entry is left out with a warning that never quotes it.
-fn read(file: &Path, warnings: &mut Vec<String>) -> Result<Rules, String> {
-    let text = match fs::read_to_string(file) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Rules::new()),
-        Err(e) => return Err(format!("{FILE}: {}", e.kind())),
+/// The `permissions` table. A bad entry is left out with a warning that never quotes it.
+pub(crate) fn read(value: Value, warn: &mut impl FnMut(String)) -> mlua::Result<Rules> {
+    let mut rules = Rules::new();
+    let Value::Table(table) = value else {
+        if !value.is_nil() {
+            warn("permissions: expected a table".to_owned());
+        }
+        return Ok(rules);
     };
-    eval::returned(FILE, &text, |value| {
-        let Value::Table(tools) = value else {
-            return Err(Error::runtime("does not return a table"));
+    for pair in table.pairs::<Value, Value>() {
+        let (key, tools) = pair?;
+        let path = format!("permissions.{}", shown(&key));
+        if text(&key).as_deref() != Ok("allow") {
+            warn(format!("{path}: unknown key"));
+            continue;
+        }
+        let Value::Table(tools) = tools else {
+            warn(format!("{path}: expected a table"));
+            continue;
         };
-        let mut rules = Rules::new();
-        for entry in tools.pairs() {
-            let (key, list): (Value, Value) = entry?;
-            let (Value::String(tool), Value::Table(list)) = (&key, list) else {
-                warnings.push(format!(
-                    "{FILE}: expected `tool = {{ \"pattern\", ... }}` in each entry"
-                ));
+        for entry in tools.pairs::<Value, Value>() {
+            let (tool, list) = entry?;
+            let path = format!("{path}.{}", shown(&tool));
+            let (Ok(tool), Value::Table(list)) = (text(&tool), list) else {
+                warn(format!("{path}: expected `tool = {{ \"pattern\", ... }}`"));
                 continue;
             };
-            let tool = tool.to_str()?.to_owned();
-            let mut patterns = Vec::new();
-            for entry in list.pairs() {
-                let (_, value): (Value, Value) = entry?;
-                let Value::String(pattern) = value else {
-                    warnings.push(format!("{FILE}: {}: expected only strings", shown(&key)));
-                    continue;
-                };
-                let pattern = pattern.to_str()?.to_owned();
-                match parse(&pattern) {
-                    Err(why) => warnings.push(format!("{FILE}: {}: {why}", shown(&key))),
-                    Ok(_) if patterns.len() == PATTERNS_MAX => {
-                        warnings.push(format!(
-                            "{FILE}: {}: only {PATTERNS_MAX} lines count",
-                            shown(&key)
-                        ));
-                        break;
-                    }
-                    Ok(_) => patterns.push(pattern),
-                }
-            }
-            rules.insert(tool, patterns);
+            rules.insert(tool, patterns(&list, &path, warn)?);
         }
-        Ok(rules)
-    })
+    }
+    Ok(rules)
 }
 
-/// The whole file for `rules`.
-fn render(rules: &Rules) -> String {
-    let mut text = format!("{HEADER}return {{\n");
-    for (tool, patterns) in rules {
-        let _ = writeln!(text, "  [{}] = {{", lua_string(tool));
-        for pattern in patterns {
-            let _ = writeln!(text, "    {},", lua_string(pattern));
+/// The patterns of one tool, which stands at `path`.
+fn patterns(list: &Table, path: &str, warn: &mut impl FnMut(String)) -> mlua::Result<Vec<String>> {
+    let mut patterns = Vec::new();
+    for entry in list.pairs::<Value, Value>() {
+        let Ok(pattern) = text(&entry?.1) else {
+            warn(format!("{path}: expected only strings"));
+            continue;
+        };
+        match parse(&pattern) {
+            Err(why) => warn(format!("{path}: {why}")),
+            Ok(_) if patterns.len() == PATTERNS_MAX => {
+                warn(format!("{path}: only {PATTERNS_MAX} lines count"));
+                break;
+            }
+            Ok(_) => patterns.push(pattern),
         }
-        text.push_str("  },\n");
     }
-    text.push_str("}\n");
-    text
+    Ok(patterns)
 }
 
 /// One step of a pattern.
@@ -235,12 +206,21 @@ fn matches(glob: &[Tok], arg: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::{fs, path::Path};
 
-    fn load(data: &Path) -> (Permissions, Vec<String>) {
+    use super::*;
+    use crate::files::{self, Said};
+
+    /// What a start in the project of `file` finds.
+    fn load(file: &Path) -> (Permissions, Vec<String>) {
         let mut warnings = Vec::new();
-        let permissions = Permissions::load(data, &mut warnings);
-        (permissions, warnings)
+        let text = fs::read_to_string(file).unwrap_or_default();
+        let said = files::read(File::Project, &text, &mut warnings);
+        let said = said.unwrap_or_else(|why| {
+            warnings.push(why);
+            Said::default()
+        });
+        (Permissions::new(file.to_path_buf(), said.allowed), warnings)
     }
 
     #[test]
@@ -269,16 +249,17 @@ mod tests {
     #[test]
     fn an_always_covers_that_call_only_and_is_there_at_the_next_start() {
         let data = tempfile::tempdir().unwrap();
-        let (first, _) = load(data.path());
+        let file = data.path().join("project.lua");
+        let (first, _) = load(&file);
         // A second lazyrig in the same project.
-        let (second, _) = load(data.path());
+        let (second, _) = load(&file);
         let odd = "echo '\\*' \"]]\" \t\r\u{1}2 -- é\nls *";
         first.remember("shell", odd).unwrap();
         second.remember("shell", "make build").unwrap();
         second.remember("read_file", "./.env").unwrap();
         second.remember("shell", "make build").unwrap();
 
-        let (next, warnings) = load(data.path());
+        let (next, warnings) = load(&file);
         assert!(warnings.is_empty(), "{warnings:?}");
         for (tool, arg, want) in [
             ("shell", odd, true),
@@ -295,22 +276,28 @@ mod tests {
     #[test]
     fn a_file_with_a_mistake_is_never_overwritten() {
         let data = tempfile::tempdir().unwrap();
-        let file = data.path().join("lua").join(FILE);
-        fs::create_dir(file.parent().unwrap()).unwrap();
+        let file = data.path().join("project.lua");
         for (text, good_line_counts) in [
-            ("return { shell = { 'ls *' }", false),
-            ("shell = { 'ls *' }", false),
-            ("return { shell = { 'ls *', 7 } }", true),
-            ("return { shell = { 'ls *', 'a\\\\b' } }", true),
-            ("return { shell = { 'ls *' }, 'x' }", true),
-            ("return { shell = { 'ls *' }, ['a\\nb'] = { 7 } }", true),
+            ("permissions.allow = { shell = { 'ls *' }", false),
+            ("return { shell = { 'ls *' } }", false),
+            ("permissions.allow = { shell = { 'ls *', 7 } }", true),
+            ("permissions.allow = { shell = { 'ls *', 'a\\\\b' } }", true),
+            ("permissions.allow = { shell = { 'ls *' }, 'x' }", true),
+            (
+                "permissions = { allow = { shell = { 'ls *' } }, deny = {} }",
+                true,
+            ),
+            (
+                "permissions.allow = { shell = { 'ls *' } } limits.max_steps = 5",
+                true,
+            ),
         ] {
             fs::write(&file, text).unwrap();
-            let (permissions, warnings) = load(data.path());
+            let (permissions, warnings) = load(&file);
             let [warning] = &warnings[..] else {
                 panic!("{text}: {warnings:?}");
             };
-            assert!(warning.starts_with(FILE), "{warning}");
+            assert!(warning.starts_with("project.lua:"), "{warning}");
             assert_eq!(warning.lines().count(), 1, "{warning}");
             assert_eq!(permissions.allow("shell", "ls x"), good_line_counts);
 
@@ -319,7 +306,7 @@ mod tests {
             assert_eq!(fs::read_to_string(&file).unwrap(), text);
 
             // The user mends the file by taking the line out. The next save works and forgets nothing.
-            fs::write(&file, "return {}").unwrap();
+            fs::write(&file, "").unwrap();
             permissions.remember("shell", "true").unwrap();
             for (arg, want) in [("make", true), ("true", true), ("ls x", false)] {
                 assert_eq!(permissions.allow("shell", arg), want, "{text}: {arg}");

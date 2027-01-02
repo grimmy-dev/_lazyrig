@@ -10,26 +10,26 @@ session ended into an exit code. It is the only crate that names a concrete adap
 | `logging.rs` | the log file and the panic line |
 | `keys.rs` | `key set`: read a key, check it, save it |
 | `setup.rs` | the first start: ask for a provider, its model and its key |
-| `provider.rs` | `provider add`: a registry record into `init.lua`, then its key |
+| `provider.rs` | `provider add`: a registry record into `plugins.lua`, then its key |
 | `sessions.rs` | the project's sessions, for `-r` and `/sessions` |
 | `control.rs` | own the open session, turn frontend commands into calls on it, change to another one |
 | `mcp.rs` | `mcp key`: save a secret of an MCP server |
 | `subagents.rs` | make what a subagent works with |
 | `ask.rs` | answer what a frontend asks: sessions, usage, tasks, model, skills, MCP servers, settings |
 
-`/model` changes the model of the open session from its next turn on. The next session starts on the one in `init.lua`.
+`/model` changes the model of the open session from its next turn on. The next session starts on `defaults.model`.
 
 Each run is a new session, saved in `~/.lazyrig/data/projects/<project>/sessions.db`. A run with no message leaves
 no session.
 
 `lazyrig -r` lists the last 20 sessions of the current folder, and `lazyrig --plain -r <id>` goes on with one. Each
-run ends with that command on stderr. A resumed session runs on the model that `init.lua` has now. The model sees
+run ends with that command on stderr. A resumed session runs on the `defaults.model` of now. The model sees
 the whole talk again, but not the old tool results, so it reads a file again before it changes it.
 
 ## Run
 
 The first start asks for a provider: Gemini, or the name, URL and model of any other that speaks the OpenAI chat
-completions format. It writes them to `~/.lazyrig/config/init.lua`, then asks for the key with no echo and saves it in the
+completions format. It writes them to `~/.lazyrig/config/`, then asks for the key with no echo and saves it in the
 keyring. It asks on the terminal, so the lines of a piped script wait for the session. With no terminal it exits with 2.
 
 ```sh

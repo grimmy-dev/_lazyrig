@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, bail};
 use lazyrig_auth::{Auth, parse_key};
-use lazyrig_config::INIT_FILE;
+use lazyrig_config::PLUGINS_FILE;
 use lazyrig_core::{
     prompt::Retry,
     provider::{ProviderName, ProviderRecord},
@@ -32,7 +32,7 @@ pub(crate) async fn set(
 ) -> anyhow::Result<()> {
     let providers = boot::config(home, None)?.providers();
     let Some(provider) = providers.iter().find(|record| record.name == *name) else {
-        bail!("{name} is not declared in {INIT_FILE}");
+        bail!("{name} is not declared in {PLUGINS_FILE}");
     };
     let auth = Arc::new(Auth::new());
     let client = Client::new(Arc::clone(&auth) as _, Retry::default())?;

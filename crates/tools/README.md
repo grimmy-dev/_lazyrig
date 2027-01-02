@@ -84,7 +84,7 @@ not the talk, and a skill that it loads does not stay in the session. What it ha
 ## `fetch_url`
 
 - Every fetch asks, and the question shows the whole URL, because a URL can carry data out. "Always" covers that URL;
-  widen it by hand in `permissions.lua`, such as `https://docs.rs/*`.
+  widen it by hand in `project.lua`, such as `https://docs.rs/*`.
 - It opens `https` anywhere on the internet, and `http` only on `localhost`, `127.0.0.1` and `[::1]`. An address of your
   own network is refused, also behind a name or a redirect. So it uses no proxy.
 - It sends no cookie, no login and nothing of yours but your IP address.

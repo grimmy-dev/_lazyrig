@@ -1,17 +1,15 @@
-//! Adds a provider block to `init.lua`. The block goes at the end; no line the user wrote changes.
+//! Declares a provider in `plugins.lua`, and makes its model the default when there is none.
 
-use std::{fmt::Write, path::Path};
+use std::path::Path;
 
 use lazyrig_core::provider::{Dialect, ProviderName, ProviderRecord};
-use lazyrig_disk::write;
-use mlua::Value;
 
 use crate::{
-    ConfigError, INIT_FILE,
-    eval::{self, Power},
-    files::{self, File, Said},
-    init_path, read_init, sections,
-    settings::{self, SettingValue},
+    Config, ConfigError, Defaults, PLUGINS_FILE,
+    files::File,
+    save::{self, SaveError},
+    sections,
+    settings::SettingValue,
 };
 
 /// A provider to declare. `base_url` and `default_model` can come from the network: they are checked here.
@@ -23,21 +21,21 @@ pub struct NewProvider<'a> {
     pub dialect: Dialect,
     /// API root URL.
     pub base_url: &'a str,
-    /// Bare model id, used when the file sets no `model`.
+    /// Bare model id, used when no file sets a usable model.
     pub default_model: &'a str,
 }
 
-/// Why a provider was not added. Nothing was written.
+/// Why a provider was not added.
 #[derive(Debug, thiserror::Error)]
 pub enum AddError {
-    /// The file could not be read.
+    /// The settings could not be read.
     #[error(transparent)]
     Read(#[from] ConfigError),
-    /// The file could not be written.
+    /// A file could not be changed.
     #[error(transparent)]
-    Write(#[from] lazyrig_disk::Error),
-    /// The file has a block with this name.
-    #[error("{0} is already declared in {INIT_FILE}")]
+    Save(#[from] SaveError),
+    /// There is a provider with this name.
+    #[error("{0} is already declared in {PLUGINS_FILE}")]
     Declared(ProviderName),
     /// A field of the new provider is not usable.
     #[error("{field} {why}")]
@@ -47,24 +45,15 @@ pub enum AddError {
         /// The rule it breaks.
         why: String,
     },
-    /// The file has a lua error, or it would have one with the block added.
-    #[error("fix this first: {0}")]
-    Broken(String),
 }
 
-/// Declares `new` in `init.lua` under `home`, and sets `model` when the file has none.
-/// The new text is run before it is written, so a bad result never reaches the disk.
+/// Declares `new` in `plugins.lua` under `home`. When no usable model is set it puts the one of `new` in
+/// `lazyrig.lua`.
 ///
 /// # Errors
-/// See [`AddError`].
+/// See [`AddError`]. Nothing is written, except when the disk fails between the two files. The same call then
+/// does the rest.
 pub fn add_provider(home: &Path, new: &NewProvider<'_>) -> Result<(), AddError> {
-    let (path, text) = (init_path(home), read_init(home)?);
-    let after = with_provider(text, new)?;
-    Ok(write::atomic(&path, after.as_bytes())?)
-}
-
-/// `text` with the block of `new` at the end.
-fn with_provider(mut text: String, new: &NewProvider<'_>) -> Result<String, AddError> {
     let invalid = |field, why: &str| AddError::Invalid {
         field,
         why: why.to_owned(),
@@ -76,142 +65,102 @@ fn with_provider(mut text: String, new: &NewProvider<'_>) -> Result<String, AddE
     };
     sections::check_model_id(new.default_model).map_err(|why| invalid("default_model", &why))?;
 
-    let before = run(&text, new.name)?;
-    if before.is_declared {
-        return Err(AddError::Declared(record.name));
+    let needs_model = *Config::load(home, None)?.defaults() == Defaults::Unset;
+    let settings = File::Lazyrig.in_config(home);
+    if needs_model {
+        // A broken one stops here, before the other file changes.
+        save::read(File::Lazyrig, &settings)?;
     }
-
-    if !text.is_empty() {
-        text.push_str(if text.ends_with('\n') { "\n" } else { "\n\n" });
-    }
-    let block = format!(
-        "providers[{}] = {{\n  dialect = {},\n  base_url = {},\n}}\n",
-        lua_string(record.name.as_str()),
-        lua_string(record.dialect.name()),
-        lua_string(&record.base_url),
-    );
-    text.push_str(&block);
-    if !before.has_model {
-        let model = format!("{}/{}", record.name, new.default_model);
-        let line = format!("model = {}\n", lua_string(&model));
-        text.push_str(&line);
-    }
-
-    // The parser has the last word: the file must now say exactly what was asked.
-    let after = run(&text, new.name)?;
-    let wanted = format!("{}/{}", record.name, new.default_model);
-    let model_ok = before.has_model || after.model() == Some(&wanted);
-    if after.said.providers.contains(&record) && model_ok {
-        Ok(text)
-    } else {
-        Err(AddError::Broken(format!(
-            "{INIT_FILE} does not keep a block added at its end"
-        )))
-    }
-}
-
-/// What `init.lua` holds, as far as a new block needs it.
-struct Before {
-    said: Said,
-    /// It holds a block with that name, good or bad.
-    is_declared: bool,
-    /// It sets a model, good or bad.
-    has_model: bool,
-}
-
-impl Before {
-    fn model(&self) -> Option<&str> {
-        let model = settings::place("defaults.model");
-        let mut all = self.said.settings.iter();
-        all.find_map(|(place, value, _)| match value {
-            SettingValue::Text(text) if Some(*place) == model => Some(&**text),
-            _ => None,
-        })
-    }
-}
-
-/// Runs `text` as `init.lua`. Warnings are for `Config::load` to show.
-fn run(text: &str, name: &ProviderName) -> Result<Before, AddError> {
-    let file = File::Init;
-    eval::run(INIT_FILE, text, Power::Logic, &file.groups(), |globals| {
-        let is_set = |group: &str, name: &str| match globals.get(group)? {
-            Value::Table(table) => Ok::<_, mlua::Error>(!table.raw_get::<Value>(name)?.is_nil()),
-            _ => Ok(false),
-        };
-        Ok(Before {
-            is_declared: is_set("providers", name.as_str())?,
-            has_model: is_set("defaults", "model")? || !globals.get("model")?.is_nil(),
-            said: files::said(file, globals, &mut Vec::new())?,
-        })
-    })
-    .map_err(AddError::Broken)
-}
-
-/// `text` as a lua string literal. Lua is code, so nothing in `text` may end the string.
-pub(crate) fn lua_string(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for c in text.chars() {
-        match c {
-            '\\' | '"' => out.extend(['\\', c]),
-            // Three digits, so a digit after it is not taken in.
-            c if c.is_ascii_control() => {
-                let _ = write!(out, "\\{:03}", u32::from(c));
-            }
-            c => out.push(c),
+    save::change(File::Plugins, &File::Plugins.in_config(home), |said| {
+        match said
+            .providers
+            .iter()
+            .find(|known| known.name == record.name)
+        {
+            // An add that stopped before it set the model. This one ends it.
+            Some(known) if needs_model && *known == record => {}
+            Some(_) => return Err(AddError::Declared(record.name)),
+            None => said.providers.push(record),
         }
+        Ok(())
+    })?;
+    if needs_model {
+        let model = format!("{}/{}", new.name, new.default_model);
+        save::change::<SaveError>(File::Lazyrig, &settings, |said| {
+            said.set("defaults.model", SettingValue::Text(model.into()));
+            Ok(())
+        })?;
     }
-    out.push('"');
-    out
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
-    fn add(text: &str, base_url: &str, default_model: &str) -> Result<String, AddError> {
+    fn add(home: &Path, name: &str, base_url: &str, default_model: &str) -> Result<(), AddError> {
         let new = NewProvider {
-            name: &"my-p".parse().unwrap(),
+            name: &name.parse().unwrap(),
             dialect: Dialect::ChatCompletions,
             base_url,
             default_model,
         };
-        with_provider(text.to_owned(), &new)
+        add_provider(home, &new)
+    }
+
+    fn model(home: &Path) -> String {
+        let config = Config::load(home, None).unwrap();
+        assert!(config.warnings().is_empty(), "{:?}", config.warnings());
+        let Defaults::Ready(params) = config.defaults() else {
+            panic!("no model");
+        };
+        format!("{}/{}", params.provider, params.model)
     }
 
     #[test]
-    fn a_block_goes_at_the_end_and_a_set_model_stays() {
-        let url = "https://p.test/v1";
-        let text = add("", url, "vendor/m").unwrap();
-        assert!(text.ends_with("model = \"my-p/vendor/m\"\n"), "{text}");
+    fn the_first_provider_brings_its_model_and_the_next_one_does_not() {
+        let home = tempfile::tempdir().unwrap();
+        let (home, url) = (home.path(), "https://p.test/v1");
+        // Text from the network stays text.
+        let odd = "m\"..os.exit()..\"\\";
+        add(home, "my-p", url, odd).unwrap();
+        add(home, "other", url, "m").unwrap();
+        assert_eq!(model(home), format!("my-p/{odd}"));
 
-        let mine = "-- mine\nmodel = 'other/m'";
-        let text = add(mine, url, "m").unwrap();
-        assert!(text.starts_with(mine), "{text}");
-        assert_eq!(text.matches("model =").count(), 1, "{text}");
+        assert!(matches!(
+            add(home, "other", url, "m"),
+            Err(AddError::Declared(_))
+        ));
+        // The disk failed before the model was written.
+        fs::remove_file(File::Lazyrig.in_config(home)).unwrap();
+        add(home, "other", url, "m").unwrap();
+        assert_eq!(model(home), "other/m");
 
-        // A block that fails its checks is still the user's block.
-        for text in [&text, "providers['my-p'] = { dialect = 'typo' }"] {
-            assert!(matches!(add(text, url, "m"), Err(AddError::Declared(_))));
+        for (url, model) in [("http://p.test", "m"), (url, "m\nx = 1")] {
+            let got = add(home, "new", url, model);
+            assert!(matches!(got, Err(AddError::Invalid { .. })), "{got:?}");
         }
     }
 
     #[test]
-    fn network_text_cannot_become_lua() {
-        let text = add("", "https://p.test/\"x", "m\"..os.exit()..\"\\").unwrap();
-        let after = run(&text, &"my-p".parse().unwrap()).unwrap();
-        assert_eq!(after.model(), Some("my-p/m\"..os.exit()..\"\\"));
-
-        for (url, model) in [("http://p.test", "m"), ("https://p.test", "m\nx = 1")] {
-            assert!(matches!(add("", url, model), Err(AddError::Invalid { .. })));
-        }
-    }
-
-    #[test]
-    fn a_file_that_cannot_take_a_block_is_refused() {
-        for text in ["model = = 1", "return { model = 'a/b' }", "do return end"] {
-            let got = add(text, "https://p.test", "m");
-            assert!(matches!(got, Err(AddError::Broken(_))), "{text}: {got:?}");
+    fn a_broken_file_is_named_and_neither_one_changes() {
+        for (file, other) in [
+            (File::Plugins, File::Lazyrig),
+            (File::Lazyrig, File::Plugins),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let path = file.in_config(home.path());
+            fs::create_dir(path.parent().unwrap()).unwrap();
+            for text in ["x = = 1", "typo = 1"] {
+                fs::write(&path, text).unwrap();
+                let got = add(home.path(), "p", "https://p.test", "m").unwrap_err();
+                let want = format!("fix this first: {}:", file.name());
+                assert!(got.to_string().starts_with(&want), "{got}");
+                assert_eq!(fs::read_to_string(&path).unwrap(), text);
+                assert!(!other.in_config(home.path()).exists());
+            }
         }
     }
 }
