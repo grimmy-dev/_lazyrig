@@ -46,7 +46,9 @@ impl Tool for Args {
         work.seen.replace(&work.path, &bytes)?;
         let text = format!(
             "edited (+{} -{})\n{}",
-            change.added, change.removed, change.lines
+            change.added,
+            change.removed,
+            change::for_model(&change)
         );
         Ok(Done {
             text,

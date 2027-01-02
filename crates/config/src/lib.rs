@@ -214,6 +214,15 @@ impl Config {
         self.values.text(key)
     }
 
+    /// The number set for `key`, such as `chat.diff_preview`.
+    ///
+    /// # Panics
+    /// When `key` holds something else than a number.
+    #[must_use]
+    pub fn number(&self, key: &str) -> usize {
+        usize::try_from(self.values.number(key)).unwrap_or(usize::MAX)
+    }
+
     /// How long a web page may take.
     #[must_use]
     pub fn web_timeout(&self) -> Duration {
@@ -309,10 +318,9 @@ impl Settings for Config {
     }
 
     fn limits(&self) -> Limits {
-        let number = |key| usize::try_from(self.values.number(key)).unwrap_or(usize::MAX);
         Limits {
-            steps: number("limits.max_steps"),
-            subagents: number("limits.max_subagents"),
+            steps: self.number("limits.max_steps"),
+            subagents: self.number("limits.max_subagents"),
         }
     }
 
@@ -392,7 +400,7 @@ mod tests {
             ("limits.command_timeout", Some("10m  (10s to 2h)")),
             ("limits.idle_timeout", Some("30s  (10s to 1h)")),
             ("chat.time_format", Some("24h  (12h, 24h)")),
-            ("chat.diff_preview", None),
+            ("chat.collapse_after", None),
         ] {
             assert_eq!(row(&config, key).as_deref(), want, "{key}");
         }

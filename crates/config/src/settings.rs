@@ -88,10 +88,14 @@ pub(crate) const SETTINGS: &[Setting] = {
             "filled",
         ),
         waits("chat.block_spacing", Number(0, 3), "1"),
-        waits("chat.completed_marker", Choice(&["grey", "green"]), "grey"),
+        used(
+            "chat.completed_marker",
+            Choice(&["grey", "green"]),
+            Some("grey"),
+        ),
         waits("chat.collapse_after", Number(3, 40), "8"),
         waits("chat.output_preview", Number(3, 100), "10"),
-        waits("chat.diff_preview", Number(3, 200), "40"),
+        used("chat.diff_preview", Number(3, 200), Some("40")),
         used("chat.time_format", Choice(&["12h", "24h"]), Some("12h")),
         waits("input.copy_on_select", Switch, "on"),
         used(
@@ -110,7 +114,7 @@ pub(crate) const SETTINGS: &[Setting] = {
         used("plain.markdown", Choice(&["light", "raw"]), Some("light")),
         used(
             "plain.tool_activity",
-            Choice(&["off", "calls"]),
+            Choice(&["off", "steps", "calls"]),
             Some("off"),
         ),
         used("plain.live_status", Switch, Some("on")),

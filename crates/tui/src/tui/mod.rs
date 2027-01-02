@@ -1,5 +1,6 @@
 //! The full-screen chat. [`Model`] holds all it shows, [`view`] paints it, and [`run`] feeds it keys and events.
 
+mod change;
 mod input;
 mod model;
 mod talk;
@@ -67,6 +68,10 @@ pub struct Options {
     pub cursor: Cursor,
     /// Let the cursor blink.
     pub blinks: bool,
+    /// Give work that is done a green dot.
+    pub is_done_green: bool,
+    /// Most lines of a change that show.
+    pub change_max: usize,
 }
 
 /// How a full-screen session ended.
@@ -98,11 +103,18 @@ pub async fn run(
     // Before the screen changes: from then on a signal must give it back.
     let mut interrupts = Interrupts::new();
     let depth = Depth::of_terminal();
-    let theme = Theme::new(depth);
+    let theme = Theme::new(depth, options.is_done_green);
     let mut screen = Screen::enter(&options, depth)?;
     let mut keys = EventStream::new();
 
-    let mut model = Model::new(options.folder, options.hours, options.header);
+    let Options {
+        folder,
+        hours,
+        change_max,
+        header,
+        ..
+    } = options;
+    let mut model = Model::new(folder, hours, change_max, header);
     for warning in &options.warnings {
         model.warn(warning);
     }

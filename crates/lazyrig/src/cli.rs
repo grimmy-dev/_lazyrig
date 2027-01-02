@@ -21,7 +21,7 @@ pub(crate) struct Cli {
     #[arg(short, long, requires = "plain")]
     pub usage: bool,
 
-    /// Show a line for each tool call.
+    /// Show what the tools did, one line for each step.
     #[arg(short, long, requires = "plain")]
     pub verbose: bool,
 

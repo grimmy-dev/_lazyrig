@@ -4,7 +4,7 @@ mod fakes;
 
 use lazyrig_agent::Agent;
 use lazyrig_core::{
-    event::{Answer, ApprovalRequest, Cut, Event, EventKind, Failure},
+    event::{Answer, ApprovalRequest, CallEnd, Cut, Event, EventKind, Failure},
     prompt::{Frame, StopReason, ToolCall, UsageDelta},
     scope::Scope,
     status::Status,
@@ -258,7 +258,7 @@ async fn a_no_ends_the_turn_after_the_other_calls_of_its_step() {
         while end.is_none() {
             match events.recv().await.unwrap().kind {
                 EventKind::Approval(_) => agent.answer(*left.next().unwrap()),
-                EventKind::Tool(tool) => done.push(tool.failed),
+                EventKind::Tool(tool) => done.push(tool.end),
                 EventKind::TurnEnd { status, cut, .. } => end = Some((status, cut)),
                 _ => {}
             }
@@ -267,8 +267,9 @@ async fn a_no_ends_the_turn_after_the_other_calls_of_its_step() {
         let case = format!("{tools:?} {answers:?}");
         assert_eq!(left.next(), None, "not asked: {case}");
         assert_eq!(done.len(), tools.len(), "{case}");
+        assert!(!done.contains(&CallEnd::Failed), "{case}");
         assert_eq!(
-            done.iter().filter(|&&failed| !failed).count(),
+            done.iter().filter(|end| **end == CallEnd::Done).count(),
             ran,
             "{case}"
         );
@@ -323,16 +324,20 @@ async fn a_background_job_reports_its_end_and_can_be_stopped() {
 
     agent.send("two".to_owned()).unwrap();
     let kinds = turn(&mut events).await;
-    let failed: Vec<_> = kinds
+    let ends: Vec<_> = kinds
         .iter()
         .filter_map(|kind| match kind {
-            EventKind::Tool(tool) => Some((&*tool.name, tool.failed)),
+            EventKind::Tool(tool) => Some((&*tool.name, tool.end)),
             _ => None,
         })
         .collect();
     assert_eq!(
-        failed,
-        [("serve", false), ("stop_task", true), ("stop_task", false)]
+        ends,
+        [
+            ("serve", CallEnd::Done),
+            ("stop_task", CallEnd::Failed),
+            ("stop_task", CallEnd::Done)
+        ]
     );
     assert!(agent.running().is_empty());
     // The one who stopped it knows, so its end is no news.
@@ -478,16 +483,17 @@ async fn only_a_few_subagents_run_and_the_user_can_stop_one() {
     );
     let agent = Agent::start_session(rig, setup, &CancellationToken::new());
     agent.send("go".to_owned()).unwrap();
-    let mut failed = Vec::new();
+    let mut ends = Vec::new();
     loop {
         let event = events.recv().await.unwrap();
         match event.kind {
-            EventKind::Tool(tool) if event.scope == Scope::Session => failed.push(tool.failed),
+            EventKind::Tool(tool) if event.scope == Scope::Session => ends.push(tool.end),
             EventKind::TurnEnd { .. } if event.scope == Scope::Session => break,
             _ => {}
         }
     }
-    assert_eq!(failed, [false, false, false, false, true]);
+    let done = CallEnd::Done;
+    assert_eq!(ends, [done, done, done, done, CallEnd::Failed]);
 
     let first = agent.running()[0].id;
     assert!(agent.stop_task(first));
@@ -655,7 +661,7 @@ async fn a_call_that_a_rule_forbids_does_not_run_and_asks_nobody() {
     assert!(
         kinds
             .iter()
-            .any(|k| matches!(k, EventKind::Tool(tool) if tool.failed))
+            .any(|k| matches!(k, EventKind::Tool(tool) if tool.end == CallEnd::Forbidden))
     );
     let got = named.lock().unwrap()[0].clone();
     assert!(got.contains("error: a rule of the user forbids"), "{got}");
@@ -674,7 +680,7 @@ async fn an_always_is_asked_once_and_a_failed_save_is_shown() {
     let kinds = turn(&mut events).await;
     let ran = kinds
         .iter()
-        .filter(|kind| matches!(kind, EventKind::Tool(tool) if !tool.failed));
+        .filter(|kind| matches!(kind, EventKind::Tool(tool) if tool.end == CallEnd::Done));
     assert_eq!(ran.count(), 2);
     let count = |is: fn(&EventKind) -> bool| kinds.iter().filter(|kind| is(kind)).count();
     assert_eq!(count(|kind| matches!(kind, EventKind::Approval(_))), 0);

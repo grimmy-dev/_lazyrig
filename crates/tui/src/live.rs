@@ -1,5 +1,4 @@
-//! What a tool does, in words, and the one line that says what runs now. That line changes in place and leaves
-//! nothing behind.
+//! The one line that says what runs now. It changes in place and leaves nothing behind.
 
 use std::{
     io::Write,
@@ -13,25 +12,6 @@ pub(crate) const WORKING: &str = "Working";
 /// Time between two pictures.
 pub(crate) const TICK: Duration = Duration::from_millis(120);
 pub(crate) const PICTURES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-
-/// What a tool does: as a question, while it runs and when it is done. `None` for one with no word of its own, such
-/// as a tool that only keeps the plan.
-pub(crate) fn words(tool: &str) -> Option<[&'static str; 3]> {
-    Some(match tool {
-        "shell" => ["Run", "Running", "Ran"],
-        "read_file" => ["Read", "Reading", "Read"],
-        "list_dir" => ["List", "Listing", "Listed"],
-        "search_files" => ["Search", "Searching", "Searched"],
-        "edit_file" => ["Edit", "Editing", "Edited"],
-        "write_file" => ["Write", "Writing", "Wrote"],
-        "delete" => ["Delete", "Deleting", "Deleted"],
-        "fetch_url" => ["Fetch", "Fetching", "Fetched"],
-        "call_mcp_tool" => ["Call", "Calling", "Called"],
-        "load_skill" => ["Load", "Loading", "Loaded"],
-        "save_memory" => ["Remember", "Remembering", "Remembered"],
-        _ => return None,
-    })
-}
 
 /// The line, and what it says.
 pub(crate) struct Live {

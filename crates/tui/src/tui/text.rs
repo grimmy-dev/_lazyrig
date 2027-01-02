@@ -33,6 +33,22 @@ pub(super) fn width(line: &str) -> usize {
     columns
 }
 
+/// `text` in at most `columns` columns, with a `…` when its end is missing.
+pub(super) fn cut(text: &str, columns: usize) -> Cow<'_, str> {
+    if width(text) <= columns {
+        return text.into();
+    }
+    let (mut end, mut used) = (0, 0);
+    each(text, |at, letter, letter_width| {
+        used += letter_width;
+        if used < columns {
+            end = at + letter.len();
+        }
+    });
+    let mark = if columns == 0 { "" } else { "…" };
+    format!("{}{mark}", &text[..end]).into()
+}
+
 /// Gives each letter of `line`, as the user sees letters: where it starts, its text and its columns. A control
 /// character has no columns, because it is never drawn.
 pub(super) fn each(line: &str, mut take: impl FnMut(usize, &str, usize)) {
@@ -102,6 +118,20 @@ pub(super) fn wrap(line: &str, at: usize, width: usize, rows: &mut Vec<Range<usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_that_is_cut_says_so() {
+        for (text, columns, want) in [
+            ("abc", 3, "abc"),
+            ("abcd", 3, "ab…"),
+            ("日本語", 4, "日…"),
+            ("日本語", 5, "日本…"),
+            ("abc", 1, "…"),
+            ("abc", 0, ""),
+        ] {
+            assert_eq!(cut(text, columns), want, "{text} in {columns}");
+        }
+    }
 
     #[test]
     fn a_row_ends_between_words_when_it_can() {

@@ -1,8 +1,10 @@
 //! Paints the [`Model`]. From the top: the conversation, what runs, the input or a question, the status line, and the
 //! line with the keys and the clock. The places are those of the mock.
 
-use lazyrig_core::event::ApprovalRequest;
-use lazyrig_core::scope::Scope;
+use lazyrig_core::{
+    event::{ApprovalRequest, CallEnd},
+    scope::Scope,
+};
 use ratatui::{
     buffer::Buffer,
     layout::{Position, Rect},
@@ -10,14 +12,16 @@ use ratatui::{
 };
 
 use crate::{
-    live::{PICTURES, whole, words},
+    calls::words,
+    live::{PICTURES, whole},
     panels::short,
 };
 
 use super::{
+    change::{ChangeRow, Sign, add_rows},
     model::{Model, Now, Question, Turn},
-    talk::{Kind, Row},
-    text::{drawn, rows, width},
+    talk::{Content, Kind, Row, State},
+    text::{cut, drawn, rows, width},
     theme::Theme,
 };
 
@@ -60,11 +64,18 @@ pub(super) fn draw(
     }
 
     let (top, cursor) = pen.input(model, status);
-    let activity = top - 1 - if model.turn.is_some() { air } else { 0 };
+    let has_more = model.turn.is_some() || model.plan().is_some();
+    let activity = top - 1 - if has_more { air } else { 0 };
     if let Some(turn) = &model.turn {
         pen.activity(turn, now, activity);
     }
-    pen.talk(model, now, activity);
+    let mut end = activity;
+    if let Some((done, next)) = model.plan() {
+        let y = activity - 1 - air;
+        pen.plan(&done, next, y);
+        end = y - air;
+    }
+    pen.talk(model, now, end);
     pen.notice(model, activity);
     pen.last_line(model, now, area.height - 1);
     Some(cursor)
@@ -221,6 +232,14 @@ impl Pen<'_> {
         (top, Position::new(x + column, top + 1 + count(row)))
     }
 
+    /// How far the plan is, and what comes next.
+    fn plan(&mut self, done: &str, next: &str, y: u16) {
+        let (muted, text) = (self.theme.muted, self.theme.text);
+        let x = self.put_all(SIDE + 2, y, &[(done, muted), (" · ", muted)]);
+        let next = cut(next, usize::from(self.right() - SIDE - x));
+        self.put(x, y, &next, text);
+    }
+
     /// What the turn does, for how long, and how to stop it.
     fn activity(&mut self, turn: &Turn, now: &Now, y: u16) {
         let Theme {
@@ -281,12 +300,16 @@ impl Pen<'_> {
         for (y, row) in model.talk.view() {
             let y = 1 + count(y);
             let x = SIDE + count(row.kind.indent());
+            let is_running = row.state == State::Running
+                || row.kind == Kind::Answer && row.is_last && ran.is_some();
             let (lead, lead_color) = match row.kind {
-                Kind::Answer if row.is_last && ran.is_some() => {
+                Kind::Answer | Kind::Work if is_running => {
                     (if is_lit { "●" } else { " " }, self.theme.primary)
                 }
-                Kind::Answer | Kind::Work => ("●", self.theme.muted),
-                Kind::Failed => ("●", self.theme.red),
+                Kind::Answer | Kind::Work | Kind::Failed => match row.state {
+                    State::Failed => ("●", self.theme.red),
+                    _ => ("●", self.theme.done),
+                },
                 Kind::Stopped => ("  ⎿", self.theme.faint),
                 _ => ("", self.theme.text),
             };
@@ -302,30 +325,84 @@ impl Pen<'_> {
 
     fn row(&mut self, x: u16, y: u16, row: &Row<'_>) {
         let theme = self.theme;
+        let room = usize::from(self.right() - SIDE - x);
+        match &row.content {
+            Content::Text { text, is_line } => self.text(x, y, row, text, *is_line),
+            Content::Calls(line) => {
+                let problems = line.problems.iter().map(|(_, text)| width(text));
+                let room = room.saturating_sub(problems.sum::<usize>() + width(line.verb) + 1);
+                let what = cut(&line.what, room);
+                let what = [(" ", theme.muted), (&*what, theme.muted)];
+                let x = self.put(x, y, line.verb, theme.text);
+                let mut x = self.put_all(x, y, &what);
+                for (end, text) in &line.problems {
+                    let color = match end {
+                        CallEnd::Failed => theme.red,
+                        _ => theme.yellow,
+                    };
+                    x = self.put(x, y, text, color);
+                }
+            }
+            Content::Head(head) => {
+                let added = format!(" +{}", head.added);
+                let removed = format!(" −{}", head.removed);
+                let rest = [head.verb, " ", &head.changes, &added, &removed];
+                let rest = rest.map(width).iter().sum();
+                let path = cut(head.path, room.saturating_sub(rest));
+                let pieces = [
+                    (head.verb, theme.text),
+                    (" ", theme.text),
+                    (&*path, theme.text),
+                    (&*head.changes, theme.text),
+                    (&*added, theme.green),
+                    (&*removed, theme.red),
+                ];
+                self.put_all(x, y, &pieces);
+            }
+            Content::Change(change) => {
+                // It has its own space in front.
+                let (color, ground) = self.colors_of(change.sign, theme.ground);
+                self.change_row(change, y, color, ground);
+            }
+        }
+    }
+
+    /// The color of a row of a change, and the one under it.
+    fn colors_of(&self, sign: Sign, ground: Color) -> (Color, Color) {
+        let theme = self.theme;
+        match sign {
+            Sign::Added => (theme.green, theme.added_ground),
+            Sign::Removed => (theme.red, theme.removed_ground),
+            Sign::Same => (theme.muted, ground),
+            Sign::Between | Sign::Left => (theme.faint, ground),
+        }
+    }
+
+    fn change_row(&mut self, row: &ChangeRow, y: u16, color: Color, ground: Color) {
+        self.fill(SIDE + 2, y, count(self.columns()) - 2, 1, ground);
+        let x = self.put(SIDE, y, &row.lead, self.theme.faint);
+        self.put(x, y, &row.text, color);
+    }
+
+    fn text(&mut self, x: u16, y: u16, row: &Row<'_>, text: &str, is_line: bool) {
+        let theme = self.theme;
         let color = match row.kind {
             Kind::Done => theme.muted,
             Kind::Warning | Kind::Stopped => theme.yellow,
             Kind::Failed => theme.red,
             Kind::Told if row.is_first => theme.soft,
-            Kind::Told | Kind::User | Kind::Answer => theme.text,
-            // The first word says what it is, the rest is detail.
-            Kind::Header | Kind::Work => {
-                let word = if row.is_line {
-                    row.text.find(' ')
-                } else {
-                    Some(0)
-                };
-                let (word, rest) = row.text.split_at(word.unwrap_or(row.text.len()));
-                let style = match row.kind {
-                    Kind::Header => Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
-                    _ => Style::new().fg(theme.text),
-                };
-                let x = self.put(x, y, word, style);
+            Kind::Told | Kind::User | Kind::Answer | Kind::Work => theme.text,
+            Kind::Header => {
+                // The name, then the detail.
+                let name = if is_line { text.find(' ') } else { Some(0) };
+                let (name, rest) = text.split_at(name.unwrap_or(text.len()));
+                let style = Style::new().fg(theme.bright).add_modifier(Modifier::BOLD);
+                let x = self.put(x, y, name, style);
                 self.put(x, y, rest, theme.muted);
                 return;
             }
         };
-        self.put(x, y, row.text, color);
+        self.put(x, y, text, color);
     }
 
     /// A question, right above `bottom`. Gives its first row. All of it can be read: what does not fit scrolls.
@@ -388,7 +465,7 @@ impl Pen<'_> {
     /// The first line of a question, and whether it has room for what the call works on.
     fn title(&self, request: &ApprovalRequest, scope: Scope) -> (Vec<(String, Style)>, bool) {
         let theme = self.theme;
-        let what = words(&request.tool).map_or(&*request.tool, |[ask, ..]| ask);
+        let what = words(&request.tool).map_or(&*request.tool, |words| words.ask);
         let strong = Style::new().fg(theme.yellow).add_modifier(Modifier::BOLD);
         let mut after = Vec::new();
         if let Some(change) = &request.change {
@@ -431,14 +508,24 @@ impl Pen<'_> {
             if !in_title {
                 self.wrap(&mut body, "", "", theme.text, theme.surface);
             }
-            for line in change.lines.lines() {
-                let (number, line) = numbered(line);
-                let (color, ground) = match line.chars().next() {
-                    Some('+') => (theme.green, theme.added_ground),
-                    Some('-') => (theme.red, theme.removed_ground),
-                    _ => (theme.muted, theme.surface),
-                };
-                self.wrap(&mut body, &format!("  {number}"), line, color, ground);
+            let mut rows = Vec::new();
+            add_rows(&change.lines, self.columns(), &mut rows);
+            body.extend(rows.into_iter().map(
+                |ChangeRow {
+                     sign, lead, text, ..
+                 }| {
+                    let (color, ground) = self.colors_of(sign, theme.surface);
+                    BodyRow {
+                        lead,
+                        text,
+                        color,
+                        ground,
+                    }
+                },
+            ));
+            if change.left > 0 {
+                let text = format!("{} that lazyrig does not show", more(change.left));
+                self.wrap(&mut body, "  ⎿ ", &text, theme.yellow, theme.surface);
             }
         }
         body
@@ -473,15 +560,6 @@ struct BodyRow {
     ground: Color,
 }
 
-/// Splits a line of a [`FileChange`](lazyrig_core::event::FileChange) behind its number.
-fn numbered(line: &str) -> (&str, &str) {
-    let start = line.len() - line.trim_start().len();
-    let digits = line[start..].bytes().take_while(u8::is_ascii_digit).count();
-    // A line with no number says what is left out.
-    let end = if digits == 0 { 0 } else { start + digits + 1 };
-    line.split_at_checked(end).unwrap_or((line, ""))
-}
-
 /// `1.2K`, and `48K` with no zero behind it.
 fn tokens(count: u64) -> String {
     short(count).replace(".0", "")
@@ -507,13 +585,15 @@ mod tests {
     use std::time::Instant;
 
     use lazyrig_core::{
-        event::{EventKind, FileChange},
+        event::{CallEnd, EventKind, FileChange, ToolDone, ToolRun},
+        ledger::TodoItem,
         provider::Effort,
         status::Status,
     };
 
     use super::*;
     use crate::{
+        calls::tests::ended,
         protocol::ModelInfo,
         tui::{
             model::{
@@ -527,7 +607,7 @@ mod tests {
     /// The screen as text, with no spaces at the end of a row.
     fn screen(model: &mut Model, now: &Now, (width, height): (u16, u16)) -> Vec<String> {
         let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
-        draw(&mut buf, model, &Theme::new(Depth::Full), now);
+        draw(&mut buf, model, &Theme::new(Depth::Full, false), now);
         let row = |y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>();
         let rows = (0..height).map(|y| row(y).trim_end().to_owned());
         rows.collect()
@@ -606,6 +686,60 @@ mod tests {
     }
 
     #[test]
+    fn a_change_and_the_plan_stand_where_the_mock_has_them() {
+        let start = Instant::now();
+        let now = later(start, 0);
+        let mut model = ready();
+        type_in(&mut model, "Fix it", &now);
+        model.press(Press::Enter, &now);
+        let run = ToolRun {
+            name: "shell".into(),
+            label: "cargo test -p parser --all-features --no-fail-fast".into(),
+        };
+        let edit = ToolDone {
+            change: Some(FileChange {
+                added: 1,
+                removed: 1,
+                lines: "  12 - old\n  12 + new\n".into(),
+                left: 0,
+            }),
+            ..ended("edit_file", "src/parser.rs", CallEnd::Done)
+        };
+        let step = |text: &str, done| TodoItem {
+            text: text.into(),
+            done,
+        };
+        let steps = [step("Find it", true), step("Run the parser tests", false)];
+        for kind in [
+            EventKind::Tool(Box::new(edit)),
+            EventKind::ToolStart(Box::new(run)),
+            EventKind::Todo(steps.into()),
+        ] {
+            model.event(of_session(kind), &now);
+        }
+        let got = screen(&mut model, &now, (44, 32));
+        let want = [
+            "  ● Edited src/parser.rs +1 −1",
+            "      12 - old",
+            "      12 + new",
+            "",
+            "  ● Running cargo test -p parser --all-fe…",
+        ];
+        assert_eq!(got[5..10], want);
+        let want = [
+            "",
+            "",
+            "    plan 1/2 · Run the parser tests",
+            "",
+            "  ⠋ Pondering 0s · ↓0 · esc stops",
+            "",
+        ];
+        assert_eq!(got[20..26], want);
+        // All parts fit on the smallest screen too.
+        screen(&mut model, &now, MIN);
+    }
+
+    #[test]
     fn all_of_a_question_can_be_read_on_any_screen() {
         let start = Instant::now();
         let now = later(start, 0);
@@ -616,6 +750,7 @@ mod tests {
             added: 1,
             removed: 1,
             lines: "   1 - old\n   1 + new\n".into(),
+            left: 7,
         };
         for size in [(40, 17), (80, 24), (120, 32), (160, 44)] {
             let mut model = ready();
@@ -640,6 +775,7 @@ mod tests {
                 "deletes files",
                 "1 - old",
                 "1 + new",
+                "7 more lines that",
                 "y  Yes",
                 "pgdn",
             ] {

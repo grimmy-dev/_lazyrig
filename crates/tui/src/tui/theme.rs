@@ -66,10 +66,13 @@ pub(super) struct Theme {
     pub(super) yellow: Color,
     /// Failed, removed.
     pub(super) red: Color,
+    /// The dot of work that is done.
+    pub(super) done: Color,
 }
 
 impl Theme {
-    pub(super) fn new(depth: Depth) -> Self {
+    /// `is_done_green` says whether work that is done has a green dot, or a quiet one.
+    pub(super) fn new(depth: Depth, is_done_green: bool) -> Self {
         let color = |rgb| depth.color(rgb);
         Self {
             ground: color(0x10_16_1e),
@@ -87,6 +90,11 @@ impl Theme {
             green: color(0x7d_a4_90),
             yellow: color(0xc5_b1_79),
             red: color(0xd0_80_95),
+            done: color(if is_done_green {
+                0x7d_a4_90
+            } else {
+                0x99_9a_9b
+            }),
         }
     }
 

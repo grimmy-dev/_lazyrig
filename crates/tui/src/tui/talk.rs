@@ -2,7 +2,14 @@
 
 use std::ops::Range;
 
-use super::text::wrap;
+use lazyrig_core::event::{FileChange, ToolDone, ToolRun};
+
+use crate::calls::{Calls, Line};
+
+use super::{
+    change::{Change, ChangeRow, Head},
+    text::wrap,
+};
 
 /// Rows that stay in view when the user goes a page up or down.
 const OVERLAP: usize = 2;
@@ -16,7 +23,7 @@ pub(super) enum Kind {
     User,
     /// Text of the model.
     Answer,
-    /// Tool calls that ended, one on each line.
+    /// Tool calls, or the change of a file.
     Work,
     /// What lazyrig says: first what it is about, then the rows.
     Told,
@@ -53,79 +60,172 @@ impl Kind {
     }
 }
 
-/// One block. It keeps its rows, and after new text only its last line is read again.
+/// One block.
 struct Block {
     kind: Kind,
-    text: String,
+    body: Body,
+    /// Rows without the empty ones at the end.
+    height: usize,
+}
+
+enum Body {
+    Text(Text),
+    Calls(Calls, Vec<Line>),
+    Change(Change),
+}
+
+impl Block {
+    fn new(kind: Kind, body: Body) -> Self {
+        let height = 0;
+        Self { kind, body, height }
+    }
+
+    /// Makes the rows for a screen of `width` columns.
+    fn fit(&mut self, width: usize) {
+        self.height = match &mut self.body {
+            Body::Text(text) => {
+                text.fit(width.saturating_sub(self.kind.indent() + self.kind.margin()))
+            }
+            Body::Calls(_, lines) => lines.len(),
+            Body::Change(change) => {
+                change.fit(width);
+                1 + change.rows().len()
+            }
+        };
+    }
+
+    fn content(&self, row: usize) -> Content<'_> {
+        match &self.body {
+            Body::Text(text) => text.content(row),
+            Body::Calls(_, lines) => Content::Calls(&lines[row]),
+            Body::Change(change) => match row.checked_sub(1) {
+                None => Content::Head(change.head()),
+                Some(row) => Content::Change(&change.rows()[row]),
+            },
+        }
+    }
+
+    /// What stands in `row`, in a number that is the same for every width.
+    fn mark(&self, row: usize) -> usize {
+        match &self.body {
+            Body::Text(text) => text.rows[row].start,
+            Body::Calls(..) => row,
+            Body::Change(change) => change.line_at(row),
+        }
+    }
+
+    /// The row that holds `mark`.
+    fn row_of(&self, mark: usize) -> usize {
+        let row = match &self.body {
+            Body::Text(text) => {
+                let after = text.rows.partition_point(|row| row.start <= mark);
+                after.saturating_sub(1)
+            }
+            Body::Calls(..) => mark,
+            Body::Change(change) => change.row_of(mark),
+        };
+        row.min(self.height - 1)
+    }
+
+    fn state(&self) -> State {
+        match &self.body {
+            Body::Calls(calls, _) if calls.is_running() => State::Running,
+            Body::Calls(calls, _) if calls.has_only_failed() => State::Failed,
+            _ if self.kind == Kind::Failed => State::Failed,
+            _ => State::Done,
+        }
+    }
+}
+
+/// A text. It keeps its rows, and after new text only its last line is read again.
+struct Text {
+    whole: String,
     rows: Vec<Range<usize>>,
     /// The width and the text length that `rows` are for.
     made_for: (usize, usize),
     /// Where the last line starts, and how many rows stand before it.
     last_line: (usize, usize),
-    /// Rows without the empty ones at the end.
-    height: usize,
 }
 
-impl Block {
-    fn new(kind: Kind, text: String) -> Self {
+impl Text {
+    fn new(whole: String) -> Self {
         Self {
-            kind,
-            text,
+            whole,
             rows: Vec::new(),
             made_for: (0, 0),
             last_line: (0, 0),
-            height: 0,
         }
     }
 
-    /// Makes the rows for a screen of `width` columns.
-    fn fit(&mut self, width: usize) {
-        let made_for = (width, self.text.len());
-        if self.made_for == made_for {
-            return;
+    /// Makes the rows and gives their number, without the empty ones at the end.
+    fn fit(&mut self, columns: usize) -> usize {
+        let made_for = (columns, self.whole.len());
+        if self.made_for != made_for {
+            if self.made_for.0 != columns {
+                self.last_line = (0, 0);
+            }
+            self.made_for = made_for;
+            let (mut at, before) = self.last_line;
+            self.rows.truncate(before);
+            for line in self.whole[at..].split('\n') {
+                self.last_line = (at, self.rows.len());
+                wrap(line, at, columns, &mut self.rows);
+                at += line.len() + 1;
+            }
         }
-        if self.made_for.0 != width {
-            self.last_line = (0, 0);
-        }
-        self.made_for = made_for;
-        let columns = width.saturating_sub(self.kind.indent() + self.kind.margin());
-        let (mut at, before) = self.last_line;
-        self.rows.truncate(before);
-        for line in self.text[at..].split('\n') {
-            self.last_line = (at, self.rows.len());
-            wrap(line, at, columns, &mut self.rows);
-            at += line.len() + 1;
-        }
-        let has_text = |row: &Range<usize>| !self.text[row.clone()].trim().is_empty();
-        self.height = self.rows.iter().rposition(has_text).map_or(0, |at| at + 1);
+        let has_text = |row: &Range<usize>| !self.whole[row.clone()].trim().is_empty();
+        self.rows.iter().rposition(has_text).map_or(0, |at| at + 1)
     }
 
-    /// The row that holds the character at `byte`.
-    fn row_of(&self, byte: usize) -> usize {
-        let after = self.rows[..self.height].partition_point(|row| row.start <= byte);
-        after.saturating_sub(1)
+    fn content(&self, row: usize) -> Content<'_> {
+        let row = self.rows[row].clone();
+        let is_line = row.start == 0 || self.whole.as_bytes()[row.start - 1] == b'\n';
+        let text = &self.whole[row];
+        Content::Text { text, is_line }
     }
+}
+
+/// How the work of a block goes. Its dot shows that.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum State {
+    Running,
+    Done,
+    Failed,
+}
+
+/// What stands in one row.
+#[derive(PartialEq, Eq, Debug)]
+pub(super) enum Content<'a> {
+    Text {
+        text: &'a str,
+        /// It starts a line of the text, and does not go on with one.
+        is_line: bool,
+    },
+    Calls(&'a Line),
+    /// The first row of a change.
+    Head(Head<'a>),
+    Change(&'a ChangeRow),
 }
 
 /// One row on the screen.
 #[derive(PartialEq, Eq, Debug)]
 pub(super) struct Row<'a> {
     pub(super) kind: Kind,
+    pub(super) state: State,
     /// It is the first one of its block.
     pub(super) is_first: bool,
-    /// It starts a line of the text, and does not go on with one.
-    pub(super) is_line: bool,
     /// It is in the last block of the conversation.
     pub(super) is_last: bool,
-    pub(super) text: &'a str,
+    pub(super) content: Content<'a>,
 }
 
 /// The conversation of one session.
-#[derive(Default)]
 pub(super) struct Talk {
     blocks: Vec<Block>,
     /// The next text of the model starts a block of its own.
     is_step_over: bool,
+    /// Most lines of a change that show.
+    change_max: usize,
     /// The first row in view. `None` follows the end.
     top: Option<usize>,
     /// Columns and rows of the view, and all rows, as last made.
@@ -135,38 +235,125 @@ pub(super) struct Talk {
 }
 
 impl Talk {
-    /// Adds a block. `text` is clean.
-    pub(super) fn push(&mut self, kind: Kind, text: String) {
-        self.blocks.push(Block::new(kind, text));
-    }
-
-    /// Adds the next piece of the answer.
-    pub(super) fn answer(&mut self, text: &str) {
-        match self.blocks.last_mut() {
-            Some(block) if block.kind == Kind::Answer && !self.is_step_over => {
-                block.text.push_str(text);
-            }
-            // Nothing stands above the first word.
-            _ => match text.trim_start_matches('\n') {
-                "" => {}
-                text => {
-                    self.push(Kind::Answer, text.to_owned());
-                    self.is_step_over = false;
-                }
-            },
+    /// An empty one. Of a change it shows at most `change_max` lines.
+    pub(super) fn new(change_max: usize) -> Self {
+        Self {
+            blocks: Vec::new(),
+            is_step_over: false,
+            change_max,
+            top: None,
+            width: 0,
+            page: 0,
+            all: 0,
         }
     }
 
-    /// The model did something after its last text, also when nothing shows it.
-    pub(super) fn end_step(&mut self) {
-        self.is_step_over = true;
+    /// Takes all blocks away.
+    pub(super) fn clear(&mut self) {
+        *self = Self::new(self.change_max);
     }
 
-    /// Adds a tool call that ended. Those with no text between them are one block.
-    pub(super) fn work(&mut self, line: &str) {
-        match self.blocks.last_mut() {
-            Some(block) if block.kind == Kind::Work => block.text.extend(["\n", line]),
-            _ => self.push(Kind::Work, line.to_owned()),
+    /// Adds a block. `text` is clean.
+    pub(super) fn push(&mut self, kind: Kind, text: String) {
+        let body = Body::Text(Text::new(text));
+        self.blocks.push(Block::new(kind, body));
+    }
+
+    /// Adds the next piece of the answer.
+    pub(super) fn answer(&mut self, piece: &str) {
+        if let Some(Block {
+            kind: Kind::Answer,
+            body: Body::Text(text),
+            ..
+        }) = self.blocks.last_mut()
+            && !self.is_step_over
+        {
+            text.whole.push_str(piece);
+            return;
+        }
+        // Nothing stands above the first word.
+        let piece = piece.trim_start_matches('\n');
+        if !piece.is_empty() {
+            self.push(Kind::Answer, piece.to_owned());
+            self.is_step_over = false;
+        }
+    }
+
+    /// A tool call starts to run.
+    pub(super) fn start_call(&mut self, call: &ToolRun) {
+        self.is_step_over = true;
+        self.in_calls(|calls| calls.start(&call.name, &call.label));
+    }
+
+    /// A tool call ended. One that changed a file shows its lines.
+    pub(super) fn end_call(&mut self, call: &mut ToolDone) {
+        self.is_step_over = true;
+        let has_started = self.end_started(call);
+        if let Some(change) = call.change.take() {
+            self.change(call, change);
+        } else if !has_started {
+            self.in_calls(|calls| calls.add_ended(call));
+        }
+    }
+
+    /// Nothing runs any more.
+    pub(super) fn stop_calls(&mut self) {
+        for block in &mut self.blocks {
+            if let Body::Calls(calls, lines) = &mut block.body
+                && calls.is_running()
+            {
+                calls.stop();
+                *lines = calls.lines().collect();
+            }
+        }
+    }
+
+    /// Ends the call where it started. False when no start told of it.
+    fn end_started(&mut self, call: &ToolDone) -> bool {
+        let mut blocks = self.blocks.iter_mut().enumerate().rev();
+        let found = blocks.find_map(|(at, block)| match &mut block.body {
+            Body::Calls(calls, lines) => Some((at, calls, lines)),
+            _ => None,
+        });
+        let Some((at, calls, lines)) = found else {
+            return false;
+        };
+        let has_started = calls.end_started(call);
+        *lines = calls.lines().collect();
+        if calls.is_empty() {
+            self.blocks.remove(at);
+        }
+        has_started
+    }
+
+    /// Changes the block of calls at the end, or a new one.
+    fn in_calls(&mut self, act: impl FnOnce(&mut Calls)) {
+        if let Some(Block {
+            body: Body::Calls(calls, lines),
+            ..
+        }) = self.blocks.last_mut()
+        {
+            act(calls);
+            *lines = calls.lines().collect();
+            return;
+        }
+        let mut calls = Calls::default();
+        act(&mut calls);
+        if !calls.is_empty() {
+            let lines = calls.lines().collect();
+            let body = Body::Calls(calls, lines);
+            self.blocks.push(Block::new(Kind::Work, body));
+        }
+    }
+
+    /// Adds a change to the block of its file, when that is the last one.
+    fn change(&mut self, call: &ToolDone, change: FileChange) {
+        match self.blocks.last_mut().map(|block| &mut block.body) {
+            Some(Body::Change(last)) if last.is_of(&call.label) => last.add(change),
+            _ => {
+                let body = Body::Change(Change::new(call, change, self.change_max));
+                self.blocks.push(Block::new(Kind::Work, body));
+            }
         }
     }
 
@@ -200,9 +387,9 @@ impl Talk {
             .placed()
             .last()
             .map_or(0, |(at, block)| at + block.height);
-        if let Some(Some((index, byte))) = reads {
+        if let Some(Some((index, mark))) = reads {
             let block = self.placed().nth(index);
-            let top = block.map(|(at, block)| at + block.row_of(byte));
+            let top = block.map(|(at, block)| at + block.row_of(mark));
             self.top = top;
         }
         if self.top.is_some_and(|top| top >= self.end()) {
@@ -232,14 +419,12 @@ impl Talk {
                 .is_some_and(|b| std::ptr::eq(b, block));
             let view = view.clone();
             (from..to).map(move |i| {
-                let row = block.rows[i].clone();
-                let is_line = row.start == 0 || block.text.as_bytes()[row.start - 1] == b'\n';
                 let row = Row {
                     kind: block.kind,
+                    state: block.state(),
                     is_first: i == 0,
-                    is_line,
                     is_last,
-                    text: &block.text[row],
+                    content: block.content(i),
                 };
                 (at + i - view.start, row)
             })
@@ -257,11 +442,11 @@ impl Talk {
         })
     }
 
-    /// The block at `row`, counted in those with rows, and where the row starts in its text.
+    /// The block at `row`, counted in those with rows, and what stands there.
     fn place_of(&self, row: usize) -> Option<(usize, usize)> {
         let mut placed = self.placed().enumerate();
         let found = placed.find(|(_, (at, block))| row < at + block.height);
-        found.map(|(index, (at, block))| (index, block.rows[row.saturating_sub(at)].start))
+        found.map(|(index, (at, block))| (index, block.mark(row.saturating_sub(at))))
     }
 
     /// The first row in view when the end is.
@@ -279,14 +464,30 @@ impl Talk {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use lazyrig_core::event::CallEnd;
+
     use super::*;
+    use crate::calls::tests::ended;
+
+    /// What stands in a row, as text.
+    pub(in crate::tui) fn text_of(content: &Content<'_>) -> String {
+        match content {
+            Content::Text { text, .. } => (*text).to_owned(),
+            Content::Calls(line) => line.text(),
+            Content::Head(head) => format!(
+                "{} {}{} +{} -{}",
+                head.verb, head.path, head.changes, head.added, head.removed
+            ),
+            Content::Change(row) => format!("{}{}", row.lead, row.text),
+        }
+    }
 
     /// The rows in view. An empty one is a gap.
-    fn seen(talk: &Talk) -> Vec<&str> {
-        let mut rows = vec![""; talk.page];
+    fn seen(talk: &Talk) -> Vec<String> {
+        let mut rows = vec![String::new(); talk.page];
         for (at, row) in talk.view() {
-            rows[at] = row.text.trim_end();
+            text_of(&row.content).trim_end().clone_into(&mut rows[at]);
         }
         rows
     }
@@ -296,7 +497,7 @@ mod tests {
         let text = "\n\none two three four\n\n- five six seven\n\n";
         let want = ["one two", "three four", "", "- five six", "seven"];
         for size in [1, 3, 100] {
-            let mut talk = Talk::default();
+            let mut talk = Talk::new(40);
             for piece in text.as_bytes().chunks(size) {
                 talk.answer(str::from_utf8(piece).unwrap());
                 talk.fit(12, 5);
@@ -313,7 +514,7 @@ mod tests {
 
     #[test]
     fn the_view_follows_the_end_until_the_user_goes_up() {
-        let mut talk = Talk::default();
+        let mut talk = Talk::new(40);
         for n in 0..10 {
             talk.push(Kind::User, n.to_string());
         }
@@ -331,13 +532,13 @@ mod tests {
         (0..9).for_each(|_| talk.page_up());
         assert_eq!(seen(&talk), ["0", "", "1", "", "2"]);
         (0..9).for_each(|_| talk.page_down());
-        assert_eq!((seen(&talk)[4], talk.below()), ("new", 0));
+        assert_eq!((&*seen(&talk)[4], talk.below()), ("new", 0));
         assert_eq!(talk.top, None, "it follows again");
     }
 
     #[test]
     fn a_new_width_keeps_what_the_user_reads() {
-        let mut talk = Talk::default();
+        let mut talk = Talk::new(40);
         talk.push(Kind::Answer, "a word or more ".repeat(20));
         talk.push(Kind::User, "here".to_owned());
         talk.push(Kind::Answer, "b word or more ".repeat(20));
@@ -348,7 +549,7 @@ mod tests {
         talk.fit(60, 4);
         assert_eq!(seen(&talk)[0], "here");
         // Also inside one long block.
-        let mut talk = Talk::default();
+        let mut talk = Talk::new(40);
         let text: String = ["a", "b", "c", "d"].map(|c| c.repeat(100)).concat();
         talk.push(Kind::Answer, text);
         talk.fit(12, 2);
@@ -358,5 +559,52 @@ mod tests {
         // All of it fits now.
         talk.fit(60, 90);
         assert_eq!(talk.below(), 0);
+    }
+
+    #[test]
+    fn calls_and_changes_stand_in_the_order_they_came() {
+        let run = |tool: &str, label: &str| ToolRun {
+            name: tool.into(),
+            label: label.into(),
+        };
+        let edit = || ToolDone {
+            change: Some(FileChange {
+                added: 1,
+                removed: 0,
+                lines: "   1 + x\n".into(),
+                left: 0,
+            }),
+            ..ended("edit_file", "a.rs", CallEnd::Done)
+        };
+        let mut talk = Talk::new(40);
+        talk.start_call(&run("read_file", "a.rs"));
+        talk.end_call(&mut ended("read_file", "a.rs", CallEnd::Done));
+        talk.start_call(&run("edit_file", "a.rs"));
+        talk.fit(40, 8);
+        assert_eq!(seen(&talk)[..2], ["Read a.rs", "Editing a.rs"]);
+        for n in 0..2 {
+            if n > 0 {
+                talk.start_call(&run("edit_file", "a.rs"));
+            }
+            talk.end_call(&mut edit());
+        }
+        talk.start_call(&run("shell", "make"));
+        talk.fit(40, 8);
+        let last = talk.view().last().unwrap().1;
+        assert_eq!(last.state, State::Running);
+        talk.stop_calls();
+        talk.fit(40, 8);
+        let want = [
+            "Read a.rs",
+            "",
+            "Updated a.rs · 2 changes +2 -0",
+            "     1 + x",
+            "       ⋯",
+            "     1 + x",
+            "",
+            "Ran make · failed",
+        ];
+        assert_eq!(seen(&talk), want);
+        assert_eq!(talk.view().last().unwrap().1.state, State::Failed);
     }
 }

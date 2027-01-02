@@ -7,7 +7,8 @@ The screens of lazyrig: `tui` has the whole terminal, `plain` reads and writes l
 | --- | --- |
 | `compose` | `parse`: what a typed line means, the same for every frontend |
 | `panels` | the rows of each panel as text, the same for every frontend |
-| `live` | what a tool does in words, and the line that says what runs now |
+| `calls` | what tool calls do in words, one line for each kind |
+| `live` | the line that says what runs now |
 | `markdown` | the light style, piece by piece while the text comes in |
 | `protocol` | `Command`: what a frontend asks the binary to do, each question with its own type of answer |
 | `clock` | the time of day, as `chat.time_format` says |
@@ -21,6 +22,7 @@ The screens of lazyrig: `tui` has the whole terminal, `plain` reads and writes l
 | `mod` | the loop, the meaning of each key, and the terminal: taken once, given back on every way out |
 | `model` | everything the screen shows, and the only place where it changes; it reads no clock and touches no terminal |
 | `talk` | the blocks of the conversation and their rows; new text reads only the last line again |
+| `change` | the changed lines of a file as rows |
 | `input` | the text field |
 | `text` | what may reach the screen, how wide it is, and where a row ends |
 | `view` | paints the model, with the places of the mock |
@@ -36,9 +38,13 @@ The screens of lazyrig: `tui` has the whole terminal, `plain` reads and writes l
 | `y`, `n`, `a` | answer a question |
 
 - A key answers a question only after half a second with no key. Other letters go to the input, so typing never says yes.
-- All of a question can be read: what does not fit scrolls. Below 40 × 17 cells nothing is shown and no yes counts.
+- All of a question can be read: what does not fit scrolls. Of a change over 200 lines it says how many are missing. Below 40 × 17 cells nothing is shown and no yes counts.
 - While a turn runs you can write, and `⏎` keeps the text in the input. Commands work, but not `/clear` or `/resume <id>`.
 - It draws only after a change, at most 60 times a second. At rest that is once a minute, for the clock.
+- Calls with no text between them are one block, with one line for each kind: `Reading 3 files`, then `Read 3 files`. A call
+  that did not run says why: `Run make · your rule forbids it`.
+- A change of a file shows its lines. Changes of the same file with nothing between them are one block with one total.
+- The plan of the model is one line above the activity: `plan 2/4 · Run the parser tests`.
 - No control character of a model, a file or a paste reaches the terminal.
 - A change of a setting counts from the next start.
 
@@ -60,9 +66,9 @@ The screens of lazyrig: `tui` has the whole terminal, `plain` reads and writes l
   space. A private file or one outside the project asks first.
 - While work runs, one line says what: `⠹ Running cargo test · 8s · plan 1/2`. It changes in place and then goes. It is
   there only when you type, never in a pipe. `plain.live_status` turns it off.
-- With `-v` each tool call shows one line on stderr: `  Read src/main.rs · 0.0s`. `plain.tool_activity calls` does that
-  for good.
-- A change of a file always shows, at most 40 lines: `  Edited src/main.rs · +1 -1 · 0.0s`, then the numbered lines.
+- With `-v` the calls of a step share one line on stderr: `  Read 3 files · Searched is_empty`. `plain.tool_activity steps`
+  does that for good, and `calls` gives each call its own line with its time.
+- A change of a file always shows, at most `chat.diff_preview` lines: `  Edited src/main.rs · +1 -1 · 0.0s`, then the numbered lines.
   When it needs permission, the question shows them instead.
 - A tool call that needs permission shows what it really wants, a command whole, and asks `y yes  n no  a always`. Only
   `y`, `yes`, `a` or `always` allows it. `always` is left out for a call that must ask each time. A no ends the turn

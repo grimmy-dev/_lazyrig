@@ -5,8 +5,8 @@ use std::{fmt::Write, future::ready, sync::Arc, time::Duration};
 use futures_util::StreamExt;
 use lazyrig_core::{
     event::{
-        Accepted, Answer, ApprovalRequest, Cut, EventKind, Failure, MARK_CANCELLED, MARK_STOPPED,
-        ToolDone, ToolRun,
+        Accepted, Answer, ApprovalRequest, CallEnd, Cut, EventKind, Failure, MARK_CANCELLED,
+        MARK_STOPPED, ToolDone, ToolRun,
     },
     id::JobId,
     ledger::{NewMessage, Role, ToolRecord, Turn, Usage},
@@ -405,9 +405,10 @@ pub(crate) async fn run_call(
     let is_denied = subject.is_some_and(|subject| settings.is_denied(name, &subject));
     let refused = if is_denied {
         tracing::info!(tool = name, "denied by a rule");
-        Some(DENIED)
+        Some((DENIED, CallEnd::Forbidden))
     } else {
-        permit(w, cancel, name, ask, said).await?
+        let refused = permit(w, cancel, name, ask, said).await?;
+        refused.map(|why| (why, CallEnd::NotAllowed))
     };
     if refused.is_none() {
         let run = ToolRun {
@@ -418,7 +419,7 @@ pub(crate) async fn run_call(
     }
     let run = match refused {
         None => run,
-        Some(why) => Box::pin(ready(ToolOutput {
+        Some((why, _)) => Box::pin(ready(ToolOutput {
             text: why.to_owned(),
             failed: true,
             change: None,
@@ -463,10 +464,15 @@ pub(crate) async fn run_call(
         let detail = err.to_string().into();
         return Err(Outcome::Failed(Failure::Ledger { detail }));
     }
+    let end = match refused {
+        Some((_, end)) => end,
+        None if failed => CallEnd::Failed,
+        None => CallEnd::Done,
+    };
     w.emit(EventKind::Tool(Box::new(ToolDone {
         name: name.into(),
         label,
-        failed,
+        end,
         took,
         change,
     })))

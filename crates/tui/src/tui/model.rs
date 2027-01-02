@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use jiff::ZonedDateTime;
 use lazyrig_core::{
     event::{Answer, ApprovalRequest, Cut, Event, EventKind, Failure},
+    ledger::TodoItem,
     prompt::RetryReason,
     scope::Scope,
     status::Status,
@@ -13,8 +14,8 @@ use lazyrig_core::{
 use crate::{
     clock::Hours,
     compose::{Parsed, Slash, parse},
-    live::{whole, words},
-    plain::{notice, reason, tool_line},
+    live::whole,
+    plain::{notice, reason},
     protocol::{Command, ModelInfo},
     slash::Outcome,
 };
@@ -153,6 +154,8 @@ pub(super) struct Model {
     pub(super) talk: Talk,
     pub(super) input: Input,
     pub(super) turn: Option<Turn>,
+    /// The steps of the model. Empty with no plan.
+    plan: Box<[TodoItem]>,
     pub(super) question: Option<Question>,
     pub(super) notice: Option<Notice>,
     /// What the session runs on, once it is known.
@@ -173,11 +176,12 @@ pub(super) struct Model {
 }
 
 impl Model {
-    pub(super) fn new(folder: String, hours: Hours, header: String) -> Self {
+    pub(super) fn new(folder: String, hours: Hours, change_max: usize, header: String) -> Self {
         let mut model = Self {
-            talk: Talk::default(),
+            talk: Talk::new(change_max),
             input: Input::default(),
             turn: None,
+            plan: Box::default(),
             question: None,
             notice: None,
             info: None,
@@ -205,6 +209,15 @@ impl Model {
         let picture = moves.then(|| now + PICTURE);
         let notice = self.notice.as_ref().map(|notice| notice.until);
         picture.into_iter().chain(notice).min()
+    }
+
+    /// How far the plan is, and its next step. `None` with no plan.
+    pub(super) fn plan(&self) -> Option<(String, &str)> {
+        let all = self.plan.len();
+        let done = self.plan.iter().filter(|step| step.done).count();
+        let next = self.plan.iter().find(|step| !step.done);
+        let next = next.map_or("all done", |step| &step.text);
+        (all > 0).then(|| (format!("plan {done}/{all}"), next))
     }
 
     /// Takes away what is over.
@@ -419,7 +432,8 @@ impl Model {
 
     /// Another session is open. What the user typed meanwhile stays.
     fn open(&mut self, header: String, left: Option<&str>) {
-        self.talk = Talk::default();
+        self.talk.clear();
+        self.plan = Box::default();
         (self.turn, self.question, self.context) = (None, None, 0);
         self.talk.push(Kind::Header, header);
         if let Some(id) = left {
@@ -451,19 +465,23 @@ impl Model {
             }
             // The work of a subagent is told when it ends.
             _ if scope != Scope::Session => {}
-            EventKind::TurnStart { .. } => self.start_turn(now),
+            EventKind::TurnStart { .. } => {
+                // A plan that is done stays until the next turn.
+                if self.plan.iter().all(|step| step.done) {
+                    self.plan = Box::default();
+                }
+                self.start_turn(now);
+            }
             EventKind::Text(text) => {
                 self.no_retry();
                 self.talk.answer(&clean(&text));
             }
-            EventKind::ToolStart(_) => self.no_retry(),
-            EventKind::Tool(tool) => {
-                self.talk.end_step();
-                // One with no words only keeps the plan.
-                if words(&tool.name).is_some() {
-                    self.talk.work(tool_line(&tool).trim_start());
-                }
+            EventKind::ToolStart(run) => {
+                self.no_retry();
+                self.talk.start_call(&run);
             }
+            EventKind::Tool(mut tool) => self.talk.end_call(&mut tool),
+            EventKind::Todo(items) => self.plan = items,
             EventKind::Retrying {
                 attempt,
                 after,
@@ -519,6 +537,7 @@ impl Model {
     fn end_turn(&mut self, status: Status, took: Duration, cut: Option<Cut>, now: &Now) {
         // What it says about the turn is over too.
         self.notice.take_if(|notice| !notice.asks_to_quit);
+        self.talk.stop_calls();
         let failure = self.turn.take().and_then(|turn| turn.failure);
         let (took, time) = (whole(took), self.hours.time(&now.local));
         let (kind, text) = match status {
@@ -553,9 +572,10 @@ fn why(reason: RetryReason) -> &'static str {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use lazyrig_core::{event::ToolDone, id::ConvId};
+    use lazyrig_core::{event::CallEnd, id::ConvId};
 
     use super::*;
+    use crate::{calls::tests::ended, tui::talk::tests::text_of};
 
     /// `millis` after `start`, at 10:42 in the morning.
     pub(in crate::tui) fn later(start: Instant, millis: u64) -> Now {
@@ -568,7 +588,7 @@ pub(super) mod tests {
 
     pub(in crate::tui) fn model() -> Model {
         let header = "lazyrig 0.1.0 · p/m1 high · /help".to_owned();
-        Model::new("parser".to_owned(), Hours::Twelve, header)
+        Model::new("parser".to_owned(), Hours::Twelve, 40, header)
     }
 
     pub(in crate::tui) fn of_session(kind: EventKind) -> Event {
@@ -602,7 +622,7 @@ pub(super) mod tests {
     fn told(model: &mut Model) -> Vec<String> {
         model.talk.fit(200, 1000);
         let rows = model.talk.view();
-        rows.map(|(_, row)| row.text.to_owned()).collect()
+        rows.map(|(_, row)| text_of(&row.content)).collect()
     }
 
     #[test]
@@ -630,23 +650,11 @@ pub(super) mod tests {
         assert!(model.notice.is_some());
 
         model.event(of_session(EventKind::Text("one \x1b[2J".into())), &now);
-        let tool = ToolDone {
-            name: "shell".into(),
-            label: "make".into(),
-            failed: true,
-            took: Duration::ZERO,
-            change: None,
-        };
+        let tool = ended("shell", "make", CallEnd::Forbidden);
         model.event(of_session(EventKind::Tool(Box::new(tool))), &now);
         model.event(of_session(EventKind::Text("\ntwo".into())), &now);
         // A tool that only keeps the plan shows no line, and the texts around it stay apart.
-        let plan = ToolDone {
-            name: "update_plan".into(),
-            label: "".into(),
-            failed: false,
-            took: Duration::ZERO,
-            change: None,
-        };
+        let plan = ended("write_todos", "", CallEnd::Done);
         model.event(of_session(EventKind::Tool(Box::new(plan))), &now);
         model.event(of_session(EventKind::Text("three".into())), &now);
         model.event(ends(Status::Closed), &now);
@@ -654,7 +662,7 @@ pub(super) mod tests {
             "lazyrig 0.1.0 · p/m1 high · /help",
             "hi",
             "one [2J",
-            "Ran make · failed · 0.0s",
+            "Run make · your rule forbids it",
             "two",
             "three",
             "* Done in 42s · 10:42 AM",
@@ -663,6 +671,30 @@ pub(super) mod tests {
         assert!(model.notice.is_none(), "no turn runs any more");
         let sent = model.press(Press::Enter, &now);
         assert!(matches!(sent, Effect::Send(Command::Send { text }) if text == "xx"));
+    }
+
+    #[test]
+    fn a_plan_stays_until_the_turn_after_its_end() {
+        let now = later(Instant::now(), 0);
+        let mut model = model();
+        let step = |text: &str, done| TodoItem {
+            text: text.into(),
+            done,
+        };
+        let start = || {
+            let conv = "c0000001".parse::<ConvId>().unwrap();
+            of_session(EventKind::TurnStart { conv })
+        };
+        for (second, want) in [(false, ("plan 1/2", "b")), (true, ("plan 2/2", "all done"))] {
+            let steps = [step("a", true), step("b", second)];
+            model.event(of_session(EventKind::Todo(steps.into())), &now);
+            let (done, next) = model.plan().unwrap();
+            assert_eq!((&*done, next), want);
+            model.event(ends(Status::Closed), &now);
+            assert!(model.plan().is_some());
+            model.event(start(), &now);
+            assert_eq!(model.plan().is_some(), !second);
+        }
     }
 
     #[test]

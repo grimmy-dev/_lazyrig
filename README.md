@@ -25,8 +25,7 @@ What works now:
 - `/` commands to change the session or its model, see the usage and stop a background command. `/help` lists them.
 - Long sessions: old turns shrink to one line each, and the oldest ones to one summary.
 
-What comes next: the rest of the full screen. It shows markdown as plain text for now, and only one line for each tool
-call.
+What comes next: the rest of the full screen. It shows markdown as plain text for now.
 
 ## Layout
 

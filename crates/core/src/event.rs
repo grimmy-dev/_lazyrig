@@ -174,8 +174,29 @@ pub struct FileChange {
     pub added: usize,
     /// Lines removed.
     pub removed: usize,
-    /// The changed lines, numbered and cut when there are many. Safe to print.
+    /// The changed lines with their numbers and the lines around them. A `…` stands between two places. Safe to
+    /// print.
     pub lines: Box<str>,
+    /// How many more there are, when `lines` does not have all.
+    pub left: usize,
+}
+
+impl FileChange {
+    /// At most the first `max` lines, and how many lines are missing then.
+    #[must_use]
+    pub fn first(&self, max: usize) -> (&str, usize) {
+        let (mut end, mut count, mut left) = (0, 0, self.left);
+        for line in self.lines.split_inclusive('\n') {
+            let is_line = usize::from(line.trim() != "…");
+            if count == max {
+                left += is_line;
+            } else {
+                count += is_line;
+                end += line.len();
+            }
+        }
+        (&self.lines[..end], left)
+    }
 }
 
 /// A finished tool call, as the user sees it.
@@ -185,12 +206,25 @@ pub struct ToolDone {
     pub name: Box<str>,
     /// What it worked on, such as a path. Safe to print: no control characters.
     pub label: Box<str>,
-    /// It gave an error back.
-    pub failed: bool,
+    /// How it ended.
+    pub end: CallEnd,
     /// How long it ran.
     pub took: Duration,
     /// What it changed, when it wrote.
     pub change: Option<FileChange>,
+}
+
+/// How a tool call ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CallEnd {
+    /// It did its work.
+    Done,
+    /// It gave an error back.
+    Failed,
+    /// It did not run: the user said no, or nobody was there to allow it.
+    NotAllowed,
+    /// It did not run: a rule of the user forbids it.
+    Forbidden,
 }
 
 /// What the ledger accepted. Sent in send order per scope.
@@ -318,6 +352,25 @@ mod tests {
     #[test]
     fn event_fits_its_budget() {
         assert!(size_of::<Event>() <= 48, "{}", size_of::<Event>());
+    }
+
+    #[test]
+    fn the_first_lines_of_a_change_tell_how_many_are_missing() {
+        let change = FileChange {
+            added: 2,
+            removed: 0,
+            lines: "   1 + a\n   …\n   9 + b\n  10   …\n".into(),
+            left: 5,
+        };
+        for (max, want) in [
+            (0, ("", 8)),
+            (1, ("   1 + a\n", 7)),
+            (2, ("   1 + a\n   …\n   9 + b\n", 6)),
+            (3, (&*change.lines, 5)),
+            (9, (&*change.lines, 5)),
+        ] {
+            assert_eq!(change.first(max), want, "{max}");
+        }
     }
 
     #[test]

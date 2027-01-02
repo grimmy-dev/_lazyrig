@@ -115,7 +115,7 @@ not the talk, and a skill that it loads does not stay in the session. What it ha
 | `shell` command | 8 KiB |
 | `shell` output | the first 8 KiB and the last 24 KiB, in whole lines |
 | `fetch_url` | URL 2 KiB, page 5 MiB, `limits.web_timeout`, 5 redirects, 256 levels of nested tags |
-| shown lines of a change | 40, each up to 200 chars; the rest are counted |
+| lines of a change | 200 for the screen, 40 for the model, each up to 200 chars; the rest are counted |
 
 ## Test
 

@@ -5,6 +5,7 @@ use std::{
     env,
     future::poll_fn,
     io::{self, IsTerminal, Write},
+    mem,
     task::Poll,
     time::Duration,
 };
@@ -12,8 +13,8 @@ use std::{
 use jiff::ZonedDateTime;
 use lazyrig_core::{
     event::{
-        Answer, ApprovalRequest, CredError, Cut, Event, EventKind, Failure, FileChange, ToolDone,
-        ToolRun, UNASKED_MAX,
+        Answer, ApprovalRequest, CallEnd, CredError, Cut, Event, EventKind, Failure, FileChange,
+        ToolDone, ToolRun, UNASKED_MAX,
     },
     prompt::UsageDelta,
     scope::Scope,
@@ -29,8 +30,9 @@ use tokio::{
 };
 
 use crate::{
+    calls::{Calls, problem, words},
     clock::Hours,
-    live::{Live, TICK, WORKING, words},
+    live::{Live, TICK, WORKING},
     markdown::Painter,
     protocol::Command,
     slash::{self, Outcome},
@@ -71,14 +73,27 @@ pub struct Look {
     pub spacing: bool,
     /// Show one line that says what runs now.
     pub live: bool,
-    /// Show a line for each tool call. Also in a pipe.
-    pub calls: bool,
+    /// How much of the tool calls shows. Also in a pipe.
+    pub activity: Activity,
+    /// Most lines of a change that show.
+    pub change_max: usize,
     /// The shape of the cursor.
     pub cursor: Cursor,
     /// Let the cursor blink.
     pub blinks: bool,
     /// How the time in a footer counts.
     pub hours: Hours,
+}
+
+/// How much of the tool calls a plain session shows. A change of a file always shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Activity {
+    /// Nothing.
+    Off,
+    /// One line for all calls of a step.
+    Steps,
+    /// One line for each call.
+    Calls,
 }
 
 /// The shape of a cursor.
@@ -150,6 +165,8 @@ fn paint_change(lines: &str) -> String {
     lines.split_inclusive('\n').map(paint).collect()
 }
 
+/// Most lines of a change that show when nothing else is set.
+const CHANGE_MAX: usize = 40;
 /// How long the end of an answer may take. A terminal that nobody reads must not hold the session.
 const LAST_WRITE_MAX: Duration = Duration::from_millis(300);
 
@@ -172,8 +189,10 @@ struct Screen<W> {
     painter: Option<Painter>,
     spacing: bool,
     last: Part,
-    /// Show a line for each tool call.
-    calls: bool,
+    activity: Activity,
+    /// The calls that no line shows yet.
+    step: Calls,
+    change_max: usize,
     live: Live,
     hours: Hours,
 }
@@ -186,7 +205,9 @@ impl<W: AsyncWrite + Unpin> Screen<W> {
             painter: None,
             spacing: false,
             last: Part::Work,
-            calls: false,
+            activity: Activity::Off,
+            step: Calls::default(),
+            change_max: CHANGE_MAX,
             live: Live::new(false, false),
             hours: Hours::Twelve,
         }
@@ -194,11 +215,25 @@ impl<W: AsyncWrite + Unpin> Screen<W> {
 
     /// Goes on with `next`, on a line of its own.
     async fn begin(&mut self, next: Part) {
+        self.show_step().await;
         self.live.clear(&mut io::stderr());
         if next != Part::Answer {
             self.end_answer().await;
         }
         self.change_to(next);
+    }
+
+    /// Shows the calls of the step that is over, in one line.
+    async fn show_step(&mut self) {
+        let step = mem::take(&mut self.step);
+        if step.is_empty() {
+            return;
+        }
+        self.live.clear(&mut io::stderr());
+        self.end_answer().await;
+        self.change_to(Part::Work);
+        let lines: Vec<String> = step.lines().map(|line| line.text()).collect();
+        say!("  {}", paint(GREY, &lines.join(" · ")));
     }
 
     /// Shows what still waits of the answer.
@@ -217,7 +252,7 @@ impl<W: AsyncWrite + Unpin> Screen<W> {
 
     /// Makes room for the live line, which says what runs now.
     async fn runs(&mut self, run: &ToolRun) {
-        let what = words(&run.name).map(|[_, running, _]| format!("{running} {}", run.label));
+        let what = words(&run.name).map(|words| format!("{} {}", words.running, run.label));
         self.live.say(what.unwrap_or_else(|| WORKING.to_owned()));
         self.end_answer().await;
         if self.last == Part::Answer {
@@ -229,13 +264,23 @@ impl<W: AsyncWrite + Unpin> Screen<W> {
     /// question did that: a plain file changes with no question.
     async fn ran(&mut self, tool: &ToolDone, is_change_known: bool) {
         let change = tool.change.as_ref().filter(|_| !is_change_known);
-        if self.calls || change.is_some() {
+        if self.activity == Activity::Calls || change.is_some() {
             self.begin(Part::Work).await;
-            let code = if tool.failed { RED } else { GREY };
+            let code = match tool.end {
+                CallEnd::Done => GREY,
+                CallEnd::Failed => RED,
+                CallEnd::NotAllowed | CallEnd::Forbidden => YELLOW,
+            };
             say!("{}", paint(code, &tool_line(tool)));
+        } else if self.activity == Activity::Steps && tool.change.is_none() {
+            self.step.add_ended(tool);
         }
         if let Some(change) = change {
-            ask!("{}", paint_change(&indented(&change.lines)));
+            let (lines, left) = change.first(self.change_max);
+            ask!("{}", paint_change(&indented(lines)));
+            if left > 0 {
+                say!("{}", paint(GREY, &format!("       … {left} more lines")));
+            }
         }
         self.live.say(WORKING.to_owned());
     }
@@ -367,7 +412,8 @@ pub async fn run(
     let screen = Screen {
         painter: is_shown.then(|| Painter::new(look.markdown && !no_color())),
         spacing: look.spacing && is_typed,
-        calls: look.calls,
+        activity: look.activity,
+        change_max: look.change_max,
         live: Live::new(look.live && is_typed, look.spacing),
         hours: look.hours,
         ..Screen::exact(tokio::io::stdout())
@@ -626,11 +672,7 @@ impl<'a, I: AsyncBufRead + Unpin> Asker<'a, I> {
     async fn ask(&mut self, request: &ApprovalRequest) -> Answer {
         let text = question(request);
         // The change stands below, in its own colors.
-        let change = request
-            .change
-            .as_ref()
-            .map(|change| indented(&change.lines));
-        let change = change.unwrap_or_default();
+        let change = asked_lines(request);
         let wants = text.strip_suffix(&*change).unwrap_or(&text);
         ask!("{}{}", paint(YELLOW, wants), paint_change(&change));
         if self.yes {
@@ -767,7 +809,11 @@ async fn wait_turn(
                 }
                 wrote = true;
             }
-            EventKind::Usage(step) => used.add(step.counts),
+            EventKind::Usage(step) => {
+                // The model has spoken again, so the calls before that are a step.
+                screen.show_step().await;
+                used.add(step.counts);
+            }
             EventKind::ToolStart(run) => screen.runs(&run).await,
             EventKind::Tool(tool) => {
                 screen.ran(&tool, change_shown).await;
@@ -877,11 +923,9 @@ fn question(request: &ApprovalRequest) -> String {
         change,
         always: _,
     } = request;
-    let ask = words(tool).map_or(&**tool, |[ask, ..]| ask);
-    let (counts, lines) = match change {
-        Some(change) => (counts(change), indented(&change.lines)),
-        None => Default::default(),
-    };
+    let ask = words(tool).map_or(&**tool, |words| words.ask);
+    let counts = change.as_ref().map(counts).unwrap_or_default();
+    let lines = asked_lines(request);
     if target.contains('\n') {
         // Each line gets a mark, so a line of the command cannot pose as one of ours.
         let target: String = target
@@ -893,12 +937,24 @@ fn question(request: &ApprovalRequest) -> String {
     format!("  {ask} {target}{counts} · {why}\n{lines}")
 }
 
+/// The lines a call would change, all that there are. It says when some are missing.
+fn asked_lines(request: &ApprovalRequest) -> String {
+    let Some(change) = &request.change else {
+        return String::new();
+    };
+    let lines = indented(&change.lines);
+    match change.left {
+        0 => lines,
+        left => format!("{lines}       … {left} more lines that lazyrig does not show\n"),
+    }
+}
+
 /// The stderr line of a tool call.
-pub(crate) fn tool_line(tool: &ToolDone) -> String {
-    let done = words(&tool.name).map_or(&*tool.name, |[.., done]| done);
-    let failed = if tool.failed { " · failed" } else { "" };
+fn tool_line(tool: &ToolDone) -> String {
+    let done = words(&tool.name).map_or(&*tool.name, |words| words.after(tool.end));
+    let problem = problem(tool.end);
     format!(
-        "  {}{}{failed} · {}",
+        "  {}{}{problem} · {}",
         format!("{done} {}", tool.label).trim_end(),
         tool.change.as_ref().map(counts).unwrap_or_default(),
         span(tool.took)
@@ -1289,6 +1345,7 @@ mod tests {
             added: 1,
             removed: 2,
             lines: "   1 + a\n".into(),
+            left: 0,
         });
         let request = ApprovalRequest {
             tool: "write_file".into(),
@@ -1315,7 +1372,7 @@ mod tests {
         let done = ToolDone {
             name: "write_file".into(),
             label: ".env".into(),
-            failed: false,
+            end: CallEnd::Done,
             took: Duration::ZERO,
             change,
         };

@@ -58,7 +58,7 @@ LAZYRIG_REGISTRY=http://127.0.0.1:8377 cargo run -q -p lazyrig -- provider add g
 
 The model can read and change files of the current project and run commands; [`tools`](../tools/README.md) has the
 limits and says when it asks. Rules of the project go in its `AGENTS.md`; [`config`](../config/README.md) says where. Add `-v` to see
-each tool call, and `-u` to see the tokens of each turn, tool steps included.
+what the tools did in each step, and `-u` to see the tokens of each turn, tool steps included.
 
 In a script the input is a pipe, so a question goes to your terminal. In CI there is none, and the call is refused.
 `--yes` allows every call without asking, also `rm` and `git push`. Use it only where you can lose everything that

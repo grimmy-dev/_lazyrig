@@ -133,7 +133,13 @@ fn look(config: &Config, verbose: bool) -> plain::Look {
         markdown: config.word("plain.markdown") == Some("light"),
         spacing: config.is_on("plain.spacing"),
         live: config.is_on("plain.live_status"),
-        calls: verbose || config.word("plain.tool_activity") == Some("calls"),
+        activity: match config.word("plain.tool_activity") {
+            Some("calls") => plain::Activity::Calls,
+            Some("steps") => plain::Activity::Steps,
+            _ if verbose => plain::Activity::Steps,
+            _ => plain::Activity::Off,
+        },
+        change_max: change_max(config),
         blinks: config.is_on("input.cursor_blink"),
         cursor: cursor(config),
         hours: hours(config),
@@ -146,6 +152,11 @@ fn cursor(config: &Config) -> plain::Cursor {
         Some("underline") => plain::Cursor::Underline,
         _ => plain::Cursor::Block,
     }
+}
+
+/// Most lines of a change that show.
+fn change_max(config: &Config) -> usize {
+    config.number("chat.diff_preview")
 }
 
 fn hours(config: &Config) -> Hours {
@@ -166,6 +177,8 @@ fn tui_options(config: &Config, project: &Project, header: String) -> tui::Optio
         hours: hours(config),
         cursor: cursor(config),
         blinks: config.is_on("input.cursor_blink"),
+        is_done_green: config.word("chat.completed_marker") == Some("green"),
+        change_max: change_max(config),
     }
 }
 
