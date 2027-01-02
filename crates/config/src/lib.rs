@@ -15,6 +15,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use lazyrig_core::{
@@ -23,12 +24,12 @@ use lazyrig_core::{
     time::{Budget, Timeouts},
 };
 use lazyrig_disk::paths::Project;
-use lazyrig_ports::{NotSaved, Settings};
+use lazyrig_ports::{Limits, NotSaved, Settings};
 
 pub use add::{AddError, NewProvider, add_provider};
 pub use change::{Change, ChangeError, Import, import, set};
 use files::{File, Layers, Source};
-use permissions::{Permissions, Rules};
+use permissions::{Permissions, Policy, Rules, covers, forbids};
 pub use save::SaveError;
 use settings::Values;
 pub use settings::schema;
@@ -86,6 +87,8 @@ pub struct Config {
     memory: Option<[PathBuf; 2]>,
     /// `None` without a project.
     permissions: Option<Permissions>,
+    policy: Policy,
+    misses_rules: bool,
     warnings: Vec<String>,
 }
 
@@ -128,11 +131,14 @@ impl Config {
         texts: impl Iterator<Item = (File, &'a str)>,
         mut warnings: Vec<String>,
     ) -> (Self, Rules) {
-        let mut said = Vec::new();
+        let (mut said, mut misses_rules) = (Vec::new(), false);
         for (file, text) in texts {
             match files::read(file, text, &mut warnings) {
                 Ok(file) => said.push(file),
-                Err(warning) => warnings.push(warning),
+                Err(warning) => {
+                    misses_rules |= file == File::Init;
+                    warnings.push(warning);
+                }
             }
         }
         let Layers {
@@ -140,6 +146,7 @@ impl Config {
             providers,
             servers,
             allowed,
+            policy,
         } = Layers::of(said, &mut warnings);
         let mut config = Self {
             providers: providers.into(),
@@ -149,6 +156,8 @@ impl Config {
             system: Arc::default(),
             memory: None,
             permissions: None,
+            policy,
+            misses_rules,
             warnings,
         };
         let model = config.values.text("defaults.model");
@@ -185,6 +194,24 @@ impl Config {
             },
             ..Timeouts::default()
         }
+    }
+
+    /// How long a web page may take.
+    #[must_use]
+    pub fn web_timeout(&self) -> Duration {
+        self.values.time("limits.web_timeout")
+    }
+
+    /// Whether the user's own rules could not be read. One that forbids something can be among them.
+    #[must_use]
+    pub fn misses_rules(&self) -> bool {
+        self.misses_rules
+    }
+
+    /// The tools that the user's own rules name.
+    pub fn ruled_tools(&self) -> impl Iterator<Item = &str> {
+        let Policy { allow, deny } = &self.policy;
+        allow.keys().chain(deny.keys()).map(String::as_str)
     }
 
     /// The declared MCP servers.
@@ -263,9 +290,22 @@ impl Settings for Config {
         }
     }
 
+    fn limits(&self) -> Limits {
+        let number = |key| usize::try_from(self.values.number(key)).unwrap_or(usize::MAX);
+        Limits {
+            steps: number("limits.max_steps"),
+            subagents: number("limits.max_subagents"),
+        }
+    }
+
+    fn is_denied(&self, tool: &str, subject: &str) -> bool {
+        forbids(&self.policy.deny, tool, subject)
+    }
+
     fn is_allowed(&self, tool: &str, arg: &str) -> bool {
         let permissions = self.permissions.as_ref();
-        permissions.is_some_and(|permissions| permissions.allow(tool, arg))
+        covers(&self.policy.allow, tool, arg)
+            || permissions.is_some_and(|permissions| permissions.allow(tool, arg))
     }
 
     fn remember(&self, tool: &str, arg: &str) -> Result<(), NotSaved> {
@@ -419,6 +459,48 @@ mod tests {
         let servers = config.servers().iter().map(|s| (&*s.name, &*s.cmd[0]));
         assert!(servers.eq([("a", "three"), ("b", "two")]));
         assert!(config.warnings().is_empty(), "{:?}", config.warnings());
+    }
+
+    #[test]
+    fn the_rules_of_init_count_in_every_project() {
+        let config = Config::of(&[(
+            File::Init,
+            "permissions.allow = { shell = { 'cargo *' } }
+             permissions.deny = { shell = { 'cargo publish*' }, read_file = { './secret/*' } }",
+        )]);
+        for (tool, arg, is_allowed, is_denied) in [
+            ("shell", "cargo test", true, false),
+            ("shell", "cargo publish", true, true),
+            ("read_file", "./secret/a", false, true),
+            ("edit_file", "./secret/a", false, false),
+            // One file with an odd name, not two commands.
+            ("read_file", "./b;./secret/a", false, false),
+        ] {
+            assert_eq!(config.is_allowed(tool, arg), is_allowed, "{tool} {arg}");
+            assert_eq!(config.is_denied(tool, arg), is_denied, "{tool} {arg}");
+        }
+        assert!(config.warnings().is_empty(), "{:?}", config.warnings());
+
+        for (text, misses) in [
+            ("permissions.deny = { shell = { 'rm*' } }", false),
+            ("limits.max_steps = 0", false),
+            ("permissions.deny = { shell = 'rm*' }", true),
+            ("permissions.deny = { shell = { 'rm*', 7 } }", true),
+            ("permissions.denny = { shell = { 'rm*' } }", true),
+            ("permissions = 1", true),
+            ("x = = 1", true),
+        ] {
+            let config = Config::of(&[(File::Init, text)]);
+            assert_eq!(config.misses_rules(), misses, "{text}");
+        }
+
+        // lazyrig writes this file, and it never forbids.
+        let config = Config::of(&[(File::Project, "permissions.deny = { shell = { '*' } }")]);
+        assert!(!config.is_denied("shell", "ls"));
+        assert_eq!(
+            config.warnings(),
+            ["project.lua: permissions.deny: unknown key"]
+        );
     }
 
     #[test]

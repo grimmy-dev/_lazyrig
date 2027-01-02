@@ -60,15 +60,15 @@ pub(crate) const SETTINGS: &[Setting] = {
             "safe",
         ),
         waits("defaults.resume_last_session", Switch, "off"),
-        waits("limits.max_steps", Number(1, 500), "100"),
+        used("limits.max_steps", Number(1, 500), Some("100")),
         waits("limits.parallel_tool_calls", Number(1, 32), "8"),
         // Needs a model with a window of about 200k. For a smaller one the user sets less.
         used("limits.auto_compact_at", Tokens(50, 1000), Some("150K")),
         waits("limits.max_sub_sessions", Number(1, 8), "3"),
-        waits("limits.max_subagents", Number(0, 32), "10"),
+        used("limits.max_subagents", Number(0, 32), Some("10")),
         used("limits.command_timeout", Time(10, 2 * HOUR), Some("10m")),
         used("limits.idle_timeout", Time(10, HOUR), Some("2m")),
-        waits("limits.web_timeout", Time(5, 5 * MINUTE), "30s"),
+        used("limits.web_timeout", Time(5, 5 * MINUTE), Some("30s")),
         waits("notify.display_time", Time(1, 30), "3s"),
         waits("notify.approval_bell", Switch, "on"),
         waits("notify.completion_bell", TimeOrOff, "30s"),
@@ -362,6 +362,15 @@ impl Values {
             Some(SettingValue::Text(text)) => Some(text),
             None => None,
             Some(other) => unreachable!("{key} holds {other:?}"),
+        }
+    }
+
+    /// # Panics
+    /// When `key` is no setting for a number.
+    pub(crate) fn number(&self, key: &str) -> u32 {
+        match self.get(key) {
+            Some(&SettingValue::Number(n)) => n,
+            other => unreachable!("{key} holds {other:?}"),
         }
     }
 

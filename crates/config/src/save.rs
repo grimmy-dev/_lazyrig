@@ -72,7 +72,7 @@ pub(crate) fn change<E: From<SaveError>>(
 }
 
 /// The whole text of `file` for `said`.
-fn render(file: File, said: &Said) -> String {
+pub(crate) fn render(file: File, said: &Said) -> String {
     let mut text = HEADER.to_owned();
     if file == File::Project {
         text.push_str(ABOUT_PATTERNS);

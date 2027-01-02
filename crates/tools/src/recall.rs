@@ -68,6 +68,7 @@ pub(crate) fn prepare<'a>(tools: &Tools, args: &str) -> PreparedCall<'a> {
     let (session, memory) = (Arc::clone(&tools.session), Arc::clone(&tools.memory));
     let live = tools.live.clone();
     PreparedCall {
+        subject: None,
         label,
         ask: None,
         run: Box::pin(async move {

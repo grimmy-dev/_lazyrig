@@ -70,6 +70,7 @@ fn prepare<'a, C: Change>(session: &Arc<Session>, args: &str) -> PreparedCall<'a
     };
     let session = Arc::clone(session);
     PreparedCall {
+        subject: None,
         label: "".into(),
         ask: None,
         run: Box::pin(async move {

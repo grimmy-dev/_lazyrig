@@ -5,7 +5,7 @@ use std::{path::Path, process, sync::Arc, time::Instant};
 use anyhow::bail;
 use lazyrig_agent::{Adapters, Agent, Rig, Setup};
 use lazyrig_auth::Auth;
-use lazyrig_config::{Config, Defaults, init_path, plugins_path};
+use lazyrig_config::{Config, Defaults, INIT_FILE, init_path, plugins_path};
 use lazyrig_context::SessionContext;
 use lazyrig_core::{prompt::Retry, provider::EntityParams, scope::Scope};
 use lazyrig_disk::paths::{self, Project};
@@ -15,7 +15,7 @@ use lazyrig_providers::Client;
 use lazyrig_skills::Skills;
 use lazyrig_store::{Session, SessionId, Store, StoreError};
 use lazyrig_ticker::Ticker;
-use lazyrig_tools::Tools;
+use lazyrig_tools::{Tools, WITH_RULES};
 use lazyrig_tui::protocol::Opened;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -58,6 +58,32 @@ pub(crate) fn config(home: &Path, project: Option<&Project>) -> anyhow::Result<C
     for warning in config.warnings() {
         eprintln!("config: {warning}");
     }
+    for tool in unknown_tools(&config) {
+        let known = WITH_RULES.join(", ");
+        eprintln!("config: {INIT_FILE}: permissions: no rule works for {tool:?}, only for {known}");
+    }
+    Ok(config)
+}
+
+/// What the user's rules name and is no tool that takes one.
+fn unknown_tools(config: &Config) -> impl Iterator<Item = &str> {
+    let tools = config.ruled_tools();
+    tools.filter(|tool| !WITH_RULES.contains(tool))
+}
+
+/// The config for a session of `project`.
+///
+/// # Errors
+/// Fails when the config or one of the user's rules cannot be read.
+fn with_rules(project: &Project) -> anyhow::Result<Config> {
+    let config = config(&project.home, Some(project))?;
+    // Its warning says where.
+    if config.misses_rules() || unknown_tools(&config).next().is_some() {
+        bail!(
+            "a rule in {INIT_FILE} cannot be read, and it could be one that forbids something. No session starts \
+             until you fix it"
+        );
+    }
     Ok(config)
 }
 
@@ -72,10 +98,10 @@ pub(crate) async fn boot(
     started: Instant,
 ) -> anyhow::Result<Host> {
     let before = started.elapsed();
-    let mut config = self::config(&project.home, Some(project))?;
+    let mut config = with_rules(project)?;
     if setup::is_needed(&config) {
         setup::run(&project.home).await?;
-        config = self::config(&project.home, Some(project))?;
+        config = with_rules(project)?;
     }
     let Defaults::Ready(params) = config.defaults().clone() else {
         bail!(
@@ -149,7 +175,13 @@ impl Host {
         // Each session has its own clock and tools: nothing of one can end up in the next.
         let timeouts = self.config.timeouts();
         let clock: Arc<dyn Clock> = Arc::new(Ticker::new(move || timeouts));
-        let mut tools = Tools::new(&self.project, Arc::clone(&clock), Arc::clone(&session));
+        let web_timeout = self.config.web_timeout();
+        let mut tools = Tools::new(
+            &self.project,
+            Arc::clone(&clock),
+            Arc::clone(&session),
+            web_timeout,
+        );
         // With no server its two tools would only cost tokens.
         let servers = (!self.config.servers().is_empty()).then(|| Arc::clone(&self.servers));
         if let Some(servers) = &servers {
@@ -162,13 +194,15 @@ impl Host {
             clock: Arc::clone(&clock),
             servers,
             limit,
+            web_timeout,
         };
         let adapters = Adapters {
             models: Arc::clone(&self.client) as _,
             settings: Arc::clone(&self.config) as _,
             tools: Arc::new(tools),
             clock,
-            children: Some(Arc::new(children)),
+            // With none allowed their tools would only cost tokens.
+            children: (self.config.limits().subagents > 0).then(|| Arc::new(children) as _),
         };
         let (events_tx, events) = mpsc::channel(EVENTS);
         let setup = Setup {

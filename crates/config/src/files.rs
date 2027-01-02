@@ -12,7 +12,7 @@ use mlua::{Error, Value};
 use crate::{
     INIT_FILE, PLUGINS_FILE,
     eval::{self, Globals, Power},
-    permissions::{self, Rules},
+    permissions::{self, Policy, Rules},
     sections::{self, shown, text},
     settings::{self, Kind, SETTINGS, Setting, SettingValue, Values},
 };
@@ -116,7 +116,7 @@ impl File {
         let settings = settings::groups().filter(|_| self.has_settings());
         settings
             .chain((self == Self::Plugins).then_some("providers"))
-            .chain((self == Self::Project).then_some("permissions"))
+            .chain(matches!(self, Self::Init | Self::Project).then_some("permissions"))
             .collect()
     }
 
@@ -137,8 +137,10 @@ pub(crate) struct Said {
     pub settings: Vec<(usize, SettingValue, Source)>,
     pub providers: Vec<ProviderRecord>,
     pub servers: Vec<McpServer>,
-    /// The calls that the user allowed for good.
+    /// The calls that the user allowed for good in this project.
     pub allowed: Rules,
+    /// The user's own rules.
+    pub policy: Policy,
 }
 
 impl Said {
@@ -185,8 +187,20 @@ fn said(file: File, globals: &Globals, warnings: &mut Vec<String>) -> mlua::Resu
     if file.has_servers() {
         said.servers = sections::servers(globals.get("mcps")?, &mut warn)?;
     }
-    if file == File::Project {
-        said.allowed = permissions::read(globals.get("permissions")?, &mut warn)?;
+    match file {
+        File::Project => {
+            said.allowed = permissions::read(globals.get("permissions")?, false, &mut warn)?.allow;
+        }
+        File::Init => {
+            let mut problem = None;
+            let mut note = |text| _ = problem.get_or_insert(text);
+            said.policy = permissions::read(globals.get("permissions")?, true, &mut note)?;
+            // A lost rule can be a deny, so nothing in the file counts then.
+            if let Some(problem) = problem {
+                return Err(Error::runtime(problem));
+            }
+        }
+        _ => {}
     }
     if file.has_settings() {
         said.settings = read_settings(file, globals, warnings)?;
@@ -264,6 +278,7 @@ pub(crate) struct Layers {
     pub providers: Vec<ProviderRecord>,
     pub servers: Vec<McpServer>,
     pub allowed: Rules,
+    pub policy: Policy,
 }
 
 impl Layers {
@@ -279,6 +294,10 @@ impl Layers {
             put(&mut layers.servers, said.servers, |a, b| a.name == b.name);
             settings.extend(said.settings);
             layers.allowed.extend(said.allowed);
+            // Only `init.lua` has one.
+            if said.policy != Policy::default() {
+                layers.policy = said.policy;
+            }
         }
         let by_name = |a: &ProviderRecord, b: &ProviderRecord| a.name.as_str().cmp(b.name.as_str());
         layers.providers.sort_unstable_by(by_name);

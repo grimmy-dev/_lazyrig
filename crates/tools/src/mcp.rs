@@ -74,6 +74,7 @@ pub(crate) fn prepare_schema<'a>(
     };
     let servers = Arc::clone(servers);
     PreparedCall {
+        subject: None,
         label: printable(&args.server),
         ask: None,
         run: Box::pin(async move {
@@ -122,6 +123,7 @@ pub(crate) fn prepare_call<'a>(
     let (server, tool) = (server.to_owned(), tool.to_owned());
     PreparedCall {
         label: printable(&target),
+        subject: Some(target.as_str().into()),
         ask: Some(ask),
         run: Box::pin(async move {
             let ended = stop.child_token();
@@ -242,7 +244,7 @@ mod tests {
     use lazyrig_ticker::Ticker;
 
     use super::*;
-    use crate::tests::{project_in, session};
+    use crate::tests::{WEB_TIMEOUT, project_in, session};
 
     struct NoSecrets;
 
@@ -272,7 +274,7 @@ mod tests {
             root.clone(),
         );
         let (_store, session) = session();
-        let tools = Tools::new(&project_in(root), clock, session);
+        let tools = Tools::new(&project_in(root), clock, session, WEB_TIMEOUT);
         let tools = tools.with_servers(Arc::clone(&servers));
 
         let never = CancellationToken::new();

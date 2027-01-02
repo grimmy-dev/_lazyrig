@@ -15,11 +15,20 @@ use crate::{
 
 /// Most patterns of one tool.
 const PATTERNS_MAX: usize = 256;
-/// What a `*` never stands for. They join, nest or redirect commands, so `git *` must not allow `git log; rm x`.
+/// What a `*` in an allow never stands for. They join, nest or redirect commands, so `git *` must not allow
+/// `git log; rm x`.
 const STOP: [char; 10] = [';', '&', '|', '`', '$', '(', ')', '<', '>', '\n'];
 
 /// The patterns of each tool, as the file has them.
 pub(crate) type Rules = BTreeMap<String, Vec<String>>;
+
+/// The user's own rules, for every project.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub(crate) struct Policy {
+    pub allow: Rules,
+    /// Wins over every allow.
+    pub deny: Rules,
+}
 
 /// The lasting permissions of one project.
 pub(crate) struct Permissions {
@@ -86,27 +95,50 @@ impl Permissions {
     }
 }
 
-fn covers(rules: &Rules, tool: &str, arg: &str) -> bool {
-    let mut patterns = rules.get(tool).into_iter().flatten();
-    patterns.any(|pattern| parse(pattern).is_ok_and(|glob| matches(&glob, arg)))
+/// Whether a pattern of `tool` in `rules` covers the whole `arg`, for a yes. A star is careful: it ends where another
+/// command could start.
+pub(crate) fn covers(rules: &Rules, tool: &str, arg: &str) -> bool {
+    any_matches(rules, tool, arg, &STOP)
 }
 
-/// The `permissions` table. A bad entry is left out with a warning that never quotes it.
-pub(crate) fn read(value: Value, warn: &mut impl FnMut(String)) -> mlua::Result<Rules> {
-    let mut rules = Rules::new();
+/// Whether a pattern of `tool` in `rules` forbids `subject`. Here a star takes everything, and in `shell` each command
+/// of a line counts by itself too, so `git push*` also finds `cd a && git push; ls`.
+pub(crate) fn forbids(rules: &Rules, tool: &str, subject: &str) -> bool {
+    let mut parts = subject.split(STOP).map(str::trim);
+    any_matches(rules, tool, subject, &[])
+        || tool == "shell" && parts.any(|part| any_matches(rules, tool, part, &[]))
+}
+
+fn any_matches(rules: &Rules, tool: &str, arg: &str, stop: &[char]) -> bool {
+    let mut patterns = rules.get(tool).into_iter().flatten();
+    patterns.any(|pattern| parse(pattern).is_ok_and(|glob| matches(&glob, arg, stop)))
+}
+
+/// The `permissions` table. A bad entry is left out with a warning that never quotes it. Only with `has_deny` it can
+/// forbid something.
+pub(crate) fn read(
+    value: Value,
+    has_deny: bool,
+    warn: &mut impl FnMut(String),
+) -> mlua::Result<Policy> {
+    let mut policy = Policy::default();
     let Value::Table(table) = value else {
         if !value.is_nil() {
             warn("permissions: expected a table".to_owned());
         }
-        return Ok(rules);
+        return Ok(policy);
     };
     for pair in table.pairs::<Value, Value>() {
         let (key, tools) = pair?;
         let path = format!("permissions.{}", shown(&key));
-        if text(&key).as_deref() != Ok("allow") {
-            warn(format!("{path}: unknown key"));
-            continue;
-        }
+        let rules = match text(&key).as_deref() {
+            Ok("allow") => &mut policy.allow,
+            Ok("deny") if has_deny => &mut policy.deny,
+            _ => {
+                warn(format!("{path}: unknown key"));
+                continue;
+            }
+        };
         let Value::Table(tools) = tools else {
             warn(format!("{path}: expected a table"));
             continue;
@@ -121,7 +153,7 @@ pub(crate) fn read(value: Value, warn: &mut impl FnMut(String)) -> mlua::Result<
             rules.insert(tool, patterns(&list, &path, warn)?);
         }
     }
-    Ok(rules)
+    Ok(policy)
 }
 
 /// The patterns of one tool, which stands at `path`.
@@ -175,8 +207,8 @@ fn parse(pattern: &str) -> Result<Vec<Tok>, &'static str> {
     Ok(glob)
 }
 
-/// Whether `glob` covers all of `arg`.
-fn matches(glob: &[Tok], arg: &str) -> bool {
+/// Whether `glob` covers all of `arg`. A star takes no char of `stop`.
+fn matches(glob: &[Tok], arg: &str, stop: &[char]) -> bool {
     let arg: Vec<char> = arg.chars().collect();
     let (mut at, mut read) = (0, 0);
     // The last star, and where the text after it starts.
@@ -194,7 +226,7 @@ fn matches(glob: &[Tok], arg: &str) -> bool {
             (None, None) => return true,
             // The star takes one more, when it may.
             _ => match star {
-                Some((after, end)) if arg.get(end).is_some_and(|c| !STOP.contains(c)) => {
+                Some((after, end)) if arg.get(end).is_some_and(|c| !stop.contains(c)) => {
                     star = Some((after, end + 1));
                     (at, read) = (after, end + 1);
                 }
@@ -241,8 +273,25 @@ mod tests {
             ("", "", true),
             ("", "x", false),
         ] {
-            let got = matches(&parse(pattern).unwrap(), arg);
+            let got = matches(&parse(pattern).unwrap(), arg, &STOP);
             assert_eq!(got, want, "{pattern:?} {arg:?}");
+        }
+    }
+
+    #[test]
+    fn a_deny_finds_its_command_anywhere_in_the_line() {
+        let rules = Rules::from([("shell".to_owned(), vec!["git push*".to_owned()])]);
+        for (subject, want) in [
+            ("git push", true),
+            ("git push origin main; ls", true),
+            ("cd a && git push", true),
+            ("ls\ngit push", true),
+            ("echo $(git push)", true),
+            ("git pull", false),
+            ("", false),
+        ] {
+            assert_eq!(forbids(&rules, "shell", subject), want, "{subject:?}");
+            assert!(!forbids(&rules, "fetch_url", subject));
         }
     }
 

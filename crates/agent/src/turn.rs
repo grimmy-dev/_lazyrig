@@ -21,13 +21,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{fold, jobs::Ended, named, rig::STOP_TASK, subagent, worker::Worker};
 
-/// Most model calls in one turn, so a model that loops on tools ends.
-const STEPS_MAX: usize = 50;
 /// Between the texts of two steps, on the screen and in the ledger.
 const STEP_GAP: &str = "\n\n";
 /// What the model reads when the user says no.
 const REFUSED: &str =
     "error: the user did not allow this call. Do not try to get the same thing another way.";
+/// What the model reads when a rule of the user forbids the call.
+const DENIED: &str =
+    "error: a rule of the user forbids this call. Do not try to get the same thing another way.";
 /// What the model reads when nobody can answer.
 const UNATTENDED: &str = "error: nobody is there to allow this call. Do without it, and say in your reply what is missing.";
 
@@ -246,7 +247,7 @@ async fn call_model(
         return outcome;
     }
 
-    for _ in 0..STEPS_MAX {
+    for _ in 0..w.rig.adapters.settings.limits().steps {
         let mut step = Step::default();
         // The digest of an earlier step tells of a turn that was not done.
         reply.digest = None;
@@ -394,8 +395,21 @@ pub(crate) async fn run_call(
     said: &mut Said,
 ) -> Result<String, Outcome> {
     let name = known(&w.rig.defs, &call.name);
-    let PreparedCall { label, ask, run } = prepared;
-    let run = match permit(w, cancel, name, ask, said).await? {
+    let PreparedCall {
+        label,
+        subject,
+        ask,
+        run,
+    } = prepared;
+    let settings = &w.rig.adapters.settings;
+    let is_denied = subject.is_some_and(|subject| settings.is_denied(name, &subject));
+    let refused = if is_denied {
+        tracing::info!(tool = name, "denied by a rule");
+        Some(DENIED)
+    } else {
+        permit(w, cancel, name, ask, said).await?
+    };
+    let run = match refused {
         None => run,
         Some(why) => Box::pin(ready(ToolOutput {
             text: why.to_owned(),
@@ -568,6 +582,7 @@ async fn stop_task(w: &mut Worker, args: &str) -> PreparedCall<'static> {
         None => "error: nothing with that id runs in the background".to_owned(),
     };
     PreparedCall {
+        subject: None,
         label: id.map(|id| id.to_string().into()).unwrap_or_default(),
         ask: None,
         run: Box::pin(ready(ToolOutput {

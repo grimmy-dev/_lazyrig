@@ -58,6 +58,7 @@ pub(crate) fn prepare_load<'a>(
     };
     let (skills, session) = (skills.clone(), session.map(Arc::clone));
     PreparedCall {
+        subject: None,
         label: printable(&name),
         ask: None,
         run: Box::pin(async move {
@@ -88,6 +89,7 @@ pub(crate) fn prepare_list<'a>(
         Ok(List { what: What::Mcp }) => {
             let text = mcp::list(servers);
             return PreparedCall {
+                subject: None,
                 label: "mcp".into(),
                 ask: None,
                 run: Box::pin(async move { output(Ok(text.into())) }),
@@ -96,6 +98,7 @@ pub(crate) fn prepare_list<'a>(
     }
     let skills = skills.clone();
     PreparedCall {
+        subject: None,
         label: "skills".into(),
         ask: None,
         run: Box::pin(async move {

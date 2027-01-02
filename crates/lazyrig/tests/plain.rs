@@ -61,7 +61,7 @@ fn stderr(out: &Output) -> String {
 }
 
 #[test]
-fn a_broken_config_exits_2_and_names_the_line() {
+fn no_session_starts_without_all_rules_of_the_user() {
     let out = run(
         lazyrig(home_with("init.lua", "x = = 1").path(), &["--plain"]),
         b"hi\n",
@@ -71,7 +71,20 @@ fn a_broken_config_exits_2_and_names_the_line() {
     assert!(out.stdout.is_empty(), "{out:?}");
     let stderr = stderr(&out);
     assert!(stderr.contains("config: init.lua:1: "), "{stderr}");
-    assert!(stderr.contains("no model is set"), "{stderr}");
+    assert!(stderr.contains("No session starts"), "{stderr}");
+
+    let home = home();
+    let init = home.path().join("config/init.lua");
+    for (rule, starts) in [("shel", false), ("shell", true)] {
+        let text = format!("defaults.model = 'p/m1' permissions.deny = {{ {rule} = {{ 'rm*' }} }}");
+        fs::write(&init, text).unwrap();
+        let out = run(lazyrig(home.path(), &["--plain"]), b"");
+        assert_eq!(
+            out.status.code(),
+            Some(if starts { 0 } else { 2 }),
+            "{out:?}"
+        );
+    }
 }
 
 // Only Linux finds its keyring through the environment, so only there can a test cut it off.

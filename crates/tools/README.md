@@ -40,6 +40,7 @@ not the talk, and a skill that it loads does not stay in the session. What it ha
 - A list and a search leave out hidden and gitignored files, and a search leaves out secret ones, whatever the glob
   says. `hidden` brings them back: a list then shows their names, a search asks first because it shows their text.
 - A yes to a folder does not cover the private files in it.
+- Each call on a path, a command, a URL or an MCP tool also names it for the rules of the user, when it needs no yes too.
 - An "always" covers one path for one tool. `delete` and a search with `hidden` never offer it.
 - A write follows the same rule: a plain project file changes at once and the user sees the lines after. When it
   asks, the question shows the lines first. `delete` always asks, and takes a link, never its target.
@@ -113,7 +114,7 @@ not the talk, and a skill that it loads does not stay in the session. What it ha
 | `search_files` matching lines | 200; the rest are counted |
 | `shell` command | 8 KiB |
 | `shell` output | the first 8 KiB and the last 24 KiB, in whole lines |
-| `fetch_url` | URL 2 KiB, page 5 MiB, 30 s, 5 redirects, 256 levels of nested tags |
+| `fetch_url` | URL 2 KiB, page 5 MiB, `limits.web_timeout`, 5 redirects, 256 levels of nested tags |
 | shown lines of a change | 40, each up to 200 chars; the rest are counted |
 
 ## Test

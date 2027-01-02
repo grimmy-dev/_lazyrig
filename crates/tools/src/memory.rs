@@ -84,6 +84,7 @@ pub(crate) fn prepare<'a>(dir: &Path, args: &str) -> PreparedCall<'a> {
     };
     let dir = dir.to_owned();
     PreparedCall {
+        subject: None,
         label: printable(&args.title),
         ask: None,
         run: Box::pin(async move { output(blocking(move |_| save(&dir, &slug, &args)).await) }),

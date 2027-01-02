@@ -39,9 +39,9 @@ code in them is an error.
 | `defaults.model` | `"<provider>/<model id>"`, split at the first `/`; the provider must be declared |
 
 Every other setting is a row of `SETTINGS` in [`src/settings.rs`](src/settings.rs), with its range and default. On and off
-are `true` and `false`, a time is `"30s"`, `"10m"` or `"2h"`, and tokens are `"150K"` or `"1M"`. lazyrig acts on these so far:
-`defaults.model`, `defaults.effort`, `limits.auto_compact_at`, `limits.command_timeout` and `limits.idle_timeout`. `/config`
-shows them with their source, and marks one of the others as "not used yet" when you set it.
+are `true` and `false`, a time is `"30s"`, `"10m"` or `"2h"`, and tokens are `"150K"` or `"1M"`. lazyrig acts on
+`defaults.model`, `defaults.effort` and `limits` so far, without `parallel_tool_calls` and `max_sub_sessions`. `/config` shows
+them with their source, and marks one of the others as "not used yet" when you set it.
 
 An MCP server is one entry of `mcps`, in `plugins.lua` or `project.lua`:
 
@@ -60,6 +60,24 @@ lazyrig does not know a model's window yet. For one under 200k, set `limits.auto
 three quarters of it.
 
 Keys never go in this file.
+
+## Your own rules
+
+In `init.lua`, for every project. lazyrig never writes them:
+
+```lua
+permissions.allow = { shell = { "cargo *", "git status" }, call_mcp_tool = { "github:*" } }
+permissions.deny = { shell = { "git push*" }, read_file = { "./secret/*" } }
+```
+
+- A rule is for one tool: `read_file`, `list_dir`, `search_files`, `edit_file`, `write_file`, `delete`, `shell`, `fetch_url` or
+  `call_mcp_tool`. So a deny for `read_file` does not stop a `cat` in `shell`, which asks as always.
+- It is matched with the command, the URL, `server:tool`, or the real path: `./` and the path in the project, or the whole one.
+- A deny wins over everything, also over `--yes`. A dangerous call asks each time, also with an allow.
+- In an allow a `*` is careful, as below. In a deny it takes everything, and each command in a line counts by itself too:
+  `git push*` also forbids `cd a && git push; ls`.
+- A deny is no sandbox: it cannot see what a script does. What you did not allow still asks.
+- When a rule cannot be read, or `init.lua` has an error, no session starts: the lost rule could be a deny.
 
 ## Lasting permissions
 
@@ -117,7 +135,7 @@ refused with the place, because the new value would not count.
 | Problem | Result |
 | --- | --- |
 | no file | the defaults, no warning |
-| lua error | that file is dropped, the others count, one warning with the line |
+| lua error | that file is dropped, the others count, one warning with the line; with one in `init.lua` no session starts |
 | bad provider block | that block is skipped, one warning with the key path |
 | `defaults.model` with no declared provider | the model of the file before counts, or none is set; one warning |
 | bad setting | the value of the file before, or the default, counts; one warning with the line |

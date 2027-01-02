@@ -179,13 +179,11 @@ pub fn import(
             .settings
             .retain(|(place, ..)| !SETTINGS[*place].is_look());
         for (place, value, _) in look {
-            // The file leaves out a default, so it is no difference here either.
-            if SETTINGS[place].default_value().as_ref() != Some(&value) {
-                after.set(place, value);
-            }
+            after.set(place, value);
         }
-        // The same look again must not take the place of the one before in the backup.
-        if after != *said {
+        // The same look again must not take the place of the one before in the backup. What counts is the text: it
+        // leaves out a default.
+        if save::render(File::Lazyrig, &after) != save::render(File::Lazyrig, said) {
             done.backup = back_up(home, &path, said)?;
             *said = after;
         }
@@ -355,7 +353,9 @@ mod tests {
         assert_eq!(now.values.text("defaults.model"), None);
         assert!(lazyrig_lua(home).contains("limits.max_steps = 50\n"));
 
-        // The same again changes nothing and keeps the backup, and the backup brings the old look back.
+        // The same again changes nothing and keeps the backup, also with a default that a person wrote, and the backup brings the old look back.
+        let text = lazyrig_lua(home) + "chat.time_format = '12h'\n";
+        fs::write(File::Lazyrig.in_config(home), text).unwrap();
         let again = import(home, None, &file, false).unwrap();
         assert_eq!((again.changes.len(), again.backup), (0, None));
         let backup = paths::data_dir(home).join("backups/config/lazyrig.lua");

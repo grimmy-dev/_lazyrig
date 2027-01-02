@@ -105,6 +105,7 @@ pub(crate) async fn prepare<'a>(tools: &Tools, args: &str, stops: Stops<'a>) -> 
     }
     PreparedCall {
         label,
+        subject: Some(args.cmd.as_str().into()),
         ask: why.map(|why| ApprovalRequest {
             tool: DEF.name.into(),
             target: shown(&args.cmd).into(),
@@ -353,13 +354,13 @@ mod tests {
     use tokio::time::sleep;
 
     use super::*;
-    use crate::tests::{project_in, session};
+    use crate::tests::{WEB_TIMEOUT, project_in, session};
 
     fn tools(home: &TempDir, timeouts: Timeouts) -> (TempDir, Tools) {
         let (store, session) = session();
         let clock = Arc::new(Ticker::new(move || timeouts));
         let project = project_in(home.path().to_path_buf());
-        (store, Tools::new(&project, clock, session))
+        (store, Tools::new(&project, clock, session, WEB_TIMEOUT))
     }
 
     /// A call that no timer ends.

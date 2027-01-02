@@ -24,6 +24,9 @@ pub type NamedFuture<'a> = Pin<Box<dyn Future<Output = (ToolCall, PreparedCall<'
 pub struct PreparedCall<'a> {
     /// What the call works on, for the user's screen. No control characters.
     pub label: Box<str>,
+    /// What a rule of the user is matched with: the path, the command, the URL or `server:tool`, as it is. `None`
+    /// when no rule can cover the call.
+    pub subject: Option<Box<str>>,
     /// What the user must allow first. With `None` it may run at once.
     pub ask: Option<ApprovalRequest>,
     /// The work. It starts at the first poll and touches exactly what `ask` names.

@@ -32,8 +32,11 @@ oldest half, at most three times, between a `CondenseStart` and a `CondenseEnd`.
 turns, and the turn goes on. `--usage` does not count these calls.
 
 When the model calls tools, the turn runs them in order, records each in the ledger, gives the results back and
-calls the model again. It ends when a step has no calls, or after 50 steps. A tool that fails is an answer to
+calls the model again. It ends when a step has no calls, or after `limits.max_steps` of them. A tool that fails is an answer to
 the model, not the end of the turn.
+
+A call that a rule of the user forbids does not run, and nobody is asked. The model reads why, and the turn goes on. This
+comes first, so no yes, no "always" and no `--yes` opens it.
 
 A call that needs permission waits: the turn sends an `Approval` event, and the call runs only after a yes. An
 "always" also goes to `Settings::remember`, and the same call then runs with no question. A no
@@ -46,7 +49,8 @@ you. `stop_task` is the agent's own tool, because the agent holds that work. `cl
 
 ## Subagents
 
-`start_subagent` gives one task to a subagent: one turn of the same engine, in a task of its own, at most 4 at once. It gets
+`start_subagent` gives one task to a subagent: one turn of the same engine, in a task of its own, at most
+`limits.max_subagents` at once. It gets
 its ledger, context and tools from the `Children` port. Its own rig has no `Children`, so it cannot start another one.
 
 - It runs in the background like a command: a stop of the turn leaves it, `close` and `stop_task` end it, and its end is a
@@ -54,7 +58,7 @@ its ledger, context and tools from the `Children` port. Its own rig has no `Chil
 - Its events carry its own scope, so a frontend can tell them from those of the session.
 - One question is open at a time in the whole session. The other agents wait for the answer.
 - `send_message` reaches it before its next step. One that comes in its last step is not read.
-- It ends after an hour, or after 50 steps.
+- It ends after an hour, or after `limits.max_steps`.
 
 ## Stop
 

@@ -634,6 +634,31 @@ async fn a_private_named_path_opens_only_after_a_yes_and_a_no_keeps_the_turn() {
 }
 
 #[tokio::test]
+async fn a_call_that_a_rule_forbids_does_not_run_and_asks_nobody() {
+    let says = vec![
+        Ok(Frame::Text("ok".into())),
+        Ok(Frame::Done(StopReason::End)),
+    ];
+    let (rig, mut events, mut setup, _) = fakes::setup(vec![says], false);
+    let ctx = fakes::FakeContext::default();
+    let named = std::sync::Arc::clone(&ctx.named);
+    setup.ctx = Box::new(ctx);
+    let agent = Agent::start_session(rig, setup, &CancellationToken::new());
+
+    agent.send(format!("see @{}", fakes::FORBIDDEN)).unwrap();
+    let kinds = turn(&mut events).await;
+    assert!(!kinds.iter().any(|k| matches!(k, EventKind::Approval(_))));
+    assert!(
+        kinds
+            .iter()
+            .any(|k| matches!(k, EventKind::Tool(tool) if tool.failed))
+    );
+    let got = named.lock().unwrap()[0].clone();
+    assert!(got.contains("error: a rule of the user forbids"), "{got}");
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn an_always_is_asked_once_and_a_failed_save_is_shown() {
     let scripts = vec![call_step("", &["peek", "peek"])];
     let (rig, mut events, setup, _) = fakes::setup(scripts, false);
@@ -732,7 +757,7 @@ async fn a_model_that_loops_on_tools_is_stopped() {
     let kinds = turn(&mut events).await;
 
     let tools = kinds.iter().filter(|k| matches!(k, EventKind::Tool(_)));
-    assert_eq!(tools.count(), 50);
+    assert_eq!(tools.count(), fakes::STEPS);
     let end = kinds.last().unwrap();
     let shown = matches!(
         end,

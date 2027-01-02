@@ -22,8 +22,6 @@ use crate::{
     worker::{Input, Worker},
 };
 
-/// Most subagents of one session at the same time. Each one makes model calls of its own.
-const RUNNING_MAX: usize = 4;
 /// Most words of a name.
 const NAME_WORDS: usize = 4;
 /// Most chars of a name.
@@ -37,8 +35,8 @@ pub(crate) const START: ToolDef = ToolDef {
     description: "Give one task to a subagent: another run of you with the same file, shell and web tools, that knows \
                   nothing of this talk. It works in the background while you go on. Its result comes to you by itself \
                   in a [landed] line, so never wait for it or ask for it: do other work, or end your turn. Use it for \
-                  work that stands apart, such as a search through many files, a review or research on the web. At \
-                  most 4 run at once. Two of them must not change the same files.",
+                  work that stands apart, such as a search through many files, a review or research on the web. Only \
+                  a few run at once. Two of them must not change the same files.",
     params: r#"{"type":"object","properties":{"name":{"type":"string","description":"What it works on, in 1 to 3 words"},"instruction":{"type":"string","description":"The whole task: what to do, every fact it needs, and what to give back"},"model":{"type":"string","description":"Only when the user asks for another model: provider/model"},"effort":{"type":"string","enum":["low","medium","high","xhigh","max"],"description":"How much it thinks, like you when left out"}},"required":["name","instruction"]}"#,
 };
 
@@ -71,7 +69,7 @@ struct Message {
 enum StartError {
     NoChildren,
     NoInstruction,
-    TooMany,
+    TooMany(usize),
     Effort(UnknownEffort),
     Model,
     Ledger(LedgerError),
@@ -82,9 +80,9 @@ impl fmt::Display for StartError {
         match self {
             Self::NoChildren => f.write_str("a subagent cannot start another one"),
             Self::NoInstruction => f.write_str("the instruction is empty"),
-            Self::TooMany => write!(
+            Self::TooMany(most) => write!(
                 f,
-                "{RUNNING_MAX} subagents run already, wait for a [landed] line or stop one"
+                "{most} subagents run already, wait for a [landed] line or stop one"
             ),
             Self::Effort(err) => err.fmt(f),
             Self::Model => {
@@ -124,8 +122,9 @@ async fn try_start(w: &mut Worker, args: &Start, name: &str) -> Result<SubagentI
     let running = running
         .iter()
         .filter(|job| matches!(job.id, JobId::Subagent(_)));
-    if running.count() >= RUNNING_MAX {
-        return Err(StartError::TooMany);
+    let most = w.rig.adapters.settings.limits().subagents;
+    if running.count() >= most {
+        return Err(StartError::TooMany(most));
     }
     let params = params(w, args)?;
     let child = children.new_child(&args.instruction, &params);
@@ -257,6 +256,7 @@ pub(crate) fn send(w: &Worker, args: &str) -> PreparedCall<'static> {
 fn said(label: &str, result: Result<String, String>) -> PreparedCall<'static> {
     let failed = result.is_err();
     PreparedCall {
+        subject: None,
         label: label.into(),
         ask: None,
         run: Box::pin(ready(ToolOutput {

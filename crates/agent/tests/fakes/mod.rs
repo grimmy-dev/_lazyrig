@@ -24,8 +24,8 @@ use lazyrig_core::{
 };
 use lazyrig_ports::{
     Background, Child, Children, Clock, Context, ContextError, FoldRequest, FrameStream, Ledger,
-    LedgerError, ModelCall, ModelError, Models, NamedFuture, NotSaved, PrepareFuture, PreparedCall,
-    Settings, Stops, ToolOutput, ToolRunner, Watch,
+    LedgerError, Limits, ModelCall, ModelError, Models, NamedFuture, NotSaved, PrepareFuture,
+    PreparedCall, Settings, Stops, ToolOutput, ToolRunner, Watch,
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -162,6 +162,11 @@ const SYSTEM: &str = "be brief";
 /// The system prompt of a fold.
 const FOLD: &str = "sum up";
 
+/// Model calls in one turn.
+pub const STEPS: usize = 50;
+/// The path that a rule forbids.
+pub const FORBIDDEN: &str = ".forbidden";
+
 /// Remembers what was allowed, and never saves it.
 #[derive(Default)]
 struct FakeSettings(Mutex<Vec<String>>);
@@ -169,6 +174,17 @@ struct FakeSettings(Mutex<Vec<String>>);
 impl Settings for FakeSettings {
     fn system(&self) -> Arc<str> {
         SYSTEM.into()
+    }
+
+    fn limits(&self) -> Limits {
+        Limits {
+            steps: STEPS,
+            subagents: 4,
+        }
+    }
+
+    fn is_denied(&self, tool: &str, subject: &str) -> bool {
+        (tool, subject) == ("peek", FORBIDDEN)
     }
 
     fn is_allowed(&self, tool: &str, arg: &str) -> bool {
@@ -270,6 +286,7 @@ impl ToolRunner for FakeTools {
         Box::pin(async {
             PreparedCall {
                 label: "here".into(),
+                subject: None,
                 ask: (&*call.name == "peek").then(|| ApprovalRequest {
                     tool: "peek".into(),
                     target: ".env".into(),
@@ -317,6 +334,7 @@ impl ToolRunner for FakeTools {
             };
             let ready = PreparedCall {
                 label: path.into(),
+                subject: Some(path.into()),
                 ask: path.starts_with('.').then_some(ask),
                 run: Box::pin(async move {
                     ToolOutput {

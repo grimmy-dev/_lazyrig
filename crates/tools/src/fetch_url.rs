@@ -42,7 +42,6 @@ const URL_MAX: usize = 2 << 10;
 /// Most bytes read of one page.
 const BODY_MAX: usize = 5 << 20;
 /// Longest wait for a page, conversion included.
-const TIME_MAX: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 const REDIRECTS_MAX: usize = 5;
 /// How long a page is read back from the session instead of the web.
 const FRESH: Duration = Duration::from_mins(15);
@@ -95,6 +94,7 @@ pub(crate) fn prepare<'a>(
     session: &Arc<Session>,
     pages: &Arc<Pages>,
     args: &str,
+    time_max: Duration,
     stop: &'a CancellationToken,
 ) -> PreparedCall<'a> {
     let args: Args = match serde_json::from_str(args) {
@@ -113,6 +113,7 @@ pub(crate) fn prepare<'a>(
     let (session, pages) = (Arc::clone(session), Arc::clone(pages));
     PreparedCall {
         label: printable(url.as_str()),
+        subject: Some(url.as_str().into()),
         ask: Some(ApprovalRequest {
             tool: DEF.name.into(),
             target: shown(url.as_str()).into(),
@@ -121,11 +122,11 @@ pub(crate) fn prepare<'a>(
             always: (url.as_str().len() <= ALWAYS_MAX).then(|| url.as_str().into()),
         }),
         run: Box::pin(async move {
-            let work = timeout(TIME_MAX, read(url, session, pages));
+            let work = timeout(time_max, read(url, session, pages));
             match stop.run_until_cancelled(work).await {
                 Some(Ok(Ok(done))) => done,
                 Some(Ok(Err(why))) => failed("", why).run.await,
-                Some(Err(_)) => failed("", ToolError::Slow(TIME_MAX.as_secs())).run.await,
+                Some(Err(_)) => failed("", ToolError::Slow(time_max.as_secs())).run.await,
                 None => failed("", ToolError::Stopped).run.await,
             }
         }),
@@ -388,7 +389,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::tests::session;
+    use crate::tests::{WEB_TIMEOUT, session};
 
     #[test]
     fn only_public_https_and_this_machine_are_opened() {
@@ -438,7 +439,7 @@ mod tests {
         let url = format!("http://localhost:{}{at}", server.address().port());
         let stop = CancellationToken::new();
         let args = serde_json::json!({ "url": url }).to_string();
-        let call = prepare(session, pages, &args, &stop);
+        let call = prepare(session, pages, &args, WEB_TIMEOUT, &stop);
         assert_eq!(
             call.ask.unwrap().always.unwrap().as_ref(),
             url.split('#').next().unwrap()
@@ -502,7 +503,7 @@ mod tests {
                 "/away",
                 ResponseTemplate::new(302).insert_header("location", "http://10.0.0.1/"),
             ),
-            ("/slow", body("text/plain", "x").set_delay(TIME_MAX * 2)),
+            ("/slow", body("text/plain", "x").set_delay(WEB_TIMEOUT * 2)),
         ] {
             let mock = Mock::given(path(at)).respond_with(reply);
             mock.mount(&server).await;

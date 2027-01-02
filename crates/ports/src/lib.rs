@@ -19,7 +19,7 @@ pub use error::{ContextError, LedgerError, ModelError, NotSaved};
 pub use ledger::Ledger;
 pub use mcp_secrets::McpSecrets;
 pub use models::{FrameStream, ModelCall, Models};
-pub use settings::Settings;
+pub use settings::{Limits, Settings};
 pub use tools::{
     Background, NamedFuture, PrepareFuture, PreparedCall, Stops, ToolFuture, ToolOutput, ToolRunner,
 };

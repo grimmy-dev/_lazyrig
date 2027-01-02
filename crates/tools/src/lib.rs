@@ -28,6 +28,7 @@ mod write_file;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use lazyrig_core::{
@@ -84,6 +85,19 @@ const SUBAGENT_DEFS: [ToolDef; 11] = [
 /// Longest label, in chars.
 const LABEL_MAX: usize = 80;
 
+/// The tools whose calls a rule of the user can cover. The others work on nothing that is the user's.
+pub const WITH_RULES: [&str; 9] = [
+    "read_file",
+    "list_dir",
+    "search_files",
+    "edit_file",
+    "write_file",
+    "delete",
+    "shell",
+    "fetch_url",
+    "call_mcp_tool",
+];
+
 /// The tools of one project.
 pub struct Tools {
     /// The project folder. No tool leaves it without a yes from the user.
@@ -101,13 +115,20 @@ pub struct Tools {
     /// What it offers. A call of any other tool fails.
     defs: Vec<ToolDef>,
     servers: Option<Arc<Servers>>,
+    /// How long a web page may take.
+    web_timeout: Duration,
     is_subagent: bool,
 }
 
 impl Tools {
-    /// The tools of `session` for `project`.
+    /// The tools of `session` for `project`. A web page may take as long as `web_timeout`.
     #[must_use]
-    pub fn new(project: &Project, clock: Arc<dyn Clock>, session: Arc<Session>) -> Self {
+    pub fn new(
+        project: &Project,
+        clock: Arc<dyn Clock>,
+        session: Arc<Session>,
+        web_timeout: Duration,
+    ) -> Self {
         Self {
             root: project.dir.clone(),
             memory: Arc::new(project.memory()),
@@ -119,6 +140,7 @@ impl Tools {
             skills: Skills::at(&project.home),
             defs: DEFS.to_vec(),
             servers: None,
+            web_timeout,
             is_subagent: false,
         }
     }
@@ -133,11 +155,16 @@ impl Tools {
 
     /// The tools of a subagent of `session`. What it has read counts for it alone, so it changes no file blindly.
     #[must_use]
-    pub fn for_subagent(project: &Project, clock: Arc<dyn Clock>, session: Arc<Session>) -> Self {
+    pub fn for_subagent(
+        project: &Project,
+        clock: Arc<dyn Clock>,
+        session: Arc<Session>,
+        web_timeout: Duration,
+    ) -> Self {
         Self {
             defs: SUBAGENT_DEFS.to_vec(),
             is_subagent: true,
-            ..Self::new(project, clock, session)
+            ..Self::new(project, clock, session, web_timeout)
         }
     }
 }
@@ -176,7 +203,9 @@ impl ToolRunner for Tools {
                 }
                 "delete" => self.prepare_as::<delete::Args>("delete", args, stop).await,
                 "shell" => shell::prepare(self, args, stops).await,
-                "fetch_url" => fetch_url::prepare(&self.session, &self.pages, args, stop),
+                "fetch_url" => {
+                    fetch_url::prepare(&self.session, &self.pages, args, self.web_timeout, stop)
+                }
                 "recall" => recall::prepare(self, args),
                 "save_memory" => memory::prepare(&self.memory[0], args),
                 "write_todos" => todo::prepare_write(&self.session, args),
@@ -311,6 +340,7 @@ impl Tools {
         };
         PreparedCall {
             label,
+            subject: Some(rule_path(&work).into()),
             ask,
             run: Box::pin(async move {
                 let done = blocking(move |stop| tool.run(&work, stop));
@@ -351,13 +381,18 @@ fn approval(
     })
 }
 
-/// The path as an "always" names it: `./` and the path in the project, or the whole one. `None` when it is too
-/// long, or not UTF-8, because then two files could share a name.
+/// The path as a rule names it: `./` and the path in the project, or the whole one.
+fn rule_path(work: &Work) -> String {
+    match work.path.strip_prefix(&work.root) {
+        Ok(inside) => format!("./{}", inside.to_string_lossy()),
+        Err(_) => work.path.to_string_lossy().into_owned(),
+    }
+}
+
+/// What an "always" for this path covers. `None` when it is too long, or not UTF-8, because then two files could
+/// share a name.
 fn always_path(work: &Work) -> Option<Box<str>> {
-    let path = match work.path.strip_prefix(&work.root) {
-        Ok(inside) => format!("./{}", inside.to_str()?),
-        Err(_) => work.path.to_str()?.to_owned(),
-    };
+    let path = work.path.to_str().map(|_| rule_path(work))?;
     (path.len() <= ALWAYS_MAX).then(|| path.into())
 }
 
@@ -375,6 +410,7 @@ async fn blocking<T: Send + 'static>(
 fn failed<'a>(label: &str, why: ToolError) -> PreparedCall<'a> {
     PreparedCall {
         label: printable(label),
+        subject: None,
         ask: None,
         run: Box::pin(async { output(Err(why)) }),
     }
@@ -429,6 +465,9 @@ pub(crate) mod tests {
         }
     }
 
+    /// Short, so the test of a slow page is fast.
+    pub(crate) const WEB_TIMEOUT: Duration = Duration::from_secs(2);
+
     pub(crate) fn project_in(dir: PathBuf) -> Project {
         Project {
             home: dir.join("home"),
@@ -443,6 +482,7 @@ pub(crate) mod tests {
             &project_in(root),
             Arc::new(Ticker::new(Timeouts::default)),
             session,
+            WEB_TIMEOUT,
         )
     }
 
@@ -548,6 +588,41 @@ pub(crate) mod tests {
             let always = ask.is_some_and(|ask| ask.always.is_some());
             let want = why.is_some_and(|why| !why.contains("with the hidden"));
             assert_eq!(always, want, "{name} {args}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rule_sees_what_a_call_works_on_also_when_it_needs_no_yes() {
+        let (_home, root, tools) = project();
+        fs::write(root.join("a"), "x").unwrap();
+        symlink(root.join("a"), root.join("link")).unwrap();
+        let long = "x".repeat(600);
+        let shell = format!(r#"{{"cmd":"{long}"}}"#);
+        for (name, args, want) in [
+            ("read_file", r#"{"path":"link"}"#, Some("./a")),
+            ("read_file", r#"{"path":"/etc/hosts"}"#, Some("/etc/hosts")),
+            ("list_dir", "{}", Some("./")),
+            ("search_files", r#"{"pattern":"x"}"#, Some("./")),
+            ("write_file", r#"{"path":"b","content":""}"#, Some("./b")),
+            ("delete", r#"{"path":"a"}"#, Some("./a")),
+            ("shell", r#"{"cmd":"ls"}"#, Some("ls")),
+            // Too long for an "always", never for a rule that forbids.
+            ("shell", &shell, Some(&*long)),
+            (
+                "fetch_url",
+                r#"{"url":"https://a.test/b"}"#,
+                Some("https://a.test/b"),
+            ),
+            ("list_plugins", r#"{"what":"skills"}"#, None),
+        ] {
+            let call = call(name, args);
+            let subject = prepare(&tools, &call).await.subject;
+            assert_eq!(subject.as_deref(), want, "{name} {args}");
+            assert_eq!(WITH_RULES.contains(&name), want.is_some(), "{name}");
+        }
+        for name in WITH_RULES {
+            let all = [&DEFS[..], &[mcp::CALL]].concat();
+            assert!(all.iter().any(|def| def.name == name), "{name}");
         }
     }
 
@@ -767,7 +842,7 @@ pub(crate) mod tests {
             }
         }
         let clock = Arc::new(Ticker::new(Timeouts::default));
-        let tools = Tools::new(&project_in("/".into()), clock, session);
+        let tools = Tools::new(&project_in("/".into()), clock, session, WEB_TIMEOUT);
 
         let got = run(&tools, "recall", &json!({"id": "c0000000"})).await;
         let want = "[c0000000]\nuser: fix the bug\nassistant: fixed in lexer.rs\ntools_used(1):\n\
@@ -813,7 +888,7 @@ pub(crate) mod tests {
         let (_home, root, tools) = project();
         let clock = Arc::new(Ticker::new(Timeouts::default));
         let session = Arc::clone(&tools.session);
-        let own = Tools::for_subagent(&project_in(root.clone()), clock, session);
+        let own = Tools::for_subagent(&project_in(root.clone()), clock, session, WEB_TIMEOUT);
         fs::write(root.join("a"), "one\n").unwrap();
         run(&tools, "read_file", &json!({"path": "a"})).await;
         // What the parent has read is new to the subagent.
