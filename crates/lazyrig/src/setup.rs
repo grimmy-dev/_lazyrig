@@ -114,7 +114,7 @@ fn ask(input: &mut impl BufRead, question: &str) -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use lazyrig_config::Defaults;
+    use lazyrig_config::{Defaults, init_path};
 
     use super::*;
 
@@ -150,9 +150,10 @@ mod tests {
     fn an_early_end_and_a_broken_file_change_nothing() {
         let home = tempfile::tempdir().unwrap();
         assert!(declare(home.path(), &mut &b"2\np\n"[..]).is_err());
-        let init = home.path().join(INIT_FILE);
+        let init = init_path(home.path());
         assert!(!init.exists());
 
+        std::fs::create_dir(init.parent().unwrap()).unwrap();
         std::fs::write(&init, "model = = 1").unwrap();
         assert!(!is_needed(&Config::load(home.path(), None).unwrap()));
     }

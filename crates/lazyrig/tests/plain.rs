@@ -14,7 +14,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 /// A fresh home that holds `init`.
 fn home(init: &str) -> TempDir {
     let home = tempfile::tempdir().unwrap();
-    fs::write(home.path().join("init.lua"), init).unwrap();
+    fs::create_dir(home.path().join("config")).unwrap();
+    fs::write(home.path().join("config/init.lua"), init).unwrap();
     home
 }
 
@@ -78,7 +79,7 @@ fn without_a_keyring_the_turn_fails_and_only_the_log_has_details() {
     assert!(stderr.contains("credential, no keyring"), "{stderr}");
     assert!(!stderr.contains("WARN"), "{stderr}");
 
-    let logs = home.path().join("logs");
+    let logs = home.path().join("data/logs");
     assert_eq!(
         fs::metadata(&logs).unwrap().permissions().mode() & 0o777,
         0o700
@@ -267,7 +268,7 @@ async fn provider_add_writes_the_block_and_a_refused_key_is_not_printed() {
         "{stderr}"
     );
     assert!(!stderr.contains("not-a-real-key"), "{stderr}");
-    let init = fs::read_to_string(home.path().join("init.lua")).unwrap();
+    let init = fs::read_to_string(home.path().join("config/init.lua")).unwrap();
     assert!(init.starts_with("-- mine\n"), "{init}");
     assert!(init.contains("providers[\"p\"]"), "{init}");
     assert!(init.ends_with("model = \"p/m1\"\n"), "{init}");

@@ -11,7 +11,7 @@ caller on the runtime wraps one call in `spawn_blocking` and logs errors with it
 | Module | What it does |
 | --- | --- |
 | `lock` | `folder`: one writer at a time in a folder, across processes |
-| `paths` | `ensure_home` makes `$ROOT` with mode `0700`; `project` turns a cwd into a stable key; `Name` is the one checked string you may join under `$ROOT` |
+| `paths` | `ensure_home` makes `$ROOT` with mode `0700` and its two folders; `config_dir` holds the settings, `data_dir` what lazyrig collects; `project` turns a cwd into a stable key; `Name` is the one checked string you may join under `$ROOT` |
 | `write` | `atomic` replaces a file through a temp file and a rename; `create_new` writes only when nothing is there |
 | `temp` | `sweep` removes temp files a crash left behind, older than one hour |
 | `trash` | `put` moves a file or dir to the OS trash and never removes it |
@@ -38,7 +38,7 @@ caller on the runtime wraps one call in `spawn_blocking` and logs errors with it
 use lazyrig_disk::{paths, write};
 
 let home = paths::ensure_home()?;
-write::atomic(&home.join("config.lua"), b"return {}\n")?;
+write::atomic(&paths::config_dir(&home).join("init.lua"), b"-- mine\n")?;
 ```
 
 Errors are one enum, `lazyrig_disk::Error`: `NoHome`, `Invalid`, `Dangling` and `Io`.

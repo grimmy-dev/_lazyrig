@@ -1,12 +1,7 @@
 //! The log file. Nothing here writes to the terminal: that belongs to the frontend.
 
 use std::{
-    backtrace::Backtrace,
-    env,
-    fs::DirBuilder,
-    os::unix::fs::DirBuilderExt,
-    panic,
-    path::{Path, PathBuf},
+    backtrace::Backtrace, env, fs::DirBuilder, os::unix::fs::DirBuilderExt, panic, path::Path,
 };
 
 use anyhow::Context;
@@ -19,17 +14,13 @@ const LEVEL_VAR: &str = "LAZYRIG_LOG";
 /// Days kept, one file each.
 const DAYS: usize = 3;
 
-/// Where the logs of `project` go. Every line's time is UTC, and so is the date in a file name.
-pub(crate) fn dir(project: &Project) -> PathBuf {
-    project.home.join("logs").join(&*project.key)
-}
-
-/// Sends log lines and panics to a file in [`dir`]. Call it once.
+/// Sends log lines and panics to a file in [`Project::logs`]. Every line's time is UTC, and so is the date in a file
+/// name. Call it once.
 ///
 /// # Errors
 /// Fails when the file cannot be made. The run can go on without a log.
 pub(crate) fn init(project: &Project, debug: bool) -> anyhow::Result<()> {
-    let file = open(&dir(project))?;
+    let file = open(&project.logs())?;
     // The MCP library can quote what a server sent.
     let level = if debug {
         "warn,rmcp=off,lazyrig=debug"

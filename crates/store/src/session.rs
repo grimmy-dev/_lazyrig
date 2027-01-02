@@ -364,7 +364,7 @@ pub(crate) mod tests {
         };
         let got = store.resume(SessionId::mint(), &params).map(drop);
         assert!(matches!(got, Err(StoreError::NotFound(_))), "{got:?}");
-        assert!(!home.path().join("projects/p-1/sessions").exists());
+        assert!(!home.path().join("data/projects/p-1/sessions").exists());
     }
 
     #[test]

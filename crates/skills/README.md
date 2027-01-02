@@ -5,7 +5,7 @@ place that knows where they are and how such a file looks.
 
 | Call | Does |
 | --- | --- |
-| `Skills::link_shared` | makes `$ROOT/skills` a link to `~/.agents/skills`, when that folder exists |
+| `Skills::link_shared` | makes `$ROOT/data/skills` a link to `~/.agents/skills`, when that folder exists |
 | `Skills::list` | every skill with its description |
 | `Skills::load` | the instructions of one skill, and where its other files are |
 
@@ -20,7 +20,7 @@ skill at once. A skill tells the model what to do, so read it before you install
 
 ## Rules
 
-- A `$ROOT/skills` with something in it stays as it is, and is then the only place that is read.
+- A `$ROOT/data/skills` with something in it stays as it is, and is then the only place that is read.
 - The name of a skill is the name of its folder, `a-z 0-9 _ -`. A command such as `/help` wins over a skill with that name.
 - `disable-model-invocation: true` in the head means that only you can load it.
 - A `SKILL.md` that is a link out of its folder is refused, because a skill from the network could name a key that way.

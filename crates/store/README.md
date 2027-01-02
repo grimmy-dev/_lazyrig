@@ -7,7 +7,7 @@ inside; a caller sees typed values only.
 them back for each turn.
 
 ```
-$ROOT/projects/<project key>/
+$ROOT/data/projects/<project key>/
 ├── sessions.db             sessions and messages, mode 0600
 └── sessions/<session id>/
     ├── .lock               held while the session is open; its text is the holder's pid

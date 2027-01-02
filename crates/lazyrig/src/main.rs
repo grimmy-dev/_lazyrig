@@ -86,8 +86,7 @@ async fn run(started: Instant) -> ExitCode {
 
     tracing::info!(code, uptime = ?started.elapsed(), "exit");
     if let (CRASHED, Ok(project)) = (code, &project) {
-        let logs = logging::dir(project);
-        eprintln!("lazyrig crashed · log: {}", logs.display());
+        eprintln!("lazyrig crashed · log: {}", project.logs().display());
     }
     ExitCode::from(code)
 }

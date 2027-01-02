@@ -862,7 +862,7 @@ pub(crate) mod tests {
     async fn the_model_loads_a_skill_unless_only_the_user_may() {
         let (_home, root, tools) = project();
         for (name, more) in [("plan", ""), ("deploy", "disable-model-invocation: true\n")] {
-            let dir = root.join("home/skills").join(name);
+            let dir = root.join("home/data/skills").join(name);
             fs::create_dir_all(&dir).unwrap();
             let text = format!("---\ndescription: to {name}\n{more}---\nhow to {name}\n");
             fs::write(dir.join("SKILL.md"), text).unwrap();

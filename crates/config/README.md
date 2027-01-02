@@ -3,7 +3,7 @@
 The user's lua settings, checked and typed, what they allowed for good, and the project's instructions for the model. It implements the `Settings`
 port, so the agent reads provider records and a system prompt and never sees lua or a file.
 
-The settings are in `$ROOT/init.lua`, read once at start:
+The settings are in `$ROOT/config/init.lua`, read once at start:
 
 ```lua
 providers.gemini = {
@@ -41,7 +41,7 @@ Keys never go in this file.
 
 ## Lasting permissions
 
-An "always" adds one line to `$ROOT/projects/<project>/lua/permissions.lua`:
+An "always" adds one line to `$ROOT/data/projects/<project>/lua/permissions.lua`:
 
 ```lua
 return {
@@ -69,7 +69,7 @@ The system prompt is built once at start: `src/system.md`, the name of the proje
 - An `@other.md` line is not followed.
 - The model can write the file like any other. It counts from the next start.
 
-After that come the kept facts: `$ROOT/memory/MEMORY.md`, yours for every project, then the one of the project. They are
+After that come the kept facts: `$ROOT/data/memory/MEMORY.md`, yours for every project, then the one of the project. They are
 read on each turn. [`tools`](../tools/README.md) says how the model saves one.
 
 ## Adding a provider

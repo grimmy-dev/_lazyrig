@@ -5,7 +5,7 @@ use std::{path::Path, process, sync::Arc, time::Instant};
 use anyhow::bail;
 use lazyrig_agent::{Adapters, Agent, Rig, Setup};
 use lazyrig_auth::Auth;
-use lazyrig_config::{Config, Defaults, INIT_FILE};
+use lazyrig_config::{Config, Defaults, init_path};
 use lazyrig_context::SessionContext;
 use lazyrig_core::{prompt::Retry, provider::EntityParams, scope::Scope, time::Timeouts};
 use lazyrig_disk::paths::{self, Project};
@@ -82,7 +82,7 @@ pub(crate) async fn boot(
             "no model is set. Declare a provider and a model in {}:\n\n  \
              providers.<name> = {{ dialect = \"chat-completions\", base_url = \"https://...\" }}\n  \
              model = \"<name>/<model id>\"",
-            project.home.join(INIT_FILE).display()
+            init_path(&project.home).display()
         );
     };
 
@@ -277,7 +277,9 @@ mod tests {
             "providers.p = {{ dialect = 'chat-completions', base_url = '{}' }}\nmodel = 'p/m1'",
             server.uri()
         );
-        fs::write(home.path().join(INIT_FILE), init).unwrap();
+        let file = init_path(home.path());
+        fs::create_dir(file.parent().unwrap()).unwrap();
+        fs::write(file, init).unwrap();
         let project = Project {
             home: home.path().to_path_buf(),
             dir: home.path().canonicalize().unwrap(),

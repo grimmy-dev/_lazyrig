@@ -17,7 +17,7 @@ use lazyrig_core::{
     mcp::McpServer,
     provider::{EntityParams, ProviderRecord},
 };
-use lazyrig_disk::paths::Project;
+use lazyrig_disk::paths::{self, Project};
 use lazyrig_ports::{NotSaved, Settings};
 
 pub use add::{AddError, NewProvider, add_provider};
@@ -25,8 +25,14 @@ use permissions::Permissions;
 use sections::Sections;
 pub use sections::{Defaults, Limits};
 
-/// The settings file under `$ROOT`. Lua errors name it too.
+/// The name of the settings file. Lua errors name it too.
 pub const INIT_FILE: &str = "init.lua";
+
+/// Where the settings file is in `home`. It may not exist.
+#[must_use]
+pub fn init_path(home: &Path) -> PathBuf {
+    paths::config_dir(home).join(INIT_FILE)
+}
 
 /// `init.lua` could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -187,7 +193,7 @@ impl Settings for Config {
 
 /// The text of `init.lua` in `home`, empty when there is no file.
 fn read_init(home: &Path) -> Result<String, ConfigError> {
-    let path = home.join(INIT_FILE);
+    let path = init_path(home);
     match fs::read_to_string(&path) {
         Ok(text) => Ok(text),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
@@ -207,7 +213,9 @@ mod tests {
         assert_eq!(*config.defaults(), Defaults::Unset);
         assert!(config.warnings().is_empty(), "{:?}", config.warnings());
 
-        fs::write(home.path().join(INIT_FILE), b"\xff\xfe").unwrap();
+        let init = init_path(home.path());
+        fs::create_dir(init.parent().unwrap()).unwrap();
+        fs::write(init, b"\xff\xfe").unwrap();
         assert!(Config::load(home.path(), None).is_err());
     }
 

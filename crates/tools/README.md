@@ -93,12 +93,12 @@ not the talk, and a skill that it loads does not stay in the session. What it ha
 
 ## Memory
 
-- `save_memory` writes `$ROOT/projects/<project>/memory/<name>.md`, and one line for it in `MEMORY.md` there. The lines
+- `save_memory` writes `$ROOT/data/projects/<project>/memory/<name>.md`, and one line for it in `MEMORY.md` there. The lines
   go out with the system prompt from the next turn on, and `recall m:<name>` gives the whole fact.
 - It never asks, so you see all of the text that it saves. Read it: a web page can talk the model into keeping
   something false, and each later session would then believe it. Delete the file and its line to forget a fact.
 - Known secrets are masked first.
-- `$ROOT/memory/` is the same for every project, and yours alone: lazyrig reads it and never writes there.
+- `$ROOT/data/memory/` is the same for every project, and yours alone: lazyrig reads it and never writes there.
 
 ## Bounds
 

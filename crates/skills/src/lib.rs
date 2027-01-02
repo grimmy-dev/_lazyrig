@@ -11,7 +11,7 @@ use std::{
 };
 
 use head::Head;
-use lazyrig_disk::paths::Name;
+use lazyrig_disk::paths::{self, Name};
 
 /// The file that makes a folder a skill.
 const FILE: &str = "SKILL.md";
@@ -64,11 +64,11 @@ pub struct Skills {
 }
 
 impl Skills {
-    /// The skills in lazyrig's home `root`.
+    /// The skills in lazyrig's `home`.
     #[must_use]
-    pub fn at(root: &Path) -> Self {
+    pub fn at(home: &Path) -> Self {
         Self {
-            dir: root.join("skills"),
+            dir: paths::data_dir(home).join("skills"),
         }
     }
 
@@ -198,7 +198,8 @@ mod tests {
     fn the_shared_folder_is_used_in_place_and_an_own_one_is_kept() {
         let tmp = tempfile::tempdir().unwrap();
         let (root, user) = (tmp.path().join("root"), tmp.path().join("user"));
-        fs::create_dir_all(root.join("skills")).unwrap();
+        let own = paths::data_dir(&root).join("skills");
+        fs::create_dir_all(&own).unwrap();
         let skills = Skills::at(&root);
         // Nothing is shared yet.
         skills.link_shared(&user).unwrap();
@@ -209,8 +210,8 @@ mod tests {
         skills.link_shared(&user).unwrap();
         assert_eq!(skills.load("tdd").unwrap().unwrap().text, "body");
 
-        fs::remove_file(root.join("skills")).unwrap();
-        write(&root.join("skills"), "mine", "body");
+        fs::remove_file(&own).unwrap();
+        write(&own, "mine", "body");
         skills.link_shared(&user).unwrap();
         assert!(skills.load("tdd").unwrap().is_none());
         assert_eq!(skills.list().unwrap().len(), 1);
@@ -219,11 +220,11 @@ mod tests {
     #[test]
     fn a_skill_cannot_name_a_file_outside_its_folder() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("skills");
+        let dir = paths::data_dir(tmp.path()).join("skills");
         write(&dir, "good", "---\ndescription: d\n---\nbody");
         fs::write(dir.join("good/more.md"), "x").unwrap();
         write(&dir, "large", &"x".repeat(70 << 10));
-        fs::write(tmp.path().join("key"), "secret").unwrap();
+        fs::write(paths::data_dir(tmp.path()).join("key"), "secret").unwrap();
         fs::create_dir_all(dir.join("bad")).unwrap();
         symlink("../../key", dir.join("bad").join(FILE)).unwrap();
         fs::create_dir_all(dir.join("empty")).unwrap();

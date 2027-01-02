@@ -17,6 +17,10 @@ pub use name::Name;
 
 /// Dir under `$HOME` when `$LAZYRIG_HOME` is not set.
 const DOT_DIR: &str = ".lazyrig";
+/// The folder of settings. Nothing in it changes by itself, so the user can keep it with their dotfiles.
+const CONFIG_DIR: &str = "config";
+/// The folder of what lazyrig collects. The user never has to edit a file in it.
+const DATA_DIR: &str = "data";
 /// The list of kept facts in a memory folder.
 pub const MEMORY_INDEX: &str = "MEMORY.md";
 /// Mode for `$ROOT`: owner only.
@@ -43,28 +47,51 @@ pub struct Project {
 }
 
 impl Project {
-    /// The folder of the project's own data under `$ROOT`. It may not exist yet.
+    /// The folder of the project's own data. It may not exist yet.
     #[must_use]
     pub fn data(&self) -> PathBuf {
-        self.home.join("projects").join(&*self.key)
+        data_dir(&self.home).join("projects").join(&*self.key)
+    }
+
+    /// The folder of the project's logs. It may not exist yet.
+    #[must_use]
+    pub fn logs(&self) -> PathBuf {
+        data_dir(&self.home).join("logs").join(&*self.key)
     }
 
     /// The folders of kept facts: the model's for this project, then the user's own for every project.
     #[must_use]
     pub fn memory(&self) -> [PathBuf; 2] {
-        [self.data().join("memory"), self.home.join("memory")]
+        [
+            self.data().join("memory"),
+            data_dir(&self.home).join("memory"),
+        ]
     }
 }
 
-/// Creates `$ROOT` and its parents, then sets it to `0700` when group or other bits are set.
-/// A symlinked `$ROOT` is followed, so the target holds the data.
+/// The folder of settings in `home`, which is `$ROOT`.
+#[must_use]
+pub fn config_dir(home: &Path) -> PathBuf {
+    home.join(CONFIG_DIR)
+}
+
+/// The folder of what lazyrig collects in `home`, which is `$ROOT`.
+#[must_use]
+pub fn data_dir(home: &Path) -> PathBuf {
+    home.join(DATA_DIR)
+}
+
+/// Creates `$ROOT` with its two folders, then sets it to `0700` when group or other bits are set.
+/// A symlink in place of any of the three is followed, so the target holds the files.
 ///
 /// # Errors
 /// [`Error::NoHome`] when neither `$LAZYRIG_HOME` nor `$HOME` is set;
 /// [`Error::Io`] when a create, stat or chmod fails.
 pub fn ensure_home() -> Result<PathBuf> {
     let home = home()?;
-    fs::create_dir_all(&home).map_err(|e| io(&home, e))?;
+    for dir in [config_dir(&home), data_dir(&home)] {
+        fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
+    }
     let mode = fs::metadata(&home)
         .map_err(|e| io(&home, e))?
         .permissions()

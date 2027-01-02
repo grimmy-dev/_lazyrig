@@ -50,7 +50,7 @@ lazyrig --plain
 ```
 
 The first start asks for a provider and its key. I test with Gemini. The key goes in the OS
-keyring, and the rest in `~/.lazyrig/init.lua`, where you can change it:
+keyring, and the rest in `~/.lazyrig/config/init.lua`, where you can change it:
 
 ```lua
 providers.gemini = {
@@ -79,8 +79,9 @@ cargo fmt --check
 
 ## Data
 
-lazyrig keeps its data in `~/.lazyrig`, mode `0700`. Set `LAZYRIG_HOME` to use another dir, which is how I
-keep a dev build away from my real sessions.
+lazyrig keeps everything in `~/.lazyrig`, mode `0700`. Your settings are in `config/`, and nothing there changes by
+itself, so you can keep it with your dotfiles. What lazyrig collects is in `data/`. Set `LAZYRIG_HOME` to use another
+dir, which is how I keep a dev build away from my real sessions.
 
 ## License
 

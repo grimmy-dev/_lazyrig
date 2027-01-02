@@ -19,7 +19,7 @@ session ended into an exit code. It is the only crate that names a concrete adap
 
 `/model` changes the model of the open session from its next turn on. The next session starts on the one in `init.lua`.
 
-Each run is a new session, saved in `~/.lazyrig/projects/<project>/sessions.db`. A run with no message leaves
+Each run is a new session, saved in `~/.lazyrig/data/projects/<project>/sessions.db`. A run with no message leaves
 no session.
 
 `lazyrig -r` lists the last 20 sessions of the current folder, and `lazyrig --plain -r <id>` goes on with one. Each
@@ -29,7 +29,7 @@ the whole talk again, but not the old tool results, so it reads a file again bef
 ## Run
 
 The first start asks for a provider: Gemini, or the name, URL and model of any other that speaks the OpenAI chat
-completions format. It writes them to `~/.lazyrig/init.lua`, then asks for the key with no echo and saves it in the
+completions format. It writes them to `~/.lazyrig/config/init.lua`, then asks for the key with no echo and saves it in the
 keyring. It asks on the terminal, so the lines of a piped script wait for the session. With no terminal it exits with 2.
 
 ```sh
@@ -72,7 +72,7 @@ With no answer, such as offline, it says so and saves the key.
 
 ## Log
 
-Each project has one log file a day in `~/.lazyrig/logs/<project>/`, and the last three stay. Times are UTC.
+Each project has one log file a day in `~/.lazyrig/data/logs/<project>/`, and the last three stay. Times are UTC.
 Nothing is logged to the terminal, so a frontend owns the whole screen.
 
 | Line | Tells |

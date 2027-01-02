@@ -7,7 +7,7 @@ use lazyrig_disk::write;
 use mlua::Value;
 
 use crate::{
-    ConfigError, Defaults, INIT_FILE, eval, read_init,
+    ConfigError, Defaults, INIT_FILE, eval, init_path, read_init,
     sections::{self, Sections},
 };
 
@@ -55,7 +55,7 @@ pub enum AddError {
 /// # Errors
 /// See [`AddError`].
 pub fn add_provider(home: &Path, new: &NewProvider<'_>) -> Result<(), AddError> {
-    let (path, text) = (home.join(INIT_FILE), read_init(home)?);
+    let (path, text) = (init_path(home), read_init(home)?);
     let after = with_provider(text, new)?;
     Ok(write::atomic(&path, after.as_bytes())?)
 }
