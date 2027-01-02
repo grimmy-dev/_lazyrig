@@ -13,6 +13,7 @@ session ended into an exit code. It is the only crate that names a concrete adap
 | `provider.rs` | `provider add`: a registry record into `plugins.lua`, then its key |
 | `sessions.rs` | the project's sessions, for `-r` and `/sessions` |
 | `control.rs` | own the open session, turn frontend commands into calls on it, change to another one |
+| `git.rs` | the branch of the project, and whether a file changed |
 | `mcp.rs` | `mcp key`: save a secret of an MCP server |
 | `subagents.rs` | make what a subagent works with |
 | `ask.rs` | answer what a frontend asks: sessions, usage, tasks, model, skills, MCP servers, settings |

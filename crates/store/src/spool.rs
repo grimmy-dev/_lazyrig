@@ -2,7 +2,7 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
@@ -46,6 +46,34 @@ impl Session {
             Err(e) => Err(error::io(&path)(e)),
         }
     }
+
+    /// At most the last `max` bytes of a kept output, from the start of a line on. `None` when this session has none
+    /// with that id.
+    ///
+    /// # Errors
+    /// Fails when the file is there and cannot be read.
+    pub fn output_end(&self, id: ToolId, max: u64) -> Result<Option<Vec<u8>>, StoreError> {
+        let path = path(&self.dir.join(FOLDER), id);
+        match read_end(&path, max) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(error::io(&path)(e)),
+        }
+    }
+}
+
+fn read_end(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    let mut file = fs::File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(max);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    // It can grow while it is read.
+    file.take(max).read_to_end(&mut bytes)?;
+    if start > 0 {
+        let line = bytes.iter().position(|&b| b == b'\n');
+        bytes.drain(..line.map_or(0, |at| at + 1));
+    }
+    Ok(bytes)
 }
 
 /// The number after the last output in `dir`.
@@ -168,6 +196,12 @@ mod tests {
         assert_eq!(ready, "a\npassword=[redacted]\nb");
         assert_eq!(session.output(id).unwrap().unwrap(), ready.as_bytes());
         assert_eq!(session.output("tzzzzzzz".parse().unwrap()).unwrap(), None);
+        for (max, want) in [(1000, &*ready), (4, "b"), (1, "b"), (0, "")] {
+            let end = session.output_end(id, max).unwrap().unwrap();
+            assert_eq!(end, want.as_bytes(), "{max}");
+        }
+        let none = session.output_end("tzzzzzzz".parse().unwrap(), 9);
+        assert_eq!(none.unwrap(), None);
 
         // As after a restart.
         *session.next_output.lock() = None;

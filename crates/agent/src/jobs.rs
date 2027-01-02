@@ -1,6 +1,11 @@
 //! The commands and subagents that run on while the turns go by.
 
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use lazyrig_core::{
@@ -138,7 +143,9 @@ impl Jobs {
     }
 
     fn push(&mut self, id: JobId, label: Box<str>, cancel: CancellationToken, end: End) {
-        self.running.0.lock().push((Running { id, label }, cancel));
+        let since = Instant::now();
+        let job = Running { id, label, since };
+        self.running.0.lock().push((job, cancel));
         self.ends.push(end);
     }
 

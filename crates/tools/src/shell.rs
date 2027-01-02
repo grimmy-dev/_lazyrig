@@ -98,13 +98,11 @@ pub(crate) async fn prepare<'a>(tools: &Tools, args: &str, stops: Stops<'a>) -> 
         Ok(checked) => checked,
         Err(err) => return failed("", err),
     };
-    let mut label = printable(&args.cmd);
     if args.background {
         why = why.map(|why| format!("{why}, and it runs on in the background"));
-        label = format!("{label} (in the background)").into();
     }
     PreparedCall {
-        label,
+        label: printable(&args.cmd),
         subject: Some(args.cmd.as_str().into()),
         ask: why.map(|why| ApprovalRequest {
             tool: DEF.name.into(),

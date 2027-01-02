@@ -24,6 +24,7 @@ The screens of lazyrig: `tui` has the whole terminal, `plain` reads and writes l
 | `mod` | the loop, the meaning of each key, and the terminal: taken once, given back on every way out |
 | `model` | everything the screen shows, and the only place where it changes; it reads no clock and touches no terminal |
 | `talk` | the blocks of the conversation and their rows; new text reads only the last line again |
+| `background` | what goes on in the background, and how the keys reach it |
 | `change` | the changed lines of a file as rows |
 | `input` | the text field |
 | `text` | what may reach the screen, how wide it is, and where a row ends |
@@ -36,6 +37,9 @@ The screens of lazyrig: `tui` has the whole terminal, `plain` reads and writes l
 | `ctrl-j`, `shift-⏎` | a new line |
 | `esc` | stops the turn, says no to all questions, or goes back to the end |
 | `pageup`, `pagedown`, `ctrl-u`, `ctrl-d`, `ctrl-end` | scroll |
+| `↓` in the last row of the input | marks a count; `←` `→` move, `⏎` opens its list, `esc` goes back |
+| `x` in a list | stops the marked subagent or command |
+| `⏎` on a command in the list | shows the end of its output, read once a second while it is open |
 | `ctrl-c` | empties the input; in an empty one, twice quits |
 | `y`, `n`, `a`, or `↑` `↓` and `⏎` | answer a question |
 
@@ -47,10 +51,14 @@ The screens of lazyrig: `tui` has the whole terminal, `plain` reads and writes l
   plain too, never in a pipe.
 - All of a question can be read: what does not fit scrolls. Of a change over 200 lines it says how many are missing. Below 40 × 17 cells nothing is shown and no yes counts.
 - While a turn runs you can write, and `⏎` keeps the text in the input. Commands work, but not `/clear` or `/resume <id>`.
-- It draws only after a change, at most 60 times a second. At rest that is once a minute, for the clock.
+- It draws only after a change, at most 60 times a second. At rest that is once a minute, for the clock, and once a
+  second while something runs in the background.
 - Calls with no text between them are one block, with one line for each kind: `Reading 3 files`, then `Read 3 files`. A call
   that did not run says why: `Run make · your rule forbids it`.
 - A change of a file shows its lines. Changes of the same file with nothing between them are one block with one total.
+- The status line shows the git branch, with a `*` when a file changed, then how many subagents, commands and MCP servers
+  run. On a narrow screen the folder goes first, then the branch. A count never goes.
+- When the marked row of a list ends by itself, `x` does nothing for half a second, so it never stops the next one.
 - The plan of the model is one line above the activity: `plan 2/4 · Run the parser tests`.
 - No control character of a model, a file or a paste reaches the terminal.
 - A change of a setting counts from the next start.

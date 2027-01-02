@@ -150,7 +150,8 @@ impl Output {
 }
 
 /// `text` as a terminal would leave it: no color codes, and only the last state of a progress line.
-pub(crate) fn clean(text: &str) -> String {
+#[must_use]
+pub fn clean(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut line_start = 0;
     let mut chars = text.chars().peekable();

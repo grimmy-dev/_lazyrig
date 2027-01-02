@@ -4,6 +4,7 @@ mod ask;
 mod boot;
 mod cli;
 mod control;
+mod git;
 mod keys;
 mod logging;
 mod mcp;

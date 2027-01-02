@@ -334,11 +334,17 @@ async fn a_background_job_reports_its_end_and_can_be_stopped() {
     assert_eq!(
         ends,
         [
-            ("serve", CallEnd::Done),
+            ("serve", CallEnd::Started),
             ("stop_task", CallEnd::Failed),
             ("stop_task", CallEnd::Done)
         ]
     );
+    // A start tells of each stop too, with the name of what stops.
+    let starts = kinds.iter().filter_map(|kind| match kind {
+        EventKind::ToolStart(run) if &*run.name == "stop_task" => Some(&*run.label),
+        _ => None,
+    });
+    assert_eq!(starts.collect::<Vec<_>>(), ["t0000009", "serve"]);
     assert!(agent.running().is_empty());
     // The one who stopped it knows, so its end is no news.
     assert!(

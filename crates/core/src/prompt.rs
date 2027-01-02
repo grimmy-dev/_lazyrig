@@ -1,6 +1,6 @@
 //! Model input and output: messages, steps and stream frames.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::id::JobId;
 
@@ -161,6 +161,8 @@ pub struct Running {
     pub id: JobId,
     /// The command or the name, on one line and cut when long.
     pub label: Box<str>,
+    /// When it started.
+    pub since: Instant,
 }
 
 /// Why an attempt is tried again.

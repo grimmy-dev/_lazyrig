@@ -90,13 +90,15 @@ impl Input {
         }
     }
 
-    /// One row down, when the text is `columns` wide.
-    pub(super) fn down(&mut self, columns: usize) {
+    /// One row down, when the text is `columns` wide. False when the cursor is in the last one.
+    pub(super) fn down(&mut self, columns: usize) -> bool {
         let rows = rows(&self.text, columns);
         let row = self.row(&rows);
-        if row + 1 < rows.len() {
+        let has_next = row + 1 < rows.len();
+        if has_next {
             self.move_row(&rows, row, row + 1);
         }
+        has_next
     }
 
     /// What to draw in `columns` and at most `max` rows. The cursor is always in it.
@@ -239,12 +241,12 @@ mod tests {
             ("a\nb| cd\ne", Input::end, "a\nb cd|\ne"),
             // Six columns wide.
             ("one two| three", |i| i.up(6), "one| two three"),
-            ("on|e two", |i| i.down(6), "one tw|o"),
-            ("one two|", |i| i.down(6), "one two|"),
+            ("on|e two", |i| assert!(i.down(6)), "one tw|o"),
+            ("one two|", |i| assert!(!i.down(6)), "one two|"),
             // The end of the row above is the start of this one.
             ("abcdef\nxyzabcdef|", |i| i.up(6), "abcdef\nxyz|abcdef"),
             ("ab\n日本|", |i| i.up(6), "ab|\n日本"),
-            ("abc|\n日本", |i| i.down(6), "abc\n日|本"),
+            ("abc|\n日本", |i| assert!(i.down(6)), "abc\n日|本"),
         ] {
             let mut input = input(before);
             key(&mut input);

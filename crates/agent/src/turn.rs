@@ -410,7 +410,8 @@ pub(crate) async fn run_call(
         let refused = permit(w, cancel, name, ask, said).await?;
         refused.map(|why| (why, CallEnd::NotAllowed))
     };
-    if refused.is_none() {
+    // `stop_task` has told of its start itself.
+    if refused.is_none() && name != STOP_TASK.name {
         let run = ToolRun {
             name: name.into(),
             label: label.clone(),
@@ -444,6 +445,7 @@ pub(crate) async fn run_call(
         background,
     } = done;
 
+    let goes_on = background.is_some();
     // Before anything can fail: from here on the close waits for its end.
     if let Some(job) = background {
         w.jobs.add(job);
@@ -467,6 +469,7 @@ pub(crate) async fn run_call(
     let end = match refused {
         Some((_, end)) => end,
         None if failed => CallEnd::Failed,
+        None if goes_on => CallEnd::Started,
         None => CallEnd::Done,
     };
     w.emit(EventKind::Tool(Box::new(ToolDone {
@@ -568,6 +571,19 @@ async fn stop_task(w: &mut Worker, args: &str) -> PreparedCall<'static> {
     let args: serde_json::Value = serde_json::from_str(args).unwrap_or_default();
     let id = args.get("id").and_then(|id| id.as_str());
     let id = id.and_then(|id| id.trim().parse::<JobId>().ok());
+    let running = w.jobs.running();
+    let job = running.iter().find(|job| Some(job.id) == id);
+    let label: Box<str> = match (job, id) {
+        (Some(job), _) => job.label.clone(),
+        (None, Some(id)) => id.to_string().into(),
+        (None, None) => Box::default(),
+    };
+    // Before the wait for its end, which can take seconds.
+    let run = ToolRun {
+        name: STOP_TASK.name.into(),
+        label: label.clone(),
+    };
+    w.emit(EventKind::ToolStart(Box::new(run))).await;
     let ended = match id {
         Some(id) => w.jobs.stop(id).await,
         None => None,
@@ -586,7 +602,7 @@ async fn stop_task(w: &mut Worker, args: &str) -> PreparedCall<'static> {
     };
     PreparedCall {
         subject: None,
-        label: id.map(|id| id.to_string().into()).unwrap_or_default(),
+        label,
         ask: None,
         run: Box::pin(ready(ToolOutput {
             text,

@@ -547,6 +547,7 @@ mod tests {
         let job = Running {
             id: "t0000004".parse().unwrap(),
             label: "npm run dev".into(),
+            since: std::time::Instant::now(),
         };
         ctx.build(&[job], "\n## @a\n1\tx").unwrap();
         let live = "\n## @a\n1\tx\n## LIVE\nshell t0000004 running npm run dev";

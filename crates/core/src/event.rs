@@ -223,6 +223,8 @@ pub struct ToolDone {
 pub enum CallEnd {
     /// It did its work.
     Done,
+    /// It started a command that goes on in the background.
+    Started,
     /// It gave an error back.
     Failed,
     /// It did not run: the user said no, or nobody was there to allow it.

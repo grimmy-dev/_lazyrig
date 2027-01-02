@@ -1,10 +1,9 @@
 //! Paints the [`Model`]. From the top: the conversation, what runs, the input or a question, the status line, and the
 //! line with the keys and the clock. The places are those of the mock.
 
-use lazyrig_core::{
-    event::{ApprovalRequest, CallEnd},
-    scope::Scope,
-};
+use std::time::Instant;
+
+use lazyrig_core::event::{ApprovalRequest, CallEnd};
 use ratatui::{
     buffer::Buffer,
     layout::{Position, Rect},
@@ -18,10 +17,11 @@ use crate::{
 };
 
 use super::{
+    background::{Focus, Group},
     change::{ChangeRow, Sign, add_rows},
-    model::{Model, Now, Question, Subject, Turn},
+    model::{Model, Now, Question, Stops, Subject, Turn},
     talk::{Content, Kind, Row, State},
-    text::{cut, drawn, rows, width},
+    text::{clean, cut, drawn, rows, width},
     theme::Theme,
 };
 
@@ -31,6 +31,17 @@ const MIN: (u16, u16) = (40, 17);
 const ROOMY: u16 = 30;
 /// Where the text starts, and how much stays free at the right.
 const SIDE: u16 = 2;
+/// Most rows and columns of a list.
+const LIST_MAX: usize = 5;
+const TABLE_MAX: usize = 112;
+/// Columns of a name in a list with more to tell, of a time and of tokens.
+const NAME: usize = 18;
+const TIME: u16 = 11;
+const TOKENS: u16 = 9;
+/// Rows of an open output, when there is room.
+const OUTPUT_MIN: u16 = 8;
+/// Most columns of a branch.
+const BRANCH_MAX: usize = 30;
 /// Time a dot is on, and then off.
 const BLINK: u128 = 500;
 
@@ -52,34 +63,49 @@ pub(super) fn draw(
     }
 
     let air = u16::from(area.height >= ROOMY);
+    // What is over the rows that the input can have: the conversation, the waiting line, the plan and the activity.
+    let above = 6 + 4 * air;
     let status = area.height - 2 - air;
     pen.status_line(model, status);
     let waiting = model.questions.len().saturating_sub(1);
     if let Some(question) = model.questions.front_mut() {
         let notice = model.notice.as_ref().map(|notice| notice.text);
-        let top = pen.question(question, waiting, notice, status);
+        let top = pen.question(question, waiting, notice, now, status);
         // One row stays free above the question.
         pen.talk(model, now, top - 1);
         pen.last_line(model, now, area.height - 1);
         return None;
     }
 
-    let (top, cursor) = pen.input(model, status);
-    let has_more = model.turn.is_some() || model.plan().is_some();
+    let bottom = match model.jobs.focus() {
+        Focus::List(group) => pen.list(model, group, now, status, status - above - 3),
+        Focus::Output => pen.output(model, now, status, status - above - 3),
+        Focus::Input | Focus::Count(_) => status,
+    };
+    let (top, cursor) = pen.input(model, bottom, bottom - above - 2);
+    let waits = !model.jobs.waits_for().is_empty();
+    let has_more = model.turn.is_some() || model.plan().is_some() || waits;
     let activity = top - 1 - if has_more { air } else { 0 };
     if let Some(turn) = &model.turn {
         pen.activity(turn, now, activity);
     }
     let mut end = activity;
-    if let Some((done, next)) = model.plan() {
-        let y = activity - 1 - air;
-        pen.plan(&done, next, y);
-        end = y - air;
+    if waits || model.plan().is_some() {
+        end -= air;
+        if let Some((done, next)) = model.plan() {
+            end -= 1;
+            pen.plan(&done, next, end);
+        }
+        if waits {
+            end -= 1;
+            pen.waiting(model, now, end);
+        }
+        end -= air;
     }
     pen.talk(model, now, end);
     pen.notice(model, activity);
     pen.last_line(model, now, area.height - 1);
-    Some(cursor)
+    (model.jobs.focus() == Focus::Input).then_some(cursor)
 }
 
 /// Writes on the screen in the colors of the theme.
@@ -140,19 +166,7 @@ impl Pen<'_> {
         self.fill(0, y, self.right(), 1, self.theme.raised);
         let tabs = self.put(1, y, " main ", self.theme.tab());
 
-        let keys: &[(&str, &str)] = match (model.questions.front(), &model.turn) {
-            (Some(question), _) if question.is_long => {
-                &[("pgup pgdn", "scroll"), ("ctrl-c", "quit")]
-            }
-            (Some(_), _) => &[("ctrl-c", "quit")],
-            (None, Some(_)) => &[("esc", "stop"), ("pgup", "scroll"), ("ctrl-c", "quit")],
-            (None, None) => &[
-                // shift-⏎ does it too, but not in every terminal.
-                ("ctrl-j", "new line"),
-                ("pgup", "scroll"),
-                ("ctrl-c", "quit"),
-            ],
-        };
+        let keys = keys(model);
         // Three columns stand in front of each key, and in front of the clock.
         let size = |keys: &[(&str, &str)]| {
             let one = |(key, what): &(&str, &str)| 3 + columns_of(key) + 1 + columns_of(what);
@@ -175,7 +189,8 @@ impl Pen<'_> {
         }
     }
 
-    /// The model and its effort, the folder, and how much of the context is used.
+    /// The model and its effort, the folder, the git branch, how much of the context is used, and what runs in the
+    /// background.
     fn status_line(&mut self, model: &Model, y: u16) {
         let name = model.info.as_ref().map(|info| {
             // The provider is in `/model`.
@@ -185,31 +200,190 @@ impl Pen<'_> {
                 .map_or(&*info.model, |(_, id)| id);
             format!("{model} {}", info.effort.name())
         });
+        let branch = model.branch.as_ref().map(|branch| {
+            let star = if branch.has_changes { "*" } else { "" };
+            format!("{}{star}", cut(&clean(&branch.name), BRANCH_MAX))
+        });
         let context = format!("ctx {}", tokens(model.context));
-        let all = [name, Some(model.folder.clone()), Some(context)];
-        let size = |parts: &[String]| parts.iter().map(|part| width(part) + 3).sum::<usize>();
-        let mut parts: Vec<String> = all.into_iter().flatten().collect();
-        if size(&parts) > usize::from(self.right() - 2) {
-            // The folder goes first.
-            parts.remove(parts.len() - 2);
+        let counts = Group::ALL.map(|group| match (model.jobs.count(group), group) {
+            (0, _) => None,
+            (count, Group::Agents) => Some(format!("{count} agent{}", plural(count))),
+            (count, Group::Shells) => Some(format!("{count} shell{}", plural(count))),
+            (count, Group::Servers) => Some(format!("{count} mcp")),
+        });
+        let mut parts = [name, Some(model.folder.clone()), branch, Some(context)];
+        let size = |parts: &[Option<String>]| {
+            let parts = parts.iter().flatten();
+            parts.map(|part| width(part) + 3).sum::<usize>()
+        };
+        // On a narrow screen the folder goes first, then the branch. A count never goes.
+        for part in [1, 2, 3, 0] {
+            if size(&parts) + size(&counts) > usize::from(self.right() - 2) {
+                parts[part] = None;
+            }
         }
+        let parts = parts.into_iter().flatten().map(|part| (part, None));
+        let counts = counts.into_iter().zip(Group::ALL);
+        let counts = counts.filter_map(|(part, group)| part.map(|part| (part, Some(group))));
+        let focus = model.jobs.focus();
         let mut x = 1;
-        for (i, part) in parts.iter().enumerate() {
+        for (i, (part, group)) in parts.chain(counts).enumerate() {
             if i > 0 {
                 x = self.put(x, y, "┊", self.theme.line);
             }
-            x = self.put(x, y, &format!(" {part} "), self.theme.faint);
+            let is_marked = match (focus, group) {
+                (Focus::Count(marked) | Focus::List(marked), Some(group)) => marked == group,
+                (Focus::Output, Some(group)) => group == Group::Shells,
+                _ => false,
+            };
+            x = if is_marked {
+                let style = Style::new().fg(self.theme.bright).bg(self.theme.marked);
+                self.put(x, y, &format!("›{part} "), style)
+            } else {
+                let color = group.map_or(self.theme.faint, |_| self.theme.dim_cyan);
+                self.put(x, y, &format!(" {part} "), color)
+            };
         }
     }
 
-    /// The input with its two rules, the lower one right above `bottom`. Gives the row of the upper one, and the
+    /// The subagents and commands that run, and for how long the oldest one does.
+    fn waiting(&mut self, model: &Model, now: &Now, y: u16) {
+        let theme = self.theme;
+        let (muted, text) = (theme.muted, theme.text);
+        let agents = model.jobs.rows(Group::Agents);
+        let shells = model.jobs.count(Group::Shells);
+        let names = match &agents[..] {
+            [] => String::new(),
+            [one] => one.name.to_owned(),
+            [one, two] => format!("{}, {}", one.name, two.name),
+            many => format!("{} subagents", many.len()),
+        };
+        let commands = match (agents.is_empty(), shells) {
+            (_, 0) => String::new(),
+            (true, count) => format!("{count} shell{}", plural(count)),
+            (false, count) => format!(" · {count} shell{}", plural(count)),
+        };
+        let oldest = model.jobs.waits_for().iter().map(|job| job.since).min();
+        let time = oldest.map(|oldest| format!(" · {}", ran(now, oldest)));
+        let rest = commands + &time.unwrap_or_default();
+        // It moves only when something else on the screen does.
+        let since = model.turn.as_ref().map(|turn| turn.since);
+        let dot = if is_lit(since, now) { "●" } else { " " };
+        let pieces = [(dot, theme.yellow), (" waiting for ", muted)];
+        let x = self.put_all(SIDE, y, &pieces);
+        let room = usize::from(self.right() - SIDE - x).saturating_sub(width(&rest));
+        self.put_all(x, y, &[(&cut(&names, room), text), (&rest, muted)]);
+    }
+
+    /// The list of a group, right above `bottom` and at most `max` rows high. Gives its first row.
+    fn list(&mut self, model: &Model, group: Group, now: &Now, bottom: u16, max: u16) -> u16 {
+        let theme = self.theme;
+        let (rows, marked) = (model.jobs.rows(group), model.jobs.marked());
+        // The names of the lists, and an empty row on both sides of the rows.
+        let shown = rows.len().min(LIST_MAX).min(usize::from(max - 3));
+        let top = bottom - 3 - count(shown);
+        let mut x = SIDE;
+        for other in Group::ALL {
+            let style = if other == group {
+                theme.tab()
+            } else {
+                Style::new().fg(theme.muted).bg(theme.surface)
+            };
+            x = self.put(x, top, &format!(" {} ", other.name()), style) + 1;
+        }
+        // The marked row is always in view.
+        let first = (marked + 1).saturating_sub(shown);
+        if rows.len() > shown {
+            self.put_right(
+                top,
+                &format!("{} of {}", marked + 1, rows.len()),
+                theme.muted,
+            );
+        }
+
+        let columns = (self.columns() + 2).min(TABLE_MAX);
+        for (y, (i, row)) in (top + 2..).zip(rows.iter().enumerate().skip(first).take(shown)) {
+            let color = if i == marked {
+                self.fill(1, y, count(columns), 1, theme.marked);
+                self.put(SIDE, y, "›", theme.primary);
+                theme.bright
+            } else {
+                theme.text
+            };
+            // From the right: the tokens, the time, and then what has room.
+            let mut end = count(columns);
+            if let Some(used) = row.tokens {
+                let used = format!("↓{}", tokens(used));
+                self.put(end - columns_of(&used), y, &used, theme.muted);
+                end -= TOKENS;
+            }
+            if let Some(since) = row.since {
+                let time = ran(now, since);
+                self.put(end - columns_of(&time), y, &time, theme.muted);
+                end -= TIME;
+            }
+            let x = self.put(SIDE + 2, y, "● ", theme.cyan);
+            let room = usize::from(end.saturating_sub(x));
+            let has_detail = !row.detail.is_empty() && room > 2 * NAME;
+            let name = cut(row.name, if has_detail { NAME } else { room });
+            self.put(x, y, &name, color);
+            if has_detail {
+                let detail = cut(&row.detail, room - NAME - 2);
+                self.put(x + count(NAME) + 2, y, &detail, theme.muted);
+            }
+        }
+        top
+    }
+
+    /// The end of what a command printed, right above `bottom` and at most `max` rows high. Gives its first row.
+    fn output(&mut self, model: &Model, now: &Now, bottom: u16, max: u16) -> u16 {
+        let theme = self.theme;
+        let Some(output) = model.jobs.output() else {
+            return bottom;
+        };
+        let text = match output.text.as_deref() {
+            None => "",
+            Some("") => "nothing printed yet",
+            Some(text) => text.trim_end(),
+        };
+        // The command, and an empty row on both sides of the text.
+        let high = (self.buf.area.height * 4 / 10)
+            .min(max)
+            .max(OUTPUT_MIN.min(max));
+        let all = count(text.lines().count());
+        let height = (all + 3).clamp(OUTPUT_MIN.min(max), high);
+        let top = bottom - height;
+        let (state, color) = match &output.end {
+            None => (format!("running {}", ran(now, output.since)), theme.cyan),
+            Some(how) => (how.to_string(), theme.muted),
+        };
+        let room = self.columns().saturating_sub(width(&state) + 2);
+        let strong = Style::new().fg(theme.bright).add_modifier(Modifier::BOLD);
+        let x = self.put(SIDE, top, &cut(&output.command, room), strong);
+        let x = self.put(x, top, &format!("  {state}"), color);
+        let started = now.at.saturating_duration_since(output.since);
+        if let Ok(started) = now.local.checked_sub(started) {
+            let text = format!("  since {}", model.hours.time(&started));
+            if x + columns_of(&text) <= self.right() - SIDE {
+                self.put(x, top, &text, theme.muted);
+            }
+        }
+        let skipped = all.saturating_sub(height - 3);
+        for (y, line) in (top + 2..).zip(text.lines().skip(skipped.into())) {
+            let line = cut(line, self.columns() - 2);
+            self.put(SIDE + 2, y, &line, theme.muted);
+        }
+        top
+    }
+
+    /// The input with its two rules, the lower one right above `bottom`, and at most `max` rows of text. Gives the row of the upper one, and the
     /// place of the cursor.
-    fn input(&mut self, model: &mut Model, bottom: u16) -> (u16, Position) {
+    fn input(&mut self, model: &mut Model, bottom: u16, max: u16) -> (u16, Position) {
         // `› ` stands in front of the text.
         let x = SIDE + 2;
         model.columns = self.columns() - 2;
-        let max = if self.buf.area.height < ROOMY { 6 } else { 10 };
-        let view = model.input.view(model.columns, max);
+        let most = if self.buf.area.height < ROOMY { 6 } else { 10 };
+        let view = model.input.view(model.columns, most.min(max.into()));
         let height = count(view.rows.len());
         let top = bottom - height - 2;
         self.rule(top, view.above, '↑');
@@ -293,16 +467,15 @@ impl Pen<'_> {
     fn talk(&mut self, model: &mut Model, now: &Now, end: u16) {
         let columns = count(self.columns());
         let since = model.turn.as_ref().map(|turn| turn.since);
-        let ran = since.map(|since| now.at.saturating_duration_since(since));
         // A turn that waits for the user does not move.
         let waits = !model.questions.is_empty();
-        let is_lit = ran.is_none_or(|ran| waits || (ran.as_millis() / BLINK).is_multiple_of(2));
+        let is_lit = waits || is_lit(since, now);
         model.talk.fit(columns.into(), usize::from(end - 2));
         for (y, row) in model.talk.view() {
             let y = 1 + count(y);
             let x = SIDE + count(row.kind.indent());
             let is_running = row.state == State::Running
-                || row.kind == Kind::Answer && row.is_last && ran.is_some();
+                || row.kind == Kind::Answer && row.is_last && since.is_some();
             let (lead, lead_color) = match row.kind {
                 Kind::Answer | Kind::Work if is_running => {
                     (if is_lit { "●" } else { " " }, self.theme.primary)
@@ -413,12 +586,13 @@ impl Pen<'_> {
         question: &mut Question,
         waiting: usize,
         notice: Option<&str>,
+        now: &Now,
         bottom: u16,
     ) -> u16 {
         let theme = self.theme;
         let (title, body, texts) = match &question.subject {
-            Subject::Call { scope, request, .. } => {
-                let (title, in_title) = self.title(request, *scope);
+            Subject::Call { who, request, .. } => {
+                let (title, in_title) = self.title(request, who.as_deref());
                 let texts = [&*always(request), "Yes", "No"].map(str::to_owned);
                 (title, self.body(request, in_title), texts)
             }
@@ -426,7 +600,7 @@ impl Pen<'_> {
                 let them = if stops.len() == 1 { "it" } else { "them" };
                 let yes = format!("Yes, stop {them} and close");
                 let texts = [String::new(), yes, "No, stay".to_owned()];
-                (self.closing_title(), self.closing_body(stops), texts)
+                (self.closing_title(), self.closing_body(stops, now), texts)
             }
         };
         let choices = question.choices();
@@ -522,16 +696,18 @@ impl Pen<'_> {
     }
 
     /// What stops, each with its kind.
-    fn closing_body(&self, stops: &[(Box<str>, &str)]) -> Vec<BodyRow> {
+    fn closing_body(&self, stops: &[Stops], now: &Now) -> Vec<BodyRow> {
         let theme = self.theme;
         let room = self.columns().saturating_sub(4);
-        let row = |(what, kind): &(Box<str>, &str)| {
-            let what = cut(what, room.saturating_sub(width(kind) + 1)).into_owned();
+        let row = |stops: &Stops| {
+            let gap = if stops.kind.is_empty() { "" } else { " " };
+            let rest = format!("{gap}{} · {}", stops.kind, ran(now, stops.since));
+            let what = cut(&stops.what, room.saturating_sub(width(&rest)));
             BodyRow {
                 pieces: vec![
                     ("  ● ".to_owned(), theme.cyan),
-                    (what, theme.text),
-                    (format!(" {kind}"), theme.muted),
+                    (what.into_owned(), theme.text),
+                    (rest, theme.muted),
                 ],
                 ground: theme.surface,
             }
@@ -540,7 +716,7 @@ impl Pen<'_> {
     }
 
     /// The first line of a question, and whether it has room for what the call works on.
-    fn title(&self, request: &ApprovalRequest, scope: Scope) -> (Vec<(String, Style)>, bool) {
+    fn title(&self, request: &ApprovalRequest, who: Option<&str>) -> (Vec<(String, Style)>, bool) {
         let theme = self.theme;
         let what = words(&request.tool).map_or(&*request.tool, |words| words.ask);
         let mut after = Vec::new();
@@ -549,8 +725,8 @@ impl Pen<'_> {
             after.push((format!(" −{}", change.removed), theme.red.into()));
         }
         after.push((format!("  {}", request.why), theme.muted.into()));
-        if scope != Scope::Session {
-            after.push((format!("  for {scope}"), theme.text.into()));
+        if let Some(who) = who {
+            after.push((format!("  for {who}"), theme.text.into()));
         }
 
         let size: usize = after.iter().map(|(text, _)| width(text)).sum();
@@ -623,6 +799,41 @@ impl Pen<'_> {
     }
 }
 
+/// The keys that work now.
+fn keys(model: &Model) -> &'static [(&'static str, &'static str)] {
+    if let Some(question) = model.questions.front() {
+        return if question.is_long {
+            &[("pgup pgdn", "scroll"), ("ctrl-c", "quit")]
+        } else {
+            &[("ctrl-c", "quit")]
+        };
+    }
+    let is_over = model
+        .jobs
+        .output()
+        .is_some_and(|output| output.end.is_some());
+    match (model.jobs.focus(), &model.turn) {
+        (Focus::Count(_), _) => &[("⏎", "open list"), ("←→", "next"), ("esc", "input")],
+        (Focus::List(Group::Agents), _) => &[("↑↓", "select"), ("x", "stop"), ("esc", "back")],
+        (Focus::List(Group::Shells), _) => &[
+            ("↑↓", "select"),
+            ("⏎", "output"),
+            ("x", "stop"),
+            ("esc", "back"),
+        ],
+        (Focus::List(Group::Servers), _) => &[("←→", "other lists"), ("esc", "back")],
+        (Focus::Output, _) if is_over => &[("esc", "back")],
+        (Focus::Output, _) => &[("x", "stop"), ("esc", "back")],
+        (Focus::Input, Some(_)) => &[("esc", "stop"), ("pgup", "scroll"), ("ctrl-c", "quit")],
+        (Focus::Input, None) => &[
+            // shift-⏎ does it too, but not in every terminal.
+            ("ctrl-j", "new line"),
+            ("pgup", "scroll"),
+            ("ctrl-c", "quit"),
+        ],
+    }
+}
+
 /// One row between the title of a question and its answers.
 struct BodyRow {
     /// What stands there, each piece in its color.
@@ -645,6 +856,24 @@ fn always(request: &ApprovalRequest) -> String {
     }
 }
 
+/// For how long something runs.
+fn ran(now: &Now, since: Instant) -> String {
+    whole(now.at.saturating_duration_since(since))
+}
+
+/// Whether a dot that blinks shows now. With nothing that runs it stays.
+fn is_lit(since: Option<Instant>, now: &Now) -> bool {
+    since.is_none_or(|since| {
+        let ran = now.at.saturating_duration_since(since);
+        (ran.as_millis() / BLINK).is_multiple_of(2)
+    })
+}
+
+/// The end of a word for that many.
+fn plural(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
+
 /// `1.2K`, and `48K` with no zero behind it.
 fn tokens(count: u64) -> String {
     short(count).replace(".0", "")
@@ -652,8 +881,7 @@ fn tokens(count: u64) -> String {
 
 /// `1 more line`, `3 more lines`.
 fn more(count: usize) -> String {
-    let s = if count == 1 { "" } else { "s" };
-    format!("{count} more line{s}")
+    format!("{count} more line{}", plural(count))
 }
 
 fn columns_of(text: &str) -> u16 {
@@ -667,10 +895,9 @@ fn count(cells: usize) -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use lazyrig_core::{
         event::{CallEnd, EventKind, FileChange, ToolDone, ToolRun},
+        id::{JobId, SubagentId, ToolId},
         ledger::TodoItem,
         prompt::Running,
         provider::Effort,
@@ -680,10 +907,10 @@ mod tests {
     use super::*;
     use crate::{
         calls::tests::ended,
-        protocol::ModelInfo,
+        protocol::{Background, Branch, ModelInfo},
         tui::{
             model::{
-                Effect, Press,
+                Edit, Effect, Press,
                 tests::{asks, ends, later, model, of_session, type_in},
             },
             theme::Depth,
@@ -914,6 +1141,7 @@ mod tests {
         let job = |id: &str, label: &str| Running {
             id: id.parse().unwrap(),
             label: label.into(),
+            since: now.at,
         };
         let mut model = ready();
         let jobs = vec![
@@ -926,8 +1154,8 @@ mod tests {
             "",
             "  Close lazyrig?  this stops",
             "",
-            "    ● cli-callers subagent",
-            "    ● cargo watch -x check shell",
+            "    ● cli-callers subagent · 0s",
+            "    ● cargo watch -x check shell · 0s",
             "",
             "    y  Yes, stop them and close",
             "  › n  No, stay",
@@ -937,5 +1165,104 @@ mod tests {
             "  m1 high ┊ parser ┊ ctx 0",
         ];
         assert_eq!(got[16..28], want);
+    }
+
+    #[test]
+    fn background_work_stands_where_the_mock_has_it() {
+        let start = Instant::now();
+        let now = later(start, 124_000);
+        let id: SubagentId = "sa000001".parse().unwrap();
+        let job = |id: JobId, label: &str| Running {
+            id,
+            label: label.into(),
+            since: start,
+        };
+        let watch: ToolId = "t0000001".parse().unwrap();
+        let background = Background {
+            jobs: vec![
+                job(JobId::Subagent(id), "cli-callers"),
+                job(JobId::Shell(watch), "cargo watch -x check"),
+                job(JobId::Shell("t0000002".parse().unwrap()), "npm run dev"),
+            ],
+            servers: vec![("github".into(), Some(12))],
+        };
+        let mut model = ready();
+        model.branch = Some(Branch {
+            name: "fix/input".into(),
+            has_changes: true,
+        });
+        let name = "cli-callers".into();
+        model.event(of_session(EventKind::SubagentStart { id, name }), &now);
+        model.set_background(background, &now);
+        let got = screen(&mut model, &now, (80, 30));
+        assert_eq!(got[20], "  ● waiting for cli-callers · 2 shells · 2m 04s");
+        let counts = "ctx 0 ┊ 1 agent ┊ 2 shells ┊ 1 mcp";
+        assert_eq!(
+            got[27],
+            format!("  m1 high ┊ parser ┊ fix/input* ┊ {counts}")
+        );
+
+        let down = Press::Edit(Edit::Down);
+        for key in [&down, &Press::Edit(Edit::Right), &Press::Enter, &down] {
+            model.press(key.clone(), &now);
+        }
+        let got = screen(&mut model, &now, (60, 30));
+        let want = [
+            "   agents   shells   mcp",
+            "",
+            // The time ends where the text does, two columns from the edge.
+            &format!("    {:<48}2m 04s", "● cargo watch -x check"),
+            &format!("  › {:<48}2m 04s", "● npm run dev"),
+            "",
+            "  m1 high ┊ ctx 0 ┊ 1 agent ┊›2 shells ┊ 1 mcp",
+        ];
+        assert_eq!(got[22..28], want);
+        assert!(
+            got[29].contains("⏎ output   x stop   esc back"),
+            "{}",
+            got[29]
+        );
+
+        model.press(Press::Edit(Edit::Up), &now);
+        model.press(Press::Enter, &now);
+        let lines: String = (1..=40)
+            .flat_map(|n| [n.to_string(), "\n".to_owned()])
+            .collect();
+        model.jobs.set_output(watch, Ok(Some(lines)));
+        let got = screen(&mut model, &now, (80, 30));
+        assert_eq!(
+            got[15],
+            "  cargo watch -x check  running 2m 04s  since 10:39 AM"
+        );
+        assert_eq!((&*got[17], &*got[25]), ("    32", "    40"));
+        // Each place fits on the smallest screen too, below a long text with a turn and a plan.
+        for _ in 0..3 {
+            model.press(Press::Escape, &now);
+        }
+        assert_eq!(model.jobs.focus(), Focus::Input);
+        let step = TodoItem {
+            text: "a".into(),
+            done: false,
+        };
+        model.event(of_session(EventKind::Todo([step].into())), &now);
+        type_in(&mut model, "go", &now);
+        model.press(Press::Enter, &now);
+        model.press(Press::Paste("a\n".repeat(20)), &now);
+        for key in [
+            &down,
+            &Press::Edit(Edit::Right),
+            &Press::Enter,
+            &Press::Enter,
+        ] {
+            for size in [MIN, (80, 30)] {
+                let got = screen(&mut model, &now, size);
+                let has = |what: &str| got.iter().any(|row| row.contains(what));
+                assert!(
+                    has("waiting for") && has("plan 0/1") && has("esc"),
+                    "{got:#?}"
+                );
+            }
+            model.press(key.clone(), &now);
+        }
     }
 }

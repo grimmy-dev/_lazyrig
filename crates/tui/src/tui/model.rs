@@ -22,11 +22,12 @@ use crate::{
     compose::{Parsed, Slash, parse},
     live::whole,
     plain::{notice, reason},
-    protocol::{Command, ModelInfo},
+    protocol::{Background, Branch, Command, ModelInfo},
     slash::Outcome,
 };
 
 use super::{
+    background::Jobs,
     input::Input,
     talk::{Kind, Talk},
     text::clean,
@@ -35,7 +36,7 @@ use super::{
 /// How long a notice stays, also the one that asks for a second ctrl-c.
 const NOTICE: Duration = Duration::from_secs(3);
 /// So long no key was pressed before one can answer a question. The user can be in the middle of a word.
-const PAUSE: Duration = Duration::from_millis(500);
+pub(super) const PAUSE: Duration = Duration::from_millis(500);
 /// Time between two pictures while a turn runs.
 const PICTURE: Duration = Duration::from_millis(80);
 /// What the model does, in a word. Each turn takes the next one.
@@ -154,12 +155,21 @@ pub(super) enum Subject {
     /// A call that may run or not.
     Call {
         id: AskId,
-        /// Who asks.
         scope: Scope,
+        /// The name of the subagent that asks. `None` for the session itself.
+        who: Option<Box<str>>,
         request: Box<ApprovalRequest>,
     },
-    /// The end of the session. Holds what stops then, each with its kind.
-    Close(Vec<(Box<str>, &'static str)>),
+    /// The end of the session, and what stops then.
+    Close(Vec<Stops>),
+}
+
+/// Something that stops when the session ends.
+pub(super) struct Stops {
+    pub(super) what: Box<str>,
+    /// A shell or a subagent. Empty for the turn.
+    pub(super) kind: &'static str,
+    pub(super) since: Instant,
 }
 
 /// The keys that answer a question.
@@ -219,6 +229,11 @@ pub(super) struct Model {
     pub(super) talk: Talk,
     pub(super) input: Input,
     pub(super) turn: Option<Turn>,
+    pub(super) jobs: Jobs,
+    /// The git branch of the project, when it has one.
+    pub(super) branch: Option<Branch>,
+    /// A turn can have changed files. The runner takes it.
+    pub(super) wants_branch: bool,
     /// The steps of the model. Empty with no plan.
     plan: Box<[TodoItem]>,
     /// The first one is on the screen, the others wait.
@@ -259,6 +274,9 @@ impl Model {
             talk: Talk::new(change_max),
             input: Input::default(),
             turn: None,
+            jobs: Jobs::new(),
+            branch: None,
+            wants_branch: true,
             plan: Box::default(),
             questions: VecDeque::new(),
             allowed: Allowed::default(),
@@ -290,7 +308,8 @@ impl Model {
         let moves = self.turn.is_some() && self.questions.is_empty();
         let picture = moves.then(|| now + PICTURE);
         let notice = self.notice.as_ref().map(|notice| notice.until);
-        picture.into_iter().chain(notice).min()
+        let jobs = self.jobs.next_change(now);
+        picture.into_iter().chain(notice).chain(jobs).min()
     }
 
     /// How far the plan is, and its next step. `None` with no plan.
@@ -315,6 +334,12 @@ impl Model {
         }
         if !self.questions.is_empty() {
             return self.press_in_question(press, now);
+        }
+        if let Some(effect) = self.jobs.press(&press, now.at) {
+            if matches!(effect, Effect::Send(_)) {
+                self.say("it is asked to stop", now);
+            }
+            return effect;
         }
         match press {
             Press::Char(c) => self.write(c.encode_utf8(&mut [0; 4]), now),
@@ -344,7 +369,12 @@ impl Model {
             Edit::Home => input.home(),
             Edit::End => input.end(),
             Edit::Up => input.up(self.columns),
-            Edit::Down => input.down(self.columns),
+            Edit::Down => {
+                // Below the last row stand the counts.
+                if !input.down(self.columns) {
+                    self.jobs.enter();
+                }
+            }
         }
     }
 
@@ -393,11 +423,16 @@ impl Model {
     /// Ends the session, or asks first when that stops work. `running` is what runs in the background.
     pub(super) fn close(&mut self, running: Vec<Running>, now: &Now) -> Effect {
         self.is_closing = false;
-        let turn = self
-            .turn
-            .is_some()
-            .then(|| ("the turn that runs".into(), ""));
-        let running = running.into_iter().map(|job| (job.label, job.id.kind()));
+        let turn = self.turn.as_ref().map(|turn| Stops {
+            what: "the turn that runs".into(),
+            kind: "",
+            since: turn.since,
+        });
+        let running = running.into_iter().map(|job| Stops {
+            what: job.label,
+            kind: job.id.kind(),
+            since: job.since,
+        });
         let stops: Vec<_> = turn.into_iter().chain(running).collect();
         if stops.is_empty() {
             return Effect::Quit;
@@ -556,6 +591,11 @@ impl Model {
         }
     }
 
+    /// What runs in the background now.
+    pub(super) fn set_background(&mut self, now: Background, at: &Now) {
+        self.jobs.update(now, at.at);
+    }
+
     /// Shows a short text for a moment.
     fn say(&mut self, text: &'static str, now: &Now) {
         self.notice = Some(Notice {
@@ -602,6 +642,8 @@ impl Model {
         self.talk.clear();
         self.plan = Box::default();
         self.questions.clear();
+        self.jobs = Jobs::new();
+        self.wants_branch = true;
         (self.turn, self.context) = (None, 0);
         self.talk.push(Kind::Header, header);
         if let Some(id) = left {
@@ -613,13 +655,27 @@ impl Model {
     /// Something happened in an agent. Gives the answer to a question that the user has answered before.
     pub(super) fn event(&mut self, event: Event, now: &Now) -> Option<Command> {
         let scope = event.scope;
+        let agent = match scope {
+            Scope::Subagent(id) => Some(id),
+            _ => None,
+        };
+        self.jobs.event(&event.kind, agent);
         match event.kind {
             EventKind::Approval(id, request) => {
                 if self.allowed.covers(&request) {
                     return Some(Command::Answer(id, Answer::Yes));
                 }
                 self.rings |= self.bells.approval;
-                let subject = Subject::Call { id, scope, request };
+                let name = agent.map(|id| match self.jobs.name_of(id) {
+                    Some(name) => name.into(),
+                    None => id.to_string().into(),
+                });
+                let subject = Subject::Call {
+                    id,
+                    scope,
+                    who: name,
+                    request,
+                };
                 self.questions.push_back(Question::new(subject));
                 self.open_question(now);
             }
@@ -708,6 +764,7 @@ impl Model {
     fn end_turn(&mut self, status: Status, took: Duration, cut: Option<Cut>, now: &Now) {
         // What it says about the turn is over too.
         self.notice.take_if(|notice| !notice.asks_to_quit);
+        self.wants_branch = true;
         self.talk.stop_calls();
         self.rings |= self.bells.ends_turn(took);
         let failure = self.turn.take().and_then(|turn| turn.failure);
@@ -966,6 +1023,7 @@ pub(super) mod tests {
         let job = || Running {
             id: "sa000001".parse().unwrap(),
             label: "callers".into(),
+            since: start,
         };
         assert!(matches!(model().close(Vec::new(), &now), Effect::Quit));
         for (key, want) in [

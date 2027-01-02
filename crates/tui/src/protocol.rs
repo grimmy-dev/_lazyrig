@@ -4,6 +4,7 @@ use std::time::SystemTime;
 
 use lazyrig_core::{
     event::{Answer, AskId, Event},
+    id::ToolId,
     prompt::Running,
     provider::Effort,
     usage::Report,
@@ -42,6 +43,12 @@ pub enum Ask {
     Usage(UsageOf, Reply<Report>),
     /// The commands and subagents that run in the background.
     Tasks(Reply<Vec<Running>>),
+    /// What goes on in the background, MCP servers too.
+    Background(Reply<Background>),
+    /// The end of what a command in the background printed. `None` when nothing is kept.
+    OutputEnd(ToolId, Reply<Option<String>>),
+    /// The git branch of the project. `None` when it is in no repository.
+    Branch(Reply<Option<Branch>>),
     /// Stop the one with this id.
     StopTask(Box<str>, Reply<()>),
     /// What the next turn runs on.
@@ -67,6 +74,24 @@ pub enum Ask {
         /// Where the answer goes.
         reply: Reply<ConfigChange>,
     },
+}
+
+/// What goes on in the background.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub struct Background {
+    /// The commands and subagents, oldest first.
+    pub jobs: Vec<Running>,
+    /// The MCP servers that run, each with its number of tools once it was asked.
+    pub servers: Vec<(Box<str>, Option<usize>)>,
+}
+
+/// A git branch.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Branch {
+    /// Its name, or the start of the commit when there is none.
+    pub name: Box<str>,
+    /// A file differs from the last commit, or is new.
+    pub has_changes: bool,
 }
 
 /// What [`Ask::Usage`] adds up.

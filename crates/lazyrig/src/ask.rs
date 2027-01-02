@@ -8,16 +8,19 @@ use lazyrig_ports::Settings;
 use lazyrig_skills::Skill;
 use lazyrig_store::{SessionId, StoreError};
 use lazyrig_tui::protocol::{
-    Ask, ChangeRow, ConfigChange, ModelInfo, Opened, ServerRow, SkillRow, UsageOf,
+    Ask, Background, ChangeRow, ConfigChange, ModelInfo, Opened, ServerRow, SkillRow, UsageOf,
 };
 
 use crate::{
     boot::{Host, Open},
-    sessions,
+    git, sessions,
 };
 
 /// Most problems of an imported file that are shown.
 const PROBLEMS_SHOWN: usize = 5;
+
+/// Most bytes read of the end of an output. Enough for a whole screen.
+const OUTPUT_MAX: u64 = 16 << 10;
 
 /// Why not, for the user.
 type Refused = Box<str>;
@@ -45,6 +48,26 @@ pub(crate) fn answer(host: &Host, open: &mut Open, question: Ask) {
         }
         Ask::Tasks(reply) => {
             let _ = reply.send(Ok(open.agent.running()));
+        }
+        Ask::Background(reply) => {
+            let servers = host.servers.list().into_iter();
+            let servers = servers.filter(|server| server.is_running);
+            let tools = |server: ServerInfo| (server.name, server.tools.map(|tools| tools.len()));
+            let _ = reply.send(Ok(Background {
+                jobs: open.agent.running(),
+                servers: servers.map(tools).collect(),
+            }));
+        }
+        Ask::OutputEnd(id, reply) => {
+            let end = open.session.output_end(id, OUTPUT_MAX);
+            let text = |bytes: Vec<u8>| lazyrig_tools::clean(&String::from_utf8_lossy(&bytes));
+            let _ = reply.send(end.map(|end| end.map(text)).map_err(refused));
+        }
+        Ask::Branch(reply) => {
+            let dir = host.project.dir.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = reply.send(Ok(git::branch(&dir)));
+            });
         }
         Ask::StopTask(id, reply) => {
             let is_stopping = id.parse().is_ok_and(|id| open.agent.stop_task(id));

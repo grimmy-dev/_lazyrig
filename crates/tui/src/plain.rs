@@ -32,7 +32,7 @@ use tokio::{
 use crate::{
     allowed::Allowed,
     bells::{BELL, Bells},
-    calls::{Calls, problem, words},
+    calls::{Calls, place, problem, words},
     clock::Hours,
     live::{Live, TICK, WORKING},
     markdown::Painter,
@@ -280,7 +280,7 @@ impl<W: AsyncWrite + Unpin> Screen<W> {
         if self.activity == Activity::Calls || change.is_some() {
             self.begin(Part::Work).await;
             let code = match tool.end {
-                CallEnd::Done => GREY,
+                CallEnd::Done | CallEnd::Started => GREY,
                 CallEnd::Failed => RED,
                 CallEnd::NotAllowed | CallEnd::Forbidden => YELLOW,
             };
@@ -985,9 +985,9 @@ fn asked_lines(request: &ApprovalRequest) -> String {
 /// The stderr line of a tool call.
 fn tool_line(tool: &ToolDone) -> String {
     let done = words(&tool.name).map_or(&*tool.name, |words| words.after(tool.end));
-    let problem = problem(tool.end);
+    let (place, problem) = (place(tool.end), problem(tool.end));
     format!(
-        "  {}{}{problem} · {}",
+        "  {}{place}{}{problem} · {}",
         format!("{done} {}", tool.label).trim_end(),
         tool.change.as_ref().map(counts).unwrap_or_default(),
         span(tool.took)

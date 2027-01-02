@@ -25,6 +25,8 @@ mod text;
 mod todo;
 mod write_file;
 
+pub use output::clean;
+
 use std::{
     path::{Path, PathBuf},
     sync::Arc,

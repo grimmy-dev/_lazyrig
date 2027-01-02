@@ -1,5 +1,6 @@
 //! The full-screen chat. [`Model`] holds all it shows, [`view`] paints it, and [`run`] feeds it keys and events.
 
+mod background;
 mod change;
 mod input;
 mod model;
@@ -30,7 +31,7 @@ use crossterm::{
 };
 use futures_core::Stream;
 use jiff::ZonedDateTime;
-use lazyrig_core::event::Event;
+use lazyrig_core::{event::Event, id::ToolId, prompt::Running};
 use ratatui::{Terminal, backend::CrosstermBackend};
 use tokio::{
     select,
@@ -42,7 +43,7 @@ use crate::{
     bells::{BELL, Bells},
     clock::Hours,
     plain::{Cursor, CursorShape, Interrupts},
-    protocol::{Ask, Command, Reply},
+    protocol::{Ask, Background, Branch, Command, ModelInfo, Reply},
     slash::{self, Outcome},
 };
 use model::{Edit, Effect, Model, Now, Press};
@@ -123,14 +124,17 @@ pub async fn run(
     for warning in &options.warnings {
         model.warn(warning);
     }
-    let mut info = ask(&commands, Ask::Model);
-    let mut running = None;
+    let mut asked = Asked {
+        model: ask(&commands, Ask::Model),
+        ..Asked::default()
+    };
     let mut job: Option<Job> = None;
     let mut next_frame = Instant::now();
     let mut is_old = true;
 
     loop {
         let now = now();
+        asked.ask_for(&mut model, now.at, &commands);
         if is_old && now.at >= next_frame {
             model.pass(now.at);
             screen.draw(&mut model, &theme, &now)?;
@@ -157,24 +161,24 @@ pub async fn run(
             }
             (typed, mut outcome) = run_job(&mut job) => {
                 job = None;
+                let is_other = matches!(outcome, Outcome::Opened(_));
                 if let Outcome::Opened(opened) = &mut outcome {
                     // Nothing of the session before may show up in this one.
                     let (_, closed) = mpsc::channel(1);
                     events = mem::replace(&mut opened.events, closed);
                 }
                 // It can have another model now.
-                info = ask(&commands, Ask::Model);
+                if is_other {
+                    // What was asked about the session before says nothing about this one.
+                    asked = Asked {
+                        tasks: asked.tasks.take(),
+                        ..Asked::default()
+                    };
+                }
+                asked.model = ask(&commands, Ask::Model);
                 model.ran(&typed, outcome, &self::now())
             }
-            answer = wait_for(&mut info) => {
-                info = None;
-                model.info = answer.or(model.info.take());
-                Effect::None
-            }
-            jobs = wait_for(&mut running) => {
-                running = None;
-                model.close(jobs.unwrap_or_default(), &self::now())
-            }
+            told = asked.next() => take_told(told, &mut model),
             () = sleep_until(wake.into()) => Effect::None,
         };
         is_old = true;
@@ -192,8 +196,8 @@ pub async fn run(
                 }
             }
             Effect::AskToQuit => {
-                running = ask(&commands, Ask::Tasks);
-                if running.is_none() {
+                asked.tasks = ask(&commands, Ask::Tasks);
+                if asked.tasks.is_none() {
                     return Ok(End::Quit);
                 }
             }
@@ -251,10 +255,99 @@ async fn run_job(job: &mut Option<Job>) -> (String, Outcome) {
 type Coming<T> = oneshot::Receiver<Result<T, Box<str>>>;
 
 /// Asks the binary. `None` when it is gone.
-fn ask<T>(commands: &mpsc::Sender<Command>, question: fn(Reply<T>) -> Ask) -> Option<Coming<T>> {
+fn ask<T>(
+    commands: &mpsc::Sender<Command>,
+    question: impl FnOnce(Reply<T>) -> Ask,
+) -> Option<Coming<T>> {
     let (reply, answer) = oneshot::channel();
     let asked = commands.try_send(Command::Ask(question(reply)));
     asked.is_ok().then_some(answer)
+}
+
+/// What the binary was asked and has not answered yet. Each thing is asked once at a time.
+#[derive(Default)]
+struct Asked {
+    model: Option<Coming<ModelInfo>>,
+    tasks: Option<Coming<Vec<Running>>>,
+    background: Option<Coming<Background>>,
+    output: Option<(ToolId, Coming<Option<String>>)>,
+    branch: Option<Coming<Option<Branch>>>,
+}
+
+/// An answer that came. `None` in it means that there is none.
+enum Told {
+    Model(Option<ModelInfo>),
+    Tasks(Option<Vec<Running>>),
+    Background(Option<Background>),
+    Output(ToolId, Result<Option<String>, Box<str>>),
+    Branch(Option<Branch>),
+}
+
+impl Asked {
+    /// Asks for what the screen needs now.
+    fn ask_for(&mut self, model: &mut Model, now: Instant, commands: &mpsc::Sender<Command>) {
+        if self.background.is_none() && model.jobs.wants_a_look(now) {
+            self.background = ask(commands, Ask::Background);
+            // One that is slow to read is waited for, not asked again.
+            let is_asked = |id| self.output.as_ref().is_some_and(|(asked, _)| *asked == id);
+            if let Some(id) = model.jobs.wants_output().filter(|id| !is_asked(*id)) {
+                let end = ask(commands, |reply| Ask::OutputEnd(id, reply));
+                self.output = end.map(|end| (id, end));
+            }
+        }
+        if self.branch.is_none() && mem::take(&mut model.wants_branch) {
+            self.branch = ask(commands, Ask::Branch);
+        }
+    }
+
+    /// The next answer. Dropping it loses nothing.
+    async fn next(&mut self) -> Told {
+        select! {
+            told = wait_for(&mut self.model) => {
+                self.model = None;
+                Told::Model(told)
+            }
+            told = wait_for(&mut self.tasks) => {
+                self.tasks = None;
+                Told::Tasks(told)
+            }
+            told = wait_for(&mut self.background) => {
+                self.background = None;
+                Told::Background(told)
+            }
+            (id, told) = wait_for_output(&mut self.output) => {
+                self.output = None;
+                Told::Output(id, told)
+            }
+            told = wait_for(&mut self.branch) => {
+                self.branch = None;
+                Told::Branch(told.flatten())
+            }
+        }
+    }
+}
+
+/// Puts an answer on the screen.
+fn take_told(told: Told, model: &mut Model) -> Effect {
+    match told {
+        Told::Model(info) => model.info = info.or(model.info.take()),
+        Told::Tasks(running) => return model.close(running.unwrap_or_default(), &now()),
+        Told::Background(Some(background)) => model.set_background(background, &now()),
+        // The binary is gone, and the end of its events says so.
+        Told::Background(None) => {}
+        Told::Output(id, text) => model.jobs.set_output(id, text),
+        Told::Branch(branch) => model.branch = branch,
+    }
+    Effect::None
+}
+
+async fn wait_for_output(
+    output: &mut Option<(ToolId, Coming<Option<String>>)>,
+) -> (ToolId, Result<Option<String>, Box<str>>) {
+    match output {
+        Some((id, end)) => (*id, end.await.unwrap_or(Ok(None))),
+        None => pending().await,
+    }
 }
 
 /// Waits for the answer. Never ends when nothing was asked.

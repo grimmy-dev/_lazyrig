@@ -2,6 +2,8 @@
 
 use lazyrig_core::event::{CallEnd, ToolDone};
 
+/// What a command does that goes on by itself.
+const STARTED: &str = "Started";
 /// Most calls of one kind that are named. More are only counted.
 const NAMED_MAX: usize = 2;
 
@@ -48,18 +50,30 @@ pub(crate) fn words(tool: &str) -> Option<Words> {
 impl Words {
     /// The verb for a call that ended. One that did not run did nothing.
     pub(crate) fn after(self, end: CallEnd) -> &'static str {
-        if has_run(end) { self.done } else { self.ask }
+        match end {
+            CallEnd::Done | CallEnd::Failed => self.done,
+            CallEnd::Started => STARTED,
+            CallEnd::NotAllowed | CallEnd::Forbidden => self.ask,
+        }
     }
 }
 
 fn has_run(end: CallEnd) -> bool {
-    matches!(end, CallEnd::Done | CallEnd::Failed)
+    !matches!(end, CallEnd::NotAllowed | CallEnd::Forbidden)
+}
+
+/// What stands behind the name of a command that goes on by itself.
+pub(crate) fn place(end: CallEnd) -> &'static str {
+    match end {
+        CallEnd::Started => " in background",
+        _ => "",
+    }
 }
 
 /// Why a call has no result, with ` · ` in front. Empty when it has one.
 pub(crate) fn problem(end: CallEnd) -> &'static str {
     match end {
-        CallEnd::Done => "",
+        CallEnd::Done | CallEnd::Started => "",
         CallEnd::Failed => " · failed",
         CallEnd::NotAllowed => " · not allowed",
         CallEnd::Forbidden => " · your rule forbids it",
@@ -71,10 +85,11 @@ pub(crate) fn problem(end: CallEnd) -> &'static str {
 #[derive(Default, Debug)]
 pub(crate) struct Calls(Vec<Kind>);
 
-/// The calls of one tool.
+/// The calls of one tool. Those that go on in the background are a kind of their own.
 #[derive(Debug)]
 struct Kind {
     tool: Box<str>,
+    goes_on: bool,
     words: Words,
     /// What each one works on, and how it ended. `None` while it runs.
     calls: Vec<(Box<str>, Option<CallEnd>)>,
@@ -91,11 +106,15 @@ impl Calls {
         let Some((kind, call)) = self.find(tool) else {
             return false;
         };
-        if tool.change.is_some() {
-            self.0[kind].calls.remove(call);
-            self.0.retain(|kind| !kind.calls.is_empty());
-        } else {
+        let goes_on = tool.end == CallEnd::Started;
+        if tool.change.is_none() && !goes_on {
             self.0[kind].calls[call].1 = Some(tool.end);
+            return true;
+        }
+        self.0[kind].calls.remove(call);
+        self.0.retain(|kind| !kind.calls.is_empty());
+        if goes_on {
+            self.add_ended(tool);
         }
         true
     }
@@ -140,7 +159,8 @@ impl Calls {
 
     /// The running call that `tool` is the end of.
     fn find(&self, tool: &ToolDone) -> Option<(usize, usize)> {
-        let kind = self.0.iter().position(|kind| kind.tool == tool.name)?;
+        let is_kind = |kind: &Kind| kind.tool == tool.name && !kind.goes_on;
+        let kind = self.0.iter().position(is_kind)?;
         let mut calls = self.0[kind].calls.iter();
         let call = calls.position(|(label, end)| end.is_none() && *label == tool.label)?;
         Some((kind, call))
@@ -151,10 +171,13 @@ impl Calls {
             return;
         };
         let call = (label.into(), end);
-        match self.0.iter_mut().find(|kind| &*kind.tool == tool) {
+        let goes_on = end == Some(CallEnd::Started);
+        let mut kinds = self.0.iter_mut();
+        match kinds.find(|kind| &*kind.tool == tool && kind.goes_on == goes_on) {
             Some(kind) => kind.calls.push(call),
             None => self.0.push(Kind {
                 tool: tool.into(),
+                goes_on,
                 words,
                 calls: vec![call],
             }),
@@ -169,19 +192,24 @@ impl Kind {
             let calls = self.calls.iter();
             calls.filter(|(_, end)| is(*end)).count()
         };
-        let verb = if count(|end| end.is_none()) > 0 {
+        let verb = if self.goes_on {
+            STARTED
+        } else if count(|end| end.is_none()) > 0 {
             self.words.running
         } else if count(|end| end.is_some_and(has_run)) > 0 {
             self.words.done
         } else {
             self.words.ask
         };
-        let what = if all > NAMED_MAX {
+        let mut what = if all > NAMED_MAX {
             format!("{all} {}", self.words.many)
         } else {
             let labels: Vec<&str> = self.calls.iter().map(|(label, _)| &**label).collect();
             labels.join(", ")
         };
+        if self.goes_on {
+            what += place(CallEnd::Started);
+        }
         let problems = [
             (CallEnd::Failed, "failed"),
             (CallEnd::NotAllowed, "not allowed"),
@@ -241,7 +269,7 @@ pub(crate) mod tests {
 
     #[test]
     fn calls_of_one_kind_share_a_line_that_says_how_they_went() {
-        use CallEnd::{Done, Failed, Forbidden, NotAllowed};
+        use CallEnd::{Done, Failed, Forbidden, NotAllowed, Started};
 
         let (read, shell) = ("read_file", "shell");
         for (calls, want) in [
@@ -270,6 +298,10 @@ pub(crate) mod tests {
             (
                 &[(shell, "rm x", Some(Forbidden))],
                 &["Run rm x · your rule forbids it"],
+            ),
+            (
+                &[(shell, "make", Some(Done)), (shell, "watch", Some(Started))],
+                &["Ran make", "Started watch in background"],
             ),
             (&[("recall", "", Some(Done))], &["Recalled"]),
             // It shows as the plan.
