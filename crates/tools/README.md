@@ -70,7 +70,8 @@ not the talk, and a skill that it loads does not stay in the session. What it ha
   or the timer does.
 - On a stop, a timeout or its own end, everything it started gets a request to end, and after 2 s the kill. Two
   things escape: a process that makes its own session, and all of them when lazyrig itself is killed with `kill -9`.
-- It ends after 30 minutes, or after 5 minutes without output. The model can only ask for less.
+- It ends after 10 minutes, or after 2 minutes without output. The model can only ask for less, and you can change both:
+  `limits.command_timeout` and `limits.idle_timeout`.
 - With `background` the call gives an id at once and the command runs on, at most 8 at a time. `recall` reads its output
   while it runs. It ends after 30 minutes without output, and with the session: also on Ctrl-C and when you close the
   terminal. Only a `kill -9` or a crash of lazyrig can leave it running.

@@ -1,6 +1,4 @@
-//! What each key means and which values pass. Reads the lua tables; keeps none of them.
-
-use std::ops::RangeInclusive;
+//! The providers and the MCP servers: which entries pass. Reads the lua tables; keeps none of them.
 
 use lazyrig_core::{
     mcp::{McpServer, is_server_name},
@@ -9,121 +7,21 @@ use lazyrig_core::{
 use mlua::{Table, Value};
 use url::{Host, Url};
 
-use crate::INIT_FILE;
-
 /// Longest model id, in bytes.
 const MODEL_ID_MAX: usize = 128;
 /// Longest key or model shown in a warning, in chars.
 const SHOWN_MAX: usize = 64;
-/// Keys of the file.
-const KEYS: [&str; 4] = ["limits", "mcps", "model", "providers"];
 /// Keys of one MCP server.
 const SERVER_KEYS: [&str; 4] = ["cmd", "env", "name", "secrets"];
 /// Keys of one provider block.
 const PROVIDER_KEYS: [&str; 2] = ["base_url", "dialect"];
 
-/// Keys of `limits`.
-const LIMIT_KEYS: [&str; 1] = ["auto_compaction_limit"];
-/// Allowed values of `auto_compaction_limit`.
-pub(crate) const COMPACTION_RANGE: RangeInclusive<u32> = 10_000..=2_000_000;
-
-/// How much a session may use.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Limits {
-    /// Tokens of talk before its old turns become one line each.
-    pub auto_compaction_limit: u32,
-}
-
-impl Default for Limits {
-    /// Needs a model with a window of about 200k. For a smaller one the user sets less.
-    fn default() -> Self {
-        Self {
-            auto_compaction_limit: 150_000,
-        }
-    }
-}
-
-/// What a new session runs on.
-#[derive(Clone, PartialEq, Debug, Default)]
-pub enum Defaults {
-    /// `model` names a declared provider.
-    Ready(EntityParams),
-    /// No usable `model`.
-    #[default]
-    Unset,
-}
-
-/// Everything read from the file.
-#[derive(Default)]
-pub(crate) struct Sections {
-    pub providers: Vec<ProviderRecord>,
-    pub defaults: Defaults,
-    pub limits: Limits,
-    pub servers: Vec<McpServer>,
-    /// The file sets `model`, good or bad.
-    pub has_model: bool,
-}
-
-/// Reads every section from the globals the file set. A bad entry is skipped with one warning.
-pub(crate) fn read(env: &Table, warnings: &mut Vec<String>) -> mlua::Result<Sections> {
-    let mut warn = |text: String| warnings.push(format!("{INIT_FILE}: {text}"));
-    unknown_keys(env, "", &KEYS, &mut warn)?;
-    let providers = providers(env, &mut warn)?;
-    let model_value: Value = env.raw_get("model")?;
-    let has_model = !model_value.is_nil();
-    let defaults = match model_value {
-        Value::Nil => Defaults::Unset,
-        value => match text(&value).and_then(|text| model(&text, &providers)) {
-            Ok(params) => Defaults::Ready(params),
-            Err(why) => {
-                warn(format!("model: {why}"));
-                Defaults::Unset
-            }
-        },
-    };
-    let limits = limits(env, &mut warn)?;
-    let servers = servers(env, &mut warn)?;
-    Ok(Sections {
-        providers,
-        defaults,
-        limits,
-        servers,
-        has_model,
-    })
-}
-
-/// The `limits` table. A bad value keeps the default.
-fn limits(env: &Table, warn: &mut impl FnMut(String)) -> mlua::Result<Limits> {
-    let mut limits = Limits::default();
-    let table = match env.raw_get("limits")? {
-        Value::Nil => return Ok(limits),
-        Value::Table(table) => table,
-        other => {
-            warn(format!(
-                "limits: expected a table, got {}",
-                other.type_name()
-            ));
-            return Ok(limits);
-        }
-    };
-    unknown_keys(&table, "limits.", &LIMIT_KEYS, warn)?;
-    match table.raw_get("auto_compaction_limit")? {
-        Value::Nil => {}
-        Value::Integer(n) if u32::try_from(n).is_ok_and(|n| COMPACTION_RANGE.contains(&n)) => {
-            limits.auto_compaction_limit = u32::try_from(n).unwrap_or(u32::MAX);
-        }
-        _ => warn(format!(
-            "limits.auto_compaction_limit: expected a whole number from {} to {}",
-            COMPACTION_RANGE.start(),
-            COMPACTION_RANGE.end()
-        )),
-    }
-    Ok(limits)
-}
-
-/// The `providers` blocks, sorted by name: lua gives them in no fixed order.
-fn providers(env: &Table, warn: &mut impl FnMut(String)) -> mlua::Result<Vec<ProviderRecord>> {
-    let blocks = match env.raw_get("providers")? {
+/// The `providers` blocks. A bad one is skipped with one warning.
+pub(crate) fn providers(
+    blocks: Value,
+    warn: &mut impl FnMut(String),
+) -> mlua::Result<Vec<ProviderRecord>> {
+    let blocks = match blocks {
         Value::Nil => return Ok(Vec::new()),
         Value::Table(blocks) => blocks,
         other => {
@@ -151,7 +49,6 @@ fn providers(env: &Table, warn: &mut impl FnMut(String)) -> mlua::Result<Vec<Pro
             Err(why) => warn(format!("{path}{why}")),
         }
     }
-    records.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
     Ok(records)
 }
 
@@ -177,8 +74,8 @@ fn record(key: &Value, block: &Table) -> Result<ProviderRecord, String> {
 }
 
 /// The `mcps` list, in the order of the user. A bad entry is skipped whole: half a server would run something else.
-fn servers(env: &Table, warn: &mut impl FnMut(String)) -> mlua::Result<Vec<McpServer>> {
-    let list = match env.raw_get("mcps")? {
+pub(crate) fn servers(list: Value, warn: &mut impl FnMut(String)) -> mlua::Result<Vec<McpServer>> {
+    let list = match list {
         Value::Nil => return Ok(Vec::new()),
         Value::Table(list) => list,
         other => {
@@ -339,7 +236,7 @@ fn unknown_keys(
 }
 
 /// The value as UTF-8 text, or what it is instead.
-fn text(value: &Value) -> Result<String, String> {
+pub(crate) fn text(value: &Value) -> Result<String, String> {
     match value {
         Value::Nil => Err("missing".to_owned()),
         Value::String(s) => match s.to_str() {
@@ -372,17 +269,19 @@ fn quoted(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use lazyrig_ports::Settings;
 
-    fn parse(lua: &str) -> (Sections, Vec<String>) {
-        let mut warnings = Vec::new();
-        let sections = crate::eval::run(lua, |env| read(env, &mut warnings)).unwrap();
-        (sections, warnings)
+    use crate::{Config, Defaults, files::File};
+
+    fn parse(lua: &str) -> (Config, Vec<String>) {
+        let config = Config::of(&[(File::Init, lua)]);
+        let warnings = config.warnings().to_vec();
+        (config, warnings)
     }
 
     #[test]
     fn blocks_and_model_become_records_and_defaults() {
-        let (sections, warnings) = parse(
+        let (config, warnings) = parse(
             r#"
             local function url(host) return "https://" .. host .. "/v1" end
             providers.router = { dialect = "chat-completions", base_url = url("r.test") }
@@ -392,8 +291,8 @@ mod tests {
         );
 
         assert!(warnings.is_empty(), "{warnings:?}");
-        let urls: Vec<_> = sections
-            .providers
+        let providers = config.providers();
+        let urls: Vec<_> = providers
             .iter()
             .map(|r| (r.name.as_str(), &*r.base_url))
             .collect();
@@ -404,7 +303,7 @@ mod tests {
                 ("router", "https://r.test/v1")
             ]
         );
-        let Defaults::Ready(params) = sections.defaults else {
+        let Defaults::Ready(params) = config.defaults() else {
             panic!("model is set");
         };
         assert_eq!(params.provider.as_str(), "router");
@@ -452,8 +351,8 @@ mod tests {
                 "providers.p.base_url: must not hold `?`",
             ),
         ] {
-            let (sections, warnings) = parse(&lua);
-            assert!(sections.providers.is_empty(), "{lua}");
+            let (config, warnings) = parse(&lua);
+            assert!(config.providers().is_empty(), "{lua}");
             let [warning] = warnings.as_slice() else {
                 panic!("{lua}: {warnings:?}");
             };
@@ -465,47 +364,20 @@ mod tests {
     }
 
     #[test]
-    fn a_limit_is_a_whole_number_in_its_range() {
-        let limit = |lua: &str| {
-            let (sections, warnings) = parse(lua);
-            (sections.limits.auto_compaction_limit, warnings.concat())
-        };
-        assert_eq!(limit(""), (150_000, String::new()));
-        assert_eq!(
-            limit("limits.auto_compaction_limit = 30000"),
-            (30_000, String::new())
-        );
-        for (lua, want) in [
-            ("limits = 5", "limits: expected a table"),
-            ("limits.auto = 5", "limits.auto: unknown key"),
-            (
-                "limits.auto_compaction_limit = 9999",
-                "from 10000 to 2000000",
-            ),
-            ("limits.auto_compaction_limit = 5000000000", "from 10000 to"),
-            (
-                "limits.auto_compaction_limit = '30000'",
-                "expected a whole number",
-            ),
-        ] {
-            let (value, warning) = limit(lua);
-            assert_eq!(value, 150_000, "{lua}");
-            assert!(warning.contains(want), "{lua}: {warning}");
-        }
-    }
-
-    #[test]
     fn a_bad_model_or_key_warns() {
         for (lua, want) in [
             ("model = 5", "model: expected a string"),
-            ("model = 'm1'", "model: expected \"provider/model-id\""),
+            ("model = 'm1'", "model: expected provider/model-id"),
             ("model = 'p/'", "model: the model id must"),
             ("model = 'p/m\\27[0m'", "model: the model id must"),
-            ("model = 'p/m'", "model: \"p/m\" names no declared provider"),
+            (
+                "model = 'p/m'",
+                "defaults.model: names no declared provider",
+            ),
             ("modle = 'p/m'", "modle: unknown key"),
         ] {
-            let (sections, warnings) = parse(lua);
-            assert_eq!(sections.defaults, Defaults::Unset, "{lua}");
+            let (config, warnings) = parse(lua);
+            assert_eq!(*config.defaults(), Defaults::Unset, "{lua}");
             let [warning] = warnings.as_slice() else {
                 panic!("{lua}: {warnings:?}");
             };

@@ -7,8 +7,11 @@ use lazyrig_disk::write;
 use mlua::Value;
 
 use crate::{
-    ConfigError, Defaults, INIT_FILE, eval, init_path, read_init,
-    sections::{self, Sections},
+    ConfigError, INIT_FILE,
+    eval::{self, Power},
+    files::{self, File, Said},
+    init_path, read_init, sections,
+    settings::{self, SettingValue},
 };
 
 /// A provider to declare. `base_url` and `default_model` can come from the network: they are checked here.
@@ -73,8 +76,8 @@ fn with_provider(mut text: String, new: &NewProvider<'_>) -> Result<String, AddE
     };
     sections::check_model_id(new.default_model).map_err(|why| invalid("default_model", &why))?;
 
-    let (before, declared) = run(&text, new.name)?;
-    if declared {
+    let before = run(&text, new.name)?;
+    if before.is_declared {
         return Err(AddError::Declared(record.name));
     }
 
@@ -95,11 +98,10 @@ fn with_provider(mut text: String, new: &NewProvider<'_>) -> Result<String, AddE
     }
 
     // The parser has the last word: the file must now say exactly what was asked.
-    let (after, _) = run(&text, new.name)?;
-    let model_ok = before.has_model
-        || matches!(&after.defaults, Defaults::Ready(params)
-            if params.provider == record.name && *params.model == *new.default_model);
-    if after.providers.contains(&record) && model_ok {
+    let after = run(&text, new.name)?;
+    let wanted = format!("{}/{}", record.name, new.default_model);
+    let model_ok = before.has_model || after.model() == Some(&wanted);
+    if after.said.providers.contains(&record) && model_ok {
         Ok(text)
     } else {
         Err(AddError::Broken(format!(
@@ -108,15 +110,39 @@ fn with_provider(mut text: String, new: &NewProvider<'_>) -> Result<String, AddE
     }
 }
 
-/// The sections of `text`, and whether it holds a block for `name`, good or bad.
-/// Warnings are for `Config::load` to show.
-fn run(text: &str, name: &ProviderName) -> Result<(Sections, bool), AddError> {
-    eval::run(text, |env| {
-        let declared = match env.raw_get("providers")? {
-            Value::Table(blocks) => !blocks.raw_get::<Value>(name.as_str())?.is_nil(),
-            _ => false,
+/// What `init.lua` holds, as far as a new block needs it.
+struct Before {
+    said: Said,
+    /// It holds a block with that name, good or bad.
+    is_declared: bool,
+    /// It sets a model, good or bad.
+    has_model: bool,
+}
+
+impl Before {
+    fn model(&self) -> Option<&str> {
+        let model = settings::place("defaults.model");
+        let mut all = self.said.settings.iter();
+        all.find_map(|(place, value, _)| match value {
+            SettingValue::Text(text) if Some(*place) == model => Some(&**text),
+            _ => None,
+        })
+    }
+}
+
+/// Runs `text` as `init.lua`. Warnings are for `Config::load` to show.
+fn run(text: &str, name: &ProviderName) -> Result<Before, AddError> {
+    let file = File::Init;
+    eval::run(INIT_FILE, text, Power::Logic, &file.groups(), |globals| {
+        let is_set = |group: &str, name: &str| match globals.get(group)? {
+            Value::Table(table) => Ok::<_, mlua::Error>(!table.raw_get::<Value>(name)?.is_nil()),
+            _ => Ok(false),
         };
-        Ok((sections::read(env, &mut Vec::new())?, declared))
+        Ok(Before {
+            is_declared: is_set("providers", name.as_str())?,
+            has_model: is_set("defaults", "model")? || !globals.get("model")?.is_nil(),
+            said: files::said(file, globals, &mut Vec::new())?,
+        })
     })
     .map_err(AddError::Broken)
 }
@@ -173,11 +199,8 @@ mod tests {
     #[test]
     fn network_text_cannot_become_lua() {
         let text = add("", "https://p.test/\"x", "m\"..os.exit()..\"\\").unwrap();
-        let (sections, _) = run(&text, &"my-p".parse().unwrap()).unwrap();
-        let Defaults::Ready(params) = sections.defaults else {
-            panic!("{text}");
-        };
-        assert_eq!(&*params.model, "m\"..os.exit()..\"\\");
+        let after = run(&text, &"my-p".parse().unwrap()).unwrap();
+        assert_eq!(after.model(), Some("my-p/m\"..os.exit()..\"\\"));
 
         for (url, model) in [("http://p.test", "m"), ("https://p.test", "m\nx = 1")] {
             assert!(matches!(add("", url, model), Err(AddError::Invalid { .. })));

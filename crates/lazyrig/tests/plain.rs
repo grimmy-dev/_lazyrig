@@ -170,7 +170,7 @@ fn one_run_can_leave_a_session_and_come_back_to_it() {
         "  nothing used yet\n",
         "  nothing runs in the background\n",
         "  nothing with that id runs",
-        "  limits.auto_compaction_limit  150000",
+        "  limits.auto_compact_at  150K  (50K to 1M)\n",
     ] {
         assert!(shown.contains(want), "{want:?}: {shown}");
     }

@@ -7,7 +7,7 @@ use lazyrig_agent::{Adapters, Agent, Rig, Setup};
 use lazyrig_auth::Auth;
 use lazyrig_config::{Config, Defaults, init_path};
 use lazyrig_context::SessionContext;
-use lazyrig_core::{prompt::Retry, provider::EntityParams, scope::Scope, time::Timeouts};
+use lazyrig_core::{prompt::Retry, provider::EntityParams, scope::Scope};
 use lazyrig_disk::paths::{self, Project};
 use lazyrig_mcp::Servers;
 use lazyrig_ports::{Clock, Settings};
@@ -108,7 +108,8 @@ pub(crate) async fn boot(
         ?ready,
         "start"
     );
-    let clock = Arc::new(Ticker::new(Timeouts::default));
+    let timeouts = config.timeouts();
+    let clock = Arc::new(Ticker::new(move || timeouts));
     let servers = Servers::new(config.servers().to_vec(), auth, clock, project.dir.clone());
     Ok(Host {
         servers,
@@ -144,14 +145,15 @@ impl Host {
         );
 
         // Each session has its own clock and tools: nothing of one can end up in the next.
-        let clock: Arc<dyn Clock> = Arc::new(Ticker::new(Timeouts::default));
+        let timeouts = self.config.timeouts();
+        let clock: Arc<dyn Clock> = Arc::new(Ticker::new(move || timeouts));
         let mut tools = Tools::new(&self.project, Arc::clone(&clock), Arc::clone(&session));
         // With no server its two tools would only cost tokens.
         let servers = (!self.config.servers().is_empty()).then(|| Arc::clone(&self.servers));
         if let Some(servers) = &servers {
             tools = tools.with_servers(Arc::clone(servers));
         }
-        let limit = self.config.limits().auto_compaction_limit;
+        let limit = self.config.auto_compact_at();
         let children = Subagents {
             project: self.project.clone(),
             session: Arc::clone(&session),
@@ -199,7 +201,7 @@ impl Host {
 mod tests {
     use std::fs;
 
-    use lazyrig_core::{ledger::Role, provider::ProviderName, secret::Secret};
+    use lazyrig_core::{ledger::Role, provider::ProviderName, secret::Secret, time::Timeouts};
     use lazyrig_disk::paths::Project;
     use lazyrig_ports::{CredentialSource, Credentials, KeyFuture};
     use lazyrig_tui::plain;

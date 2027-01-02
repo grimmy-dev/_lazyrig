@@ -3,9 +3,11 @@
 
 mod add;
 mod eval;
+mod files;
 mod instructions;
 mod permissions;
 mod sections;
+mod settings;
 
 use std::{
     fs, io,
@@ -15,20 +17,21 @@ use std::{
 
 use lazyrig_core::{
     mcp::McpServer,
-    provider::{EntityParams, ProviderRecord},
+    provider::{Effort, EntityParams, ProviderRecord},
+    time::{Budget, Timeouts},
 };
 use lazyrig_disk::paths::{self, Project};
 use lazyrig_ports::{NotSaved, Settings};
 
 pub use add::{AddError, NewProvider, add_provider};
+use files::{File, Layers, Source};
 use permissions::Permissions;
-use sections::Sections;
-pub use sections::{Defaults, Limits};
+use settings::Values;
 
-/// The name of the settings file. Lua errors name it too.
+/// The name of the user's own settings file. Lua errors name it too.
 pub const INIT_FILE: &str = "init.lua";
 
-/// Where the settings file is in `home`. It may not exist.
+/// Where the user's own settings file is in `home`. It may not exist.
 #[must_use]
 pub fn init_path(home: &Path) -> PathBuf {
     paths::config_dir(home).join(INIT_FILE)
@@ -49,11 +52,21 @@ pub struct ConfigError {
 #[error("{0}")]
 pub struct BadModel(String);
 
+/// What a new session runs on.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub enum Defaults {
+    /// `defaults.model` names a declared provider.
+    Ready(EntityParams),
+    /// No usable model.
+    #[default]
+    Unset,
+}
+
 /// The settings of one run.
 pub struct Config {
     providers: Arc<[ProviderRecord]>,
     defaults: Defaults,
-    limits: Limits,
+    values: Values,
     servers: Vec<McpServer>,
     system: Arc<str>,
     /// The folders of kept facts. `None` without a project.
@@ -64,13 +77,29 @@ pub struct Config {
 }
 
 impl Config {
-    /// Reads `init.lua` in `home`. A missing file gives empty settings. With a `project` it also
-    /// reads the instructions for the model and the lasting permissions; without one both are empty.
+    /// Reads the files in `home`, and the ones of `project` when there is one. A missing file says nothing, and a
+    /// later one wins: `lazyrig.lua`, `init.lua`, `project.lua`. Without a project the instructions for the model
+    /// and the lasting permissions are empty.
     ///
     /// # Errors
     /// [`ConfigError`] when `init.lua` exists but cannot be read as UTF-8 text.
     pub fn load(home: &Path, project: Option<&Project>) -> Result<Self, ConfigError> {
-        let mut config = Self::parse(&read_init(home)?);
+        let mut warnings = Vec::new();
+        let mut texts = Vec::new();
+        for file in [File::Lazyrig, File::Plugins, File::Init, File::Project] {
+            let Some(path) = file.path(home, project) else {
+                continue;
+            };
+            match fs::read_to_string(&path) {
+                Ok(text) => texts.push((file, text)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(source) if file == File::Init => return Err(ConfigError { path, source }),
+                // lazyrig wrote it, so the defaults can stand in for it.
+                Err(e) => warnings.push(format!("{}: cannot be read: {}", file.name(), e.kind())),
+            }
+        }
+        let texts = texts.iter().map(|(file, text)| (*file, &**text));
+        let mut config = Self::from_texts(texts, warnings);
         if let Some(project) = project {
             config.system = instructions::system(&project.dir, &mut config.warnings).into();
             config.memory = Some(project.memory());
@@ -79,26 +108,43 @@ impl Config {
         Ok(config)
     }
 
-    /// Settings from lua text. A lua error drops the whole file: half a config is worse than none.
-    fn parse(text: &str) -> Self {
-        let mut warnings = Vec::new();
-        let sections = match eval::run(text, |env| sections::read(env, &mut warnings)) {
-            Ok(sections) => sections,
-            Err(warning) => {
-                warnings.push(warning);
-                Sections::default()
+    /// Settings from the text of each file, the last one on top.
+    fn from_texts<'a>(
+        texts: impl Iterator<Item = (File, &'a str)>,
+        mut warnings: Vec<String>,
+    ) -> Self {
+        let mut said = Vec::new();
+        for (file, text) in texts {
+            match files::read(file, text, &mut warnings) {
+                Ok(file) => said.push(file),
+                Err(warning) => warnings.push(warning),
             }
-        };
-        Self {
-            providers: sections.providers.into(),
-            defaults: sections.defaults,
-            limits: sections.limits,
-            servers: sections.servers,
+        }
+        let Layers {
+            values,
+            providers,
+            servers,
+        } = Layers::of(said, &mut warnings);
+        let mut config = Self {
+            providers: providers.into(),
+            defaults: Defaults::Unset,
+            values,
+            servers,
             system: Arc::default(),
             memory: None,
             permissions: None,
             warnings,
+        };
+        let model = config.values.text("defaults.model");
+        if let Some(Ok(params)) = model.map(|model| config.model(model)) {
+            config.defaults = Defaults::Ready(params);
         }
+        config
+    }
+
+    #[cfg(test)]
+    fn of(texts: &[(File, &str)]) -> Self {
+        Self::from_texts(texts.iter().copied(), Vec::new())
     }
 
     /// What a new session runs on.
@@ -107,10 +153,22 @@ impl Config {
         &self.defaults
     }
 
-    /// How much a session may use.
+    /// Tokens of talk before its old turns become one line each.
     #[must_use]
-    pub fn limits(&self) -> Limits {
-        self.limits
+    pub fn auto_compact_at(&self) -> u32 {
+        self.values.tokens("limits.auto_compact_at")
+    }
+
+    /// How long each kind of work may run and stay quiet.
+    #[must_use]
+    pub fn timeouts(&self) -> Timeouts {
+        Timeouts {
+            shell: Budget {
+                timeout: Some(self.values.time("limits.command_timeout")),
+                idle_timeout: self.values.time("limits.idle_timeout"),
+            },
+            ..Timeouts::default()
+        }
     }
 
     /// The declared MCP servers.
@@ -119,31 +177,42 @@ impl Config {
         &self.servers
     }
 
-    /// The model that `text` names, as `provider/model-id`, with the default knobs.
+    /// The model that `text` names, as `provider/model-id`, with the effort that the user set.
     ///
     /// # Errors
     /// [`BadModel`] when `text` has another form, or names no declared provider.
     pub fn model(&self, text: &str) -> Result<EntityParams, BadModel> {
-        sections::model(text, &self.providers).map_err(BadModel)
+        let mut params = sections::model(text, &self.providers).map_err(BadModel)?;
+        let effort = self.values.text("defaults.effort");
+        if let Some(Ok(effort)) = effort.map(str::parse::<Effort>) {
+            params.generation.effort = effort;
+        }
+        Ok(params)
     }
 
-    /// Every setting that counts in this run, as its key in `init.lua` and its value.
+    /// The settings of this run as their keys and values, with what would pass and who set it. One that nothing acts
+    /// on yet is there only when somebody set it, and says so.
     #[must_use]
     pub fn rows(&self) -> Vec<(String, String)> {
         let mut rows = Vec::new();
-        if let Defaults::Ready(params) = &self.defaults {
-            let model = format!("{}/{}", params.provider, params.model);
-            rows.push(("model".to_owned(), model));
+        for (setting, value, source) in self.values.iter() {
+            if !setting.is_used && source == Source::Default {
+                continue;
+            }
+            let Some(value) = value else { continue };
+            let by = match source {
+                Source::Init { .. } | Source::Project => format!("  {source}"),
+                // Where a value normally is.
+                Source::Default | Source::File => String::new(),
+            };
+            let note = if setting.is_used {
+                ""
+            } else {
+                "  not used yet"
+            };
+            let row = format!("{value}  ({}){by}{note}", setting.kind);
+            rows.push((setting.key.to_owned(), row));
         }
-        let limit = self.limits.auto_compaction_limit;
-        let (least, most) = (
-            sections::COMPACTION_RANGE.start(),
-            sections::COMPACTION_RANGE.end(),
-        );
-        rows.push((
-            "limits.auto_compaction_limit".to_owned(),
-            format!("{limit}  ({least} to {most})"),
-        ));
         rows.extend(self.providers.iter().map(|record| {
             let value = format!("{}  {}", record.dialect, record.base_url);
             (format!("providers.{}", record.name), value)
@@ -157,7 +226,7 @@ impl Config {
         rows
     }
 
-    /// What was wrong in the files, one line each. Names keys, never values, except a bad `model`.
+    /// What was wrong in the files, one line each. Names keys, never values.
     #[must_use]
     pub fn warnings(&self) -> &[String] {
         &self.warnings
@@ -205,6 +274,147 @@ fn read_init(home: &Path) -> Result<String, ConfigError> {
 mod tests {
     use super::*;
 
+    const P: &str = "providers.p = { dialect = 'chat-completions', base_url = 'https://x.test' }\n";
+
+    fn init(text: &str) -> Config {
+        Config::of(&[(File::Init, text)])
+    }
+
+    /// The row of `key`, as `/config` shows it.
+    fn row(config: &Config, key: &str) -> Option<String> {
+        let mut rows = config.rows().into_iter();
+        rows.find(|(known, _)| known == key).map(|(_, value)| value)
+    }
+
+    #[test]
+    fn a_later_file_wins_and_each_value_says_where_it_is_from() {
+        let config = Config::of(&[
+            (
+                File::Lazyrig,
+                "format = 1\ndefaults.effort = 'low'\nlimits.auto_compact_at = '60K'\nlimits.idle_timeout = '30s'\n\
+                 chat.time_format = '24h'",
+            ),
+            (File::Plugins, P),
+            (
+                File::Init,
+                "if true then\n  limits.auto_compact_at = '70K'\nend\ndefaults.model = 'p/a'",
+            ),
+            (
+                File::Project,
+                "defaults.model = 'p/b'\nlimits.idle_timeout = '40s'",
+            ),
+        ]);
+
+        let Defaults::Ready(params) = config.defaults() else {
+            panic!("{:?}", config.warnings());
+        };
+        assert_eq!(
+            (&*params.model, params.generation.effort),
+            ("b", Effort::Low)
+        );
+        assert_eq!(config.auto_compact_at(), 70_000);
+        let shell = config.timeouts().shell;
+        assert_eq!(shell.timeout.unwrap().as_secs(), 600);
+        assert_eq!(shell.idle_timeout.as_secs(), 30);
+        for (key, want) in [
+            (
+                "defaults.model",
+                Some("p/b  (provider/model-id)  project.lua"),
+            ),
+            (
+                "limits.auto_compact_at",
+                Some("70K  (50K to 1M)  init.lua:2"),
+            ),
+            ("limits.command_timeout", Some("10m  (10s to 2h)")),
+            ("limits.idle_timeout", Some("30s  (10s to 1h)")),
+            ("chat.time_format", Some("24h  (12h, 24h)  not used yet")),
+            ("chat.diff_preview", None),
+        ] {
+            assert_eq!(row(&config, key).as_deref(), want, "{key}");
+        }
+        assert_eq!(
+            config.warnings(),
+            ["project.lua:2: limits.idle_timeout: cannot be set for one project"]
+        );
+    }
+
+    #[test]
+    fn a_broken_file_of_lazyrig_counts_for_nothing_and_the_others_stay() {
+        let good = "limits.auto_compact_at = '60K'\n";
+        for (bad, want) in [
+            ("limits.idle_timeout = = 1", "lazyrig.lua:2: "),
+            ("limits.idle_timeout = os.getenv('X')", "lazyrig.lua:2: "),
+            ("format = 2", "lazyrig.lua: format: "),
+        ] {
+            let text = format!("{good}{bad}");
+            let config = Config::of(&[(File::Lazyrig, &text), (File::Plugins, P)]);
+            assert_eq!(config.auto_compact_at(), 150_000, "{bad}");
+            assert_eq!(config.providers().len(), 1, "{bad}");
+            let [warning] = config.warnings() else {
+                panic!("{bad}: {:?}", config.warnings());
+            };
+            assert!(warning.starts_with(want), "{bad}: {warning}");
+        }
+    }
+
+    #[test]
+    fn a_bad_value_keeps_the_one_before_and_is_never_shown() {
+        for (bad, want) in [
+            (
+                "limits = 5",
+                "init.lua: limits: expected a table, got integer",
+            ),
+            ("limits.auto = 5", "init.lua:1: limits.auto: unknown key"),
+            (
+                "limits.auto_compact_at = 'k-4417'",
+                "init.lua:1: limits.auto_compact_at: expected 50K to 1M",
+            ),
+            (
+                "limits.auto_compact_at = 70000",
+                "init.lua:1: limits.auto_compact_at: expected a string: 50K to 1M",
+            ),
+            (
+                "defaults = { update_check = 'on' }",
+                "init.lua:1: defaults.update_check: expected true or false",
+            ),
+        ] {
+            let config = Config::of(&[
+                (File::Lazyrig, "limits.auto_compact_at = '60K'"),
+                (File::Init, bad),
+            ]);
+            assert_eq!(config.auto_compact_at(), 60_000, "{bad}");
+            assert_eq!(config.warnings(), [want], "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_model_of_a_gone_provider_gives_way_to_the_one_before() {
+        let config = Config::of(&[
+            (File::Lazyrig, "defaults.model = 'p/a'"),
+            (File::Plugins, P),
+            (File::Init, "\ndefaults.model = 'gone/k-4417'"),
+        ]);
+        assert!(matches!(config.defaults(), Defaults::Ready(params) if *params.model == *"a"));
+        assert_eq!(
+            config.warnings(),
+            ["init.lua:2: defaults.model: names no declared provider"]
+        );
+    }
+
+    #[test]
+    fn a_server_of_a_project_replaces_the_one_with_its_name() {
+        let config = Config::of(&[
+            (
+                File::Plugins,
+                "mcps = { { name = 'a', cmd = 'one' }, { name = 'b', cmd = 'two' } }",
+            ),
+            (File::Project, "mcps = { { name = 'a', cmd = 'three' } }"),
+        ]);
+        let servers = config.servers().iter().map(|s| (&*s.name, &*s.cmd[0]));
+        assert!(servers.eq([("a", "three"), ("b", "two")]));
+        assert!(config.warnings().is_empty(), "{:?}", config.warnings());
+    }
+
     #[test]
     fn a_missing_file_is_empty_and_a_binary_one_fails() {
         let home = tempfile::tempdir().unwrap();
@@ -221,7 +431,7 @@ mod tests {
 
     #[test]
     fn a_model_is_picked_from_the_declared_providers() {
-        let config = Config::parse(
+        let config = init(
             "providers.p = { dialect = 'chat-completions', base_url = 'https://x.test' }\nmodel = 'p/a'",
         );
         let picked = config.model("p/vendor/b").unwrap();
@@ -236,7 +446,7 @@ mod tests {
 
     #[test]
     fn a_bad_server_is_skipped_whole_and_no_value_is_shown() {
-        let config = Config::parse(
+        let config = init(
             "mcps = {
                { name = 'git', cmd = 'npx  -y pkg@1.2.3', env = { B = '2', A = '1' }, secrets = { 'TOKEN' } },
                { name = 'git', cmd = 'x' },
@@ -257,7 +467,7 @@ mod tests {
         let warnings = config.warnings();
         assert_eq!(warnings.len(), 6, "{warnings:?}");
         assert!(!warnings.concat().contains("k-4417"), "{warnings:?}");
-        let config = Config::parse("mcps = { git = { name = 'git', cmd = 'x' } }");
+        let config = init("mcps = { git = { name = 'git', cmd = 'x' } }");
         assert_eq!((config.servers().len(), config.warnings().len()), (0, 1));
     }
 
@@ -273,7 +483,7 @@ mod tests {
                 "init.lua: not enough memory",
             ),
         ] {
-            let config = Config::parse(&format!("{good}{bad}"));
+            let config = init(&format!("{good}{bad}"));
             assert!(config.providers().is_empty(), "{bad}");
             let [warning] = config.warnings() else {
                 panic!("{bad}: {:?}", config.warnings());
