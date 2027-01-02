@@ -14,9 +14,10 @@ mod subagents;
 
 use std::{
     env,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::Path,
     process::ExitCode,
+    sync::Arc,
     time::Instant,
 };
 
@@ -25,8 +26,8 @@ use clap::Parser;
 use cli::{Cli, Command, ConfigCommand, KeyCommand, McpCommand, ProviderCommand};
 use lazyrig_config::Config;
 use lazyrig_disk::paths::{self, Project};
-use lazyrig_store::{SessionId, StoreError};
-use lazyrig_tui::plain;
+use lazyrig_store::StoreError;
+use lazyrig_tui::{clock::Hours, plain, tui};
 use tokio::{runtime::Runtime, sync::mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -34,6 +35,8 @@ use tokio_util::sync::CancellationToken;
 const COMMANDS: usize = 64;
 /// Exit code when a task of lazyrig itself broke.
 const CRASHED: u8 = 101;
+/// Exit code after Ctrl-C or another signal.
+const INTERRUPTED: u8 = 130;
 
 fn main() -> ExitCode {
     let started = Instant::now();
@@ -49,7 +52,7 @@ fn main() -> ExitCode {
 
 /// The whole run, from the flags to the exit code.
 async fn run(started: Instant) -> ExitCode {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
     let home = match paths::ensure_home() {
         Ok(home) => home,
         Err(e) => return ExitCode::from(refuse(&e.into(), 2)),
@@ -63,25 +66,18 @@ async fn run(started: Instant) -> ExitCode {
         eprintln!("lazyrig: no log for this run: {e:#}");
     }
 
-    let code = match (cli.command, &project) {
+    let code = match (cli.command.take(), &project) {
         // Needs home only, so it works in a folder that is gone.
         (Some(command), _) => run_command(command, &home).await,
         (None, Ok(project)) if cli.resume == Some(None) => match sessions::list(project) {
             Ok(()) => 0,
             Err(e) => refuse(&e, 2),
         },
-        (None, _) if !cli.plain => {
-            eprintln!("only --plain is built yet");
-            2
+        (None, Ok(_)) if !cli.plain && !has_terminal() => {
+            let why = "the full screen needs a terminal. For a pipe or a script: lazyrig --plain";
+            refuse(&anyhow!(why), 2)
         }
-        (None, Ok(project)) => {
-            let options = plain::Options {
-                header: String::new(),
-                usage: cli.usage,
-                yes: cli.yes,
-            };
-            chat(project, cli.resume.flatten(), options, cli.verbose, started).await
-        }
+        (None, Ok(project)) => chat(project, &cli, started).await,
         (None, Err(e)) => refuse(e, 2),
     };
 
@@ -126,6 +122,11 @@ async fn run_command(command: Command, home: &Path) -> u8 {
     }
 }
 
+/// Whether the user types here and sees the output.
+fn has_terminal() -> bool {
+    io::stdin().is_terminal() && io::stdout().is_terminal()
+}
+
 /// How the user wants plain to look. `verbose` is the flag for this run.
 fn look(config: &Config, verbose: bool) -> plain::Look {
     plain::Look {
@@ -134,42 +135,82 @@ fn look(config: &Config, verbose: bool) -> plain::Look {
         live: config.is_on("plain.live_status"),
         calls: verbose || config.word("plain.tool_activity") == Some("calls"),
         blinks: config.is_on("input.cursor_blink"),
-        cursor: match config.word("input.cursor") {
-            Some("bar") => plain::Cursor::Bar,
-            Some("underline") => plain::Cursor::Underline,
-            _ => plain::Cursor::Block,
-        },
+        cursor: cursor(config),
+        hours: hours(config),
     }
 }
 
-/// A plain session, new or resumed, from boot to close. Gives the exit code.
-async fn chat(
-    project: &Project,
-    resume: Option<SessionId>,
-    mut options: plain::Options,
-    verbose: bool,
-    started: Instant,
-) -> u8 {
+fn cursor(config: &Config) -> plain::Cursor {
+    match config.word("input.cursor") {
+        Some("bar") => plain::Cursor::Bar,
+        Some("underline") => plain::Cursor::Underline,
+        _ => plain::Cursor::Block,
+    }
+}
+
+fn hours(config: &Config) -> Hours {
+    match config.word("chat.time_format") {
+        Some("24h") => Hours::TwentyFour,
+        _ => Hours::Twelve,
+    }
+}
+
+/// What a full-screen session of `project` starts with.
+fn tui_options(config: &Config, project: &Project, header: String) -> tui::Options {
+    let folder = project.dir.file_name().unwrap_or(project.dir.as_os_str());
+    tui::Options {
+        header,
+        // They are on stderr too, but the full screen covers it.
+        warnings: config.warnings().to_vec(),
+        folder: folder.to_string_lossy().into_owned(),
+        hours: hours(config),
+        cursor: cursor(config),
+        blinks: config.is_on("input.cursor_blink"),
+    }
+}
+
+/// A session, new or resumed, from boot to close. Gives the exit code.
+async fn chat(project: &Project, cli: &Cli, started: Instant) -> u8 {
     let root = CancellationToken::new();
     let host = match boot::boot(project, &root, started).await {
         Ok(host) => host,
         Err(e) => return refuse(&e, 2),
     };
-    let (open, opened) = match host.open(resume) {
+    let (open, opened) = match host.open(cli.resume.flatten()) {
         Ok(opened) => opened,
         Err(e @ StoreError::NotFound(_)) => {
             return refuse(&anyhow!("{e}. `lazyrig -r` lists them"), 2);
         }
         Err(e) => return refuse(&e.into(), 2),
     };
-    let look = look(&host.config, verbose);
-    options.usage |= host.config.is_on("plain.token_summary");
+    let config = Arc::clone(&host.config);
     let (commands, commands_rx) = mpsc::channel(COMMANDS);
     let control = tokio::spawn(control::run(host, open, commands_rx));
 
     // `commands` moves in; its drop on return is what ends the control loop.
-    options.header = opened.header;
-    let end = plain::run(&options, look, commands, opened.events).await;
+    let ended = if cli.plain {
+        let options = plain::Options {
+            header: opened.header,
+            usage: cli.usage || config.is_on("plain.token_summary"),
+            yes: cli.yes,
+        };
+        let look = look(&config, cli.verbose);
+        let end = plain::run(&options, look, commands, opened.events).await;
+        if end.interrupted {
+            INTERRUPTED
+        } else {
+            u8::from(end.last_failed)
+        }
+    } else {
+        let options = tui_options(&config, project, opened.header);
+        // A task of its own: a panic in it ends the task, and the session still closes.
+        match tokio::spawn(tui::run(options, commands, opened.events)).await {
+            Ok(Ok(tui::End::Quit)) => 0,
+            Ok(Ok(tui::End::Interrupted)) => INTERRUPTED,
+            Ok(Err(e)) => refuse(&anyhow!(e).context("cannot use the terminal"), 2),
+            Err(_) => CRASHED,
+        }
+    };
 
     let session = match control.await {
         Ok(Ok(session)) => session,
@@ -188,7 +229,8 @@ async fn chat(
         Ok(true) => {}
         // The terminal can be gone, and `eprintln!` would panic then.
         Ok(false) => {
-            let line = format!("to go on: lazyrig --plain -r {}\n", session.id());
+            let plain = if cli.plain { "--plain " } else { "" };
+            let line = format!("to go on: lazyrig {plain}-r {}\n", session.id());
             let _ = io::stderr().write_all(line.as_bytes());
         }
         Err(e) => tracing::error!("cannot tell if the session is empty: {e}"),
@@ -198,9 +240,5 @@ async fn chat(
         tracing::error!("session did not close: {e}");
     }
 
-    if end.interrupted {
-        130
-    } else {
-        u8::from(end.last_failed)
-    }
+    ended
 }

@@ -64,7 +64,8 @@ fn open(dir: &Path) -> anyhow::Result<RollingFileAppender> {
         .with_context(|| format!("cannot open a log in {}", dir.display()))
 }
 
-/// Logs where a panic happened, then lets the usual message go to the terminal.
+/// Logs where a panic happened, then lets the usual message go to the terminal. Not over a full-screen session: that
+/// one ends, and then the user reads where the log is.
 fn log_panics(debug: bool) {
     let usual = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
@@ -74,6 +75,8 @@ fn log_panics(debug: bool) {
         if debug {
             tracing::debug!("{}", Backtrace::force_capture());
         }
-        usual(info);
+        if !lazyrig_tui::tui::is_on() {
+            usual(info);
+        }
     }));
 }

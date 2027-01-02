@@ -61,6 +61,15 @@ fn stderr(out: &Output) -> String {
 }
 
 #[test]
+fn the_full_screen_needs_a_terminal() {
+    let out = run(lazyrig(home().path(), &[]), b"hi\n");
+
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert!(stderr(&out).contains("lazyrig --plain"), "{out:?}");
+}
+
+#[test]
 fn no_session_starts_without_all_rules_of_the_user() {
     let out = run(
         lazyrig(home_with("init.lua", "x = = 1").path(), &["--plain"]),

@@ -25,11 +25,13 @@ session ended into an exit code. It is the only crate that names a concrete adap
 Each run is a new session, saved in `~/.lazyrig/data/projects/<project>/sessions.db`. A run with no message leaves
 no session.
 
-`lazyrig -r` lists the last 20 sessions of the current folder, and `lazyrig --plain -r <id>` goes on with one. Each
-run ends with that command on stderr. A resumed session runs on the `defaults.model` of now. The model sees
+`lazyrig -r` lists the last 20 sessions of the current folder, and `lazyrig -r <id>` goes on with one, also with `--plain`. Each
+run ends with that command on stderr. The full screen does not show the old turns yet. A resumed session runs on the `defaults.model` of now. The model sees
 the whole talk again, but not the old tool results, so it reads a file again before it changes it.
 
 ## Run
+
+With no flag it opens the full-screen chat, which needs a terminal. `--plain` works everywhere.
 
 The first start asks for a provider: Gemini, or the name, URL and model of any other that speaks the OpenAI chat
 completions format. It writes them to `~/.lazyrig/config/`, then asks for the key with no echo and saves it in the
@@ -69,8 +71,8 @@ With no answer, such as offline, it says so and saves the key.
 | --- | --- |
 | 0 | ok |
 | 1 | the last turn failed, or `key set` or `provider add` failed |
-| 2 | bad flags, unreadable config or data, no model set, or a session that is not there or open elsewhere |
-| 101 | the agent task panicked |
+| 2 | no terminal for the full screen, bad flags, unreadable config or data, no model set, or a session that is not there or open elsewhere |
+| 101 | a task of lazyrig panicked; the log says where |
 | 130 | Ctrl-C, a closed terminal, or `kill` |
 
 ## Log

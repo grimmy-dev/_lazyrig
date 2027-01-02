@@ -12,7 +12,7 @@ use lazyrig_core::ledger::TodoItem;
 pub(crate) const WORKING: &str = "Working";
 /// Time between two pictures.
 pub(crate) const TICK: Duration = Duration::from_millis(120);
-const PICTURES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+pub(crate) const PICTURES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 /// What a tool does: as a question, while it runs and when it is done. `None` for one with no word of its own, such
 /// as a tool that only keeps the plan.
@@ -102,7 +102,7 @@ impl Live {
 }
 
 /// `8s`, or `2m 05s` from a minute on.
-fn whole(time: Duration) -> String {
+pub(crate) fn whole(time: Duration) -> String {
     match time.as_secs() {
         secs @ 0..60 => format!("{secs}s"),
         secs => format!("{}m {:02}s", secs / 60, secs % 60),

@@ -391,7 +391,7 @@ mod tests {
             ),
             ("limits.command_timeout", Some("10m  (10s to 2h)")),
             ("limits.idle_timeout", Some("30s  (10s to 1h)")),
-            ("chat.time_format", Some("24h  (12h, 24h)  not used yet")),
+            ("chat.time_format", Some("24h  (12h, 24h)")),
             ("chat.diff_preview", None),
         ] {
             assert_eq!(row(&config, key).as_deref(), want, "{key}");

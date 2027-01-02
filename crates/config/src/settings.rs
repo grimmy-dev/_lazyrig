@@ -92,7 +92,7 @@ pub(crate) const SETTINGS: &[Setting] = {
         waits("chat.collapse_after", Number(3, 40), "8"),
         waits("chat.output_preview", Number(3, 100), "10"),
         waits("chat.diff_preview", Number(3, 200), "40"),
-        waits("chat.time_format", Choice(&["12h", "24h"]), "12h"),
+        used("chat.time_format", Choice(&["12h", "24h"]), Some("12h")),
         waits("input.copy_on_select", Switch, "on"),
         used(
             "input.cursor",

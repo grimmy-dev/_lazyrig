@@ -204,7 +204,7 @@ fn one_line(text: &str) -> String {
 }
 
 /// `999`, `1.2K`, `3.4M`. Cut, not rounded, so 999999 is no `1000.0K`.
-fn short(count: u64) -> String {
+pub(crate) fn short(count: u64) -> String {
     let (unit, name) = match count {
         0..1_000 => return count.to_string(),
         1_000..1_000_000 => (1_000, 'K'),

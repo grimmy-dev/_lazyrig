@@ -1,6 +1,7 @@
 # lazyrig-tui
 
-The screens of lazyrig. Today that is `plain`, the line frontend; the full-screen view comes later.
+The screens of lazyrig: `tui` has the whole terminal, `plain` reads and writes lines. Both send a `Command` and read
+`Event`s, so the binary treats them the same.
 
 | Module | Holds |
 | --- | --- |
@@ -9,9 +10,39 @@ The screens of lazyrig. Today that is `plain`, the line frontend; the full-scree
 | `live` | what a tool does in words, and the line that says what runs now |
 | `markdown` | the light style, piece by piece while the text comes in |
 | `protocol` | `Command`: what a frontend asks the binary to do, each question with its own type of answer |
+| `clock` | the time of day, as `chat.time_format` says |
+| `tui` | `run`: the full-screen chat |
 | `plain` | `run`: one stdin line per turn; `run_on` does the same on any input and output |
 
-## Rules
+## Full screen
+
+| Module in `tui` | Holds |
+| --- | --- |
+| `mod` | the loop, the meaning of each key, and the terminal: taken once, given back on every way out |
+| `model` | everything the screen shows, and the only place where it changes; it reads no clock and touches no terminal |
+| `talk` | the blocks of the conversation and their rows; new text reads only the last line again |
+| `input` | the text field |
+| `text` | what may reach the screen, how wide it is, and where a row ends |
+| `view` | paints the model, with the places of the mock |
+| `theme` | the colors, also for a terminal with 256 and for `NO_COLOR` |
+
+| Key | Does |
+| --- | --- |
+| `⏎` | sends |
+| `ctrl-j`, `shift-⏎` | a new line |
+| `esc` | stops the turn, says no to a question, or goes back to the end |
+| `pageup`, `pagedown`, `ctrl-u`, `ctrl-d`, `ctrl-end` | scroll |
+| `ctrl-c` | empties the input; in an empty one, twice quits |
+| `y`, `n`, `a` | answer a question |
+
+- A key answers a question only after half a second with no key. Other letters go to the input, so typing never says yes.
+- All of a question can be read: what does not fit scrolls. Below 40 × 17 cells nothing is shown and no yes counts.
+- While a turn runs you can write, and `⏎` keeps the text in the input. Commands work, but not `/clear` or `/resume <id>`.
+- It draws only after a change, at most 60 times a second. At rest that is once a minute, for the clock.
+- No control character of a model, a file or a paste reaches the terminal.
+- A change of a setting counts from the next start.
+
+## Plain
 
 - stdout carries model text only, so `lazyrig --plain > out.md` is a clean transcript. Prompts, footers and
   logs go to stderr.
@@ -41,8 +72,8 @@ The screens of lazyrig. Today that is `plain`, the line frontend; the full-scree
 - A subagent shows when it starts, when it asks and when it ends, with its reply. Its steps are not shown.
 - When the input ends while a subagent runs, the session waits for it, so a script gets the result.
 - `--yes` allows every call, dangerous ones too, and still shows each question. It remembers nothing.
-- Each turn ends with a footer: `* Done in 3.2s`, or why it failed. `Options::usage` adds its tokens, with
-  cached ones apart: `* Done in 3.2s · 24 in, 7 out, 5 cached`.
+- Each turn ends with a footer: `* Done in 3.2s · 10:42 AM`, or why it failed. `Options::usage` adds its tokens, with
+  cached ones apart: `* Done in 3.2s · 24 in, 7 out, 5 cached · 10:42 AM`.
 - Ctrl-C ends the session, and stops the turn first when one runs. A closed terminal and `kill` do the same.
 - When a background command ends, a turn can start while you type. Your line stays and is read after it.
 - It names `core` only, never the agent: intent goes out as a `Command`, results come in as `Event`s.

@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use jiff::ZonedDateTime;
 use lazyrig_core::{
     event::{
         Answer, ApprovalRequest, CredError, Cut, Event, EventKind, Failure, FileChange, ToolDone,
@@ -28,7 +29,7 @@ use tokio::{
 };
 
 use crate::{
-    compose::{Parsed, parse},
+    clock::Hours,
     live::{Live, TICK, WORKING, words},
     markdown::Painter,
     protocol::Command,
@@ -76,6 +77,8 @@ pub struct Look {
     pub cursor: Cursor,
     /// Let the cursor blink.
     pub blinks: bool,
+    /// How the time in a footer counts.
+    pub hours: Hours,
 }
 
 /// The shape of a cursor.
@@ -90,10 +93,10 @@ pub enum Cursor {
 }
 
 /// Gives the terminal a cursor, and its own one back when this drops, so also after a crash.
-struct CursorShape<W: Write>(W);
+pub(crate) struct CursorShape<W: Write>(W);
 
 impl<W: Write> CursorShape<W> {
-    fn set(mut terminal: W, cursor: Cursor, blinks: bool) -> Self {
+    pub(crate) fn set(mut terminal: W, cursor: Cursor, blinks: bool) -> Self {
         let code = match cursor {
             Cursor::Block => 2,
             Cursor::Underline => 4,
@@ -172,6 +175,7 @@ struct Screen<W> {
     /// Show a line for each tool call.
     calls: bool,
     live: Live,
+    hours: Hours,
 }
 
 impl<W: AsyncWrite + Unpin> Screen<W> {
@@ -184,6 +188,7 @@ impl<W: AsyncWrite + Unpin> Screen<W> {
             last: Part::Work,
             calls: false,
             live: Live::new(false, false),
+            hours: Hours::Twelve,
         }
     }
 
@@ -308,10 +313,10 @@ pub enum Answers {
 
 /// Tells when lazyrig must end: Ctrl-C, a request from outside, or a terminal that was closed. One for the whole
 /// run, so none comes between two waits.
-struct Interrupts([Option<Signal>; 3]);
+pub(crate) struct Interrupts([Option<Signal>; 3]);
 
 impl Interrupts {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let kinds = [
             SignalKind::interrupt(),
             SignalKind::terminate(),
@@ -321,7 +326,7 @@ impl Interrupts {
         Self(kinds.map(|kind| signal(kind).ok()))
     }
 
-    async fn next(&mut self) {
+    pub(crate) async fn next(&mut self) {
         poll_fn(|cx| {
             let mut signals = self.0.iter_mut().flatten();
             if signals.any(|signal| signal.poll_recv(cx).is_ready()) {
@@ -364,6 +369,7 @@ pub async fn run(
         spacing: look.spacing && is_typed,
         calls: look.calls,
         live: Live::new(look.live && is_typed, look.spacing),
+        hours: look.hours,
         ..Screen::exact(tokio::io::stdout())
     };
     session(options, commands, events, input, answers, screen).await
@@ -550,18 +556,10 @@ async fn read_line(
     commands: &mpsc::Sender<Command>,
     interrupts: &mut Interrupts,
 ) -> Option<Outcome> {
-    let read = async {
-        match parse(line) {
-            Parsed::Empty => Outcome::Show(Vec::new()),
-            Parsed::Text(text) => Outcome::Send(Vec::new(), text.to_owned()),
-            Parsed::Slash(slash, rest) => slash::run(slash, rest, commands).await,
-            Parsed::Skill(name, rest) => slash::load_skill(name, rest, line, commands).await,
-        }
-    };
     select! {
         biased;
         () = interrupts.next() => None,
-        outcome = read => Some(outcome),
+        outcome = slash::read(line, commands) => Some(outcome),
     }
 }
 
@@ -800,7 +798,8 @@ async fn wait_turn(
                     Status::Error => RED,
                     _ => GREY,
                 };
-                let line = footer(status, took, cut, failure.as_deref(), used);
+                let time = screen.hours.time(&ZonedDateTime::now());
+                let line = footer(status, took, cut, failure.as_deref(), used, &time);
                 say!("{}", paint(code, &line));
                 return Some(TurnDone {
                     failed: status == Status::Error,
@@ -822,7 +821,7 @@ async fn wait_turn(
 }
 
 /// What an event tells the user by itself, for the events that only need to be shown.
-fn notice(kind: &EventKind) -> Option<String> {
+pub(crate) fn notice(kind: &EventKind) -> Option<String> {
     Some(match kind {
         EventKind::Retrying {
             attempt,
@@ -895,7 +894,7 @@ fn question(request: &ApprovalRequest) -> String {
 }
 
 /// The stderr line of a tool call.
-fn tool_line(tool: &ToolDone) -> String {
+pub(crate) fn tool_line(tool: &ToolDone) -> String {
     let done = words(&tool.name).map_or(&*tool.name, |[.., done]| done);
     let failed = if tool.failed { " · failed" } else { "" };
     format!(
@@ -924,17 +923,21 @@ fn footer(
     cut: Option<Cut>,
     failure: Option<&Failure>,
     used: Option<UsageDelta>,
+    time: &str,
 ) -> String {
     let took = span(took);
     let tokens = used.map(tokens).unwrap_or_default();
     match status {
         Status::Closed => match cut {
-            Some(cut) => format!("* Done in {took} · {}{tokens}", cut.mark()),
-            None => format!("* Done in {took}{tokens}"),
+            Some(cut) => format!("* Done in {took} · {}{tokens} · {time}", cut.mark()),
+            None => format!("* Done in {took}{tokens} · {time}"),
         },
-        Status::Cancelled => format!("* Stopped after {took}{tokens}"),
-        Status::Error => format!("* Failed after {took} · {}{tokens}", reason(failure)),
-        Status::Active | Status::Idle => format!("* Ended after {took}{tokens}"),
+        Status::Cancelled => format!("* Stopped after {took}{tokens} · {time}"),
+        Status::Error => format!(
+            "* Failed after {took} · {}{tokens} · {time}",
+            reason(failure)
+        ),
+        Status::Active | Status::Idle => format!("* Ended after {took}{tokens} · {time}"),
     }
 }
 
@@ -958,7 +961,7 @@ fn span(took: Duration) -> String {
 }
 
 /// A short reason for a failed turn, with the fix when it is a key.
-fn reason(failure: Option<&Failure>) -> Cow<'_, str> {
+pub(crate) fn reason(failure: Option<&Failure>) -> Cow<'_, str> {
     match failure {
         Some(Failure::NoProvider { .. }) => "no provider".into(),
         Some(Failure::Credential { provider, kind }) => match kind {
@@ -1328,12 +1331,19 @@ mod tests {
             ..UsageDelta::default()
         };
         assert_eq!(
-            footer(Status::Closed, took, None, None, None),
-            "* Done in 3.2s"
+            footer(Status::Closed, took, None, None, None, "10:42 AM"),
+            "* Done in 3.2s · 10:42 AM"
         );
         assert_eq!(
-            footer(Status::Closed, took, Some(Cut::StepLimit), None, Some(used)),
-            "* Done in 3.2s · [step limit reached] · 24 in, 7 out"
+            footer(
+                Status::Closed,
+                took,
+                Some(Cut::StepLimit),
+                None,
+                Some(used),
+                "10:42 AM"
+            ),
+            "* Done in 3.2s · [step limit reached] · 24 in, 7 out · 10:42 AM"
         );
         used.cache_read = 5;
         let failure = Failure::Truncated { bytes: 1 };
@@ -1343,9 +1353,10 @@ mod tests {
                 Duration::from_secs(125),
                 None,
                 Some(&failure),
-                Some(used)
+                Some(used),
+                "10:42 AM"
             ),
-            "* Failed after 2m 05s · stream cut · 24 in, 7 out, 5 cached"
+            "* Failed after 2m 05s · stream cut · 24 in, 7 out, 5 cached · 10:42 AM"
         );
     }
 }

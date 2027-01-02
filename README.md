@@ -6,12 +6,13 @@ I want to get better at Rust and understand agent orchestration end to end, from
 
 ## Status
 
-Early, and it works as a line tool: `lazyrig --plain` runs a whole session in the terminal. The full-screen view comes
-last.
+Early, and I can work in it. `lazyrig` opens a full-screen chat, and `lazyrig --plain` runs the same session as lines, for
+a script or a pipe.
 
 What works now:
 
 - A chat with any provider that speaks the OpenAI chat completions format. I use it with Gemini.
+- A full-screen chat: the reply as it comes in, questions with their change, scrolling, and `/` commands.
 - Tools to read, list, search, edit, write and delete files, run commands, also in the background, read web pages, recall
   an old turn or output, keep a plan, and save a fact for later sessions.
 - `@path` in a message, which shows a file or a folder to the model at once.
@@ -24,7 +25,8 @@ What works now:
 - `/` commands to change the session or its model, see the usage and stop a background command. `/help` lists them.
 - Long sessions: old turns shrink to one line each, and the oldest ones to one summary.
 
-What comes next: the full-screen view.
+What comes next: the rest of the full screen. It shows markdown as plain text for now, and only one line for each tool
+call.
 
 ## Layout
 
@@ -34,7 +36,7 @@ ports                               traits over core
 agent                               the turn engine, calls ports only
 store config context providers      adapters behind the ports
 auth tools ticker skills mcp
-tui                                 the screens, plain for now
+tui                                 the screens: full screen and plain
 lazyrig                             the binary, the one place that names every adapter
 disk process                        files and child processes, shared by the adapters
 ```
@@ -46,7 +48,7 @@ Each crate has a README with its rules.
 Start it in a project folder:
 
 ```sh
-lazyrig --plain
+lazyrig
 ```
 
 The first start asks for a provider and its key. I test with Gemini. The key goes in the OS

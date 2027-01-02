@@ -6,7 +6,7 @@ use lazyrig_core::provider::{Effort, UnknownEffort};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    compose::{COMMANDS, Slash, SlashDef},
+    compose::{COMMANDS, Parsed, Slash, SlashDef, parse},
     panels,
     protocol::{Ask, Command, Opened, Reply, UsageOf},
 };
@@ -32,8 +32,18 @@ enum Failed {
     Gone,
 }
 
+/// What a typed line leads to. Runs it when it is a command.
+pub(crate) async fn read(line: &str, commands: &mpsc::Sender<Command>) -> Outcome {
+    match parse(line) {
+        Parsed::Empty => Outcome::Show(Vec::new()),
+        Parsed::Text(text) => Outcome::Send(Vec::new(), text.to_owned()),
+        Parsed::Slash(slash, rest) => run(slash, rest, commands).await,
+        Parsed::Skill(name, rest) => load_skill(name, rest, line, commands).await,
+    }
+}
+
 /// Runs `slash` with what the user typed after it.
-pub(crate) async fn run(slash: Slash, rest: &str, commands: &mpsc::Sender<Command>) -> Outcome {
+async fn run(slash: Slash, rest: &str, commands: &mpsc::Sender<Command>) -> Outcome {
     match answer(slash, rest, commands).await {
         Ok(outcome) => outcome,
         Err(Failed::Refused(why)) => Outcome::Show(vec![why.into()]),
@@ -42,7 +52,7 @@ pub(crate) async fn run(slash: Slash, rest: &str, commands: &mpsc::Sender<Comman
 }
 
 /// Loads the skill `name` and sends what stands after it. With no such skill the whole `line` is the message.
-pub(crate) async fn load_skill(
+async fn load_skill(
     name: &str,
     rest: &str,
     line: &str,

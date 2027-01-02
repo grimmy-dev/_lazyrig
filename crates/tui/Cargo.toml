@@ -1,6 +1,6 @@
 [package]
 name = "lazyrig-tui"
-description = "The screens of lazyrig: the plain line frontend now, the full-screen view later."
+description = "The screens of lazyrig: the full-screen chat and the plain line frontend."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,11 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+crossterm.workspace = true
+futures-core.workspace = true
+jiff.workspace = true
 lazyrig-core.workspace = true
+ratatui.workspace = true
 tokio = { workspace = true, features=["fs", "io-std", "io-util","macros","rt","signal","sync","time"]}
 
 [lints]

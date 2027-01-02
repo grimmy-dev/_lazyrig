@@ -8,7 +8,7 @@ use lazyrig_store::SessionId;
 #[command(version, about)]
 #[expect(clippy::struct_excessive_bools, reason = "one for each flag")]
 pub(crate) struct Cli {
-    /// Line frontend: one stdin line per turn, the reply on stdout.
+    /// Lines in place of the full screen: one stdin line per turn, the reply on stdout.
     #[arg(long)]
     pub plain: bool,
 
