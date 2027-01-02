@@ -135,8 +135,9 @@ async fn answer(
 }
 
 /// How to change the settings.
-const CONFIG_USAGE: [&str; 2] = [
-    "usage: /config set <key> <value> [<key> <value> ...]",
+const CONFIG_USAGE: [&str; 3] = [
+    "usage: /config <group>                such as defaults, limits, input or plain",
+    "       /config set <key> <value> [<key> <value> ...]",
     "       /config import <file>          shows what would change, then: /config import write <file>",
 ];
 
@@ -146,6 +147,15 @@ async fn config(rest: &str, commands: &mpsc::Sender<Command>) -> Result<Vec<Stri
     let rest = rest.trim();
     let change = match verb {
         "" => return Ok(panels::config(&ask(commands, Ask::Config).await?)),
+        group if !matches!(group, "set" | "import") => {
+            let mut rows = ask(commands, Ask::Config).await?;
+            rows.retain(|(key, _)| key.split('.').next() == Some(group));
+            return Ok(if rows.is_empty() {
+                CONFIG_USAGE.map(str::to_owned).into()
+            } else {
+                panels::config(&rows)
+            });
+        }
         "set" => {
             let words: Vec<_> = rest.split_whitespace().collect();
             let (pairs, left) = words.as_chunks::<2>();

@@ -143,7 +143,7 @@ fn a_session_can_be_listed_and_opened_again() {
         b"second question\n",
     );
     let second = stderr(&out);
-    assert!(second.contains("p/m1 · resumed"), "{second}");
+    assert!(second.contains("p/m1 medium · resumed"), "{second}");
     assert!(
         second.ends_with(&format!("lazyrig --plain -r {id}\n")),
         "{second}"
@@ -199,9 +199,13 @@ fn one_run_can_leave_a_session_and_come_back_to_it() {
         format!("/resume {first}\nthird\n/resume {second}\n/resume {second}\n/exit\nnever sent\n");
     let args = ["--plain", "-r", second];
     let shown = stderr(&run(lazyrig(home.path(), &args), script.as_bytes()));
-    assert_eq!(shown.matches("p/m1 · resumed\n").count(), 3, "{shown}");
+    assert_eq!(
+        shown.matches("p/m1 medium · resumed · /help\n").count(),
+        3,
+        "{shown}"
+    );
     assert!(shown.contains("this session is open already"), "{shown}");
-    assert_eq!(shown.matches("* failed").count(), 1, "{shown}");
+    assert_eq!(shown.matches("* Failed").count(), 1, "{shown}");
     assert!(shown.ends_with(&format!("-r {second}\n")), "{shown}");
 }
 
@@ -223,7 +227,7 @@ fn the_settings_can_be_changed_from_a_session() {
         "  ✓ limits.idle_timeout  2m → 5m\n  ✓ plain.markdown       light → raw\n  this counts from the next start\n",
         "  nope: unknown setting, see /config\n",
         "  defaults.model: init.lua:1 sets it and wins, change it there\n",
-        "  usage: /config set <key> <value>",
+        "  usage: /config <group>",
         "  chat.message_style  filled → bar  not used yet\n  plain.markdown      raw → light\n  1 skipped: ",
         "  nothing is written yet. To write it: /config import write /",
         "  ✓ chat.message_style  filled → bar",

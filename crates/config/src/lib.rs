@@ -196,22 +196,22 @@ impl Config {
         }
     }
 
-    /// Whether plain shows the markdown of the model in a light style.
+    /// Whether the switch `key` is on, such as `plain.spacing`.
+    ///
+    /// # Panics
+    /// When `key` is no switch.
     #[must_use]
-    pub fn has_light_markdown(&self) -> bool {
-        self.values.text("plain.markdown") == Some("light")
+    pub fn is_on(&self, key: &str) -> bool {
+        self.values.is_on(key)
     }
 
-    /// Whether plain puts an empty line between two parts.
+    /// The word chosen for `key`, such as `input.cursor`. `None` when nothing is.
+    ///
+    /// # Panics
+    /// When `key` holds something else than a word.
     #[must_use]
-    pub fn has_spacing(&self) -> bool {
-        self.values.is_on("plain.spacing")
-    }
-
-    /// The shape of the cursor: `block`, `bar` or `underline`.
-    #[must_use]
-    pub fn cursor(&self) -> &str {
-        self.values.text("input.cursor").unwrap_or("block")
+    pub fn word(&self, key: &str) -> Option<&str> {
+        self.values.text(key)
     }
 
     /// How long a web page may take.

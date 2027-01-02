@@ -43,6 +43,8 @@ pub enum EventKind {
     Approval(Box<ApprovalRequest>),
     /// An "always" was not saved and counts for this run only. Holds the reason.
     NotSaved(Box<str>),
+    /// A tool call starts to run. One that may not run has only its end.
+    ToolStart(Box<ToolRun>),
     /// A tool call ended.
     Tool(Box<ToolDone>),
     /// A background command ended.
@@ -82,6 +84,15 @@ pub enum EventKind {
     },
     /// A user line reached the ledger.
     Accepted(Accepted),
+}
+
+/// A tool call that runs.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ToolRun {
+    /// Tool name.
+    pub name: Box<str>,
+    /// What it works on, like [`ToolDone::label`].
+    pub label: Box<str>,
 }
 
 /// How a subagent ended.

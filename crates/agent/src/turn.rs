@@ -6,7 +6,7 @@ use futures_util::StreamExt;
 use lazyrig_core::{
     event::{
         Accepted, Answer, ApprovalRequest, Cut, EventKind, Failure, MARK_CANCELLED, MARK_STOPPED,
-        ToolDone,
+        ToolDone, ToolRun,
     },
     id::JobId,
     ledger::{NewMessage, Role, ToolRecord, Turn, Usage},
@@ -409,6 +409,13 @@ pub(crate) async fn run_call(
     } else {
         permit(w, cancel, name, ask, said).await?
     };
+    if refused.is_none() {
+        let run = ToolRun {
+            name: name.into(),
+            label: label.clone(),
+        };
+        w.emit(EventKind::ToolStart(Box::new(run))).await;
+    }
     let run = match refused {
         None => run,
         Some(why) => Box::pin(ready(ToolOutput {

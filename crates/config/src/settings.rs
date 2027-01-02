@@ -99,7 +99,7 @@ pub(crate) const SETTINGS: &[Setting] = {
             Choice(&["block", "bar", "underline"]),
             Some("block"),
         ),
-        waits("input.cursor_blink", Switch, "off"),
+        used("input.cursor_blink", Switch, Some("off")),
         waits(
             "input.enter_during_a_turn",
             Choice(&["queue", "send_now"]),
@@ -108,13 +108,13 @@ pub(crate) const SETTINGS: &[Setting] = {
         waits("input.collapse_pastes_over", Number(3, 100), "10"),
         waits("input.key_hints", Switch, "on"),
         used("plain.markdown", Choice(&["light", "raw"]), Some("light")),
-        waits(
+        used(
             "plain.tool_activity",
-            Choice(&["off", "steps", "calls"]),
-            "off",
+            Choice(&["off", "calls"]),
+            Some("off"),
         ),
-        waits("plain.live_status", Switch, "on"),
-        waits("plain.token_summary", Switch, "off"),
+        used("plain.live_status", Switch, Some("on")),
+        used("plain.token_summary", Switch, Some("off")),
         used("plain.spacing", Switch, Some("on")),
     ]
 };

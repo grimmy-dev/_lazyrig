@@ -12,9 +12,8 @@ use std::{
 use lazyrig_core::{
     event::{
         Answer, ApprovalRequest, CredError, Cut, Event, EventKind, Failure, FileChange, ToolDone,
-        UNASKED_MAX,
+        ToolRun, UNASKED_MAX,
     },
-    ledger::todo_lines,
     prompt::UsageDelta,
     scope::Scope,
     status::Status,
@@ -30,6 +29,7 @@ use tokio::{
 
 use crate::{
     compose::{Parsed, parse},
+    live::{Live, TICK, WORKING, words},
     markdown::Painter,
     protocol::Command,
     slash::{self, Outcome},
@@ -62,16 +62,23 @@ pub struct Options {
 
 /// How a plain session looks on a terminal. In a pipe the text of the model stays exact and nothing has a color.
 #[derive(Clone, Copy, Debug)]
+#[expect(clippy::struct_excessive_bools, reason = "one for each setting")]
 pub struct Look {
     /// Show bold, lists and code in the text of the model.
     pub markdown: bool,
     /// Put an empty line between two parts.
     pub spacing: bool,
+    /// Show one line that says what runs now.
+    pub live: bool,
+    /// Show a line for each tool call. Also in a pipe.
+    pub calls: bool,
     /// The shape of the cursor.
     pub cursor: Cursor,
+    /// Let the cursor blink.
+    pub blinks: bool,
 }
 
-/// The shape of a cursor that does not blink.
+/// The shape of a cursor.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cursor {
     /// The whole cell.
@@ -86,12 +93,14 @@ pub enum Cursor {
 struct CursorShape<W: Write>(W);
 
 impl<W: Write> CursorShape<W> {
-    fn set(mut terminal: W, cursor: Cursor) -> Self {
+    fn set(mut terminal: W, cursor: Cursor, blinks: bool) -> Self {
         let code = match cursor {
             Cursor::Block => 2,
             Cursor::Underline => 4,
             Cursor::Bar => 6,
         };
+        // The one that blinks stands right before the one that does not.
+        let code = code - u8::from(blinks);
         let _ = write!(terminal, "\x1b[{code} q");
         Self(terminal)
     }
@@ -146,6 +155,8 @@ const LAST_WRITE_MAX: Duration = Duration::from_millis(300);
 enum Part {
     Prompt,
     Answer,
+    /// Something ran after the answer, and nothing shows it.
+    Hidden,
     /// Tool calls, questions, and the rows of a command.
     Work,
     Footer,
@@ -158,6 +169,9 @@ struct Screen<W> {
     painter: Option<Painter>,
     spacing: bool,
     last: Part,
+    /// Show a line for each tool call.
+    calls: bool,
+    live: Live,
 }
 
 impl<W: AsyncWrite + Unpin> Screen<W> {
@@ -168,14 +182,23 @@ impl<W: AsyncWrite + Unpin> Screen<W> {
             painter: None,
             spacing: false,
             last: Part::Work,
+            calls: false,
+            live: Live::new(false, false),
         }
     }
 
     /// Goes on with `next`, on a line of its own.
     async fn begin(&mut self, next: Part) {
-        if next != Part::Answer
-            && let Some(painter) = &mut self.painter
-        {
+        self.live.clear(&mut io::stderr());
+        if next != Part::Answer {
+            self.end_answer().await;
+        }
+        self.change_to(next);
+    }
+
+    /// Shows what still waits of the answer.
+    async fn end_answer(&mut self) {
+        if let Some(painter) = &mut self.painter {
             let rest = painter.finish();
             // An answer so short that all of it still waited.
             if self.last != Part::Answer && !rest.trim().is_empty() {
@@ -185,7 +208,38 @@ impl<W: AsyncWrite + Unpin> Screen<W> {
                 write_unless(sleep(LAST_WRITE_MAX), &mut self.out, &rest).await;
             }
         }
-        self.change_to(next);
+    }
+
+    /// Makes room for the live line, which says what runs now.
+    async fn runs(&mut self, run: &ToolRun) {
+        let what = words(&run.name).map(|[_, running, _]| format!("{running} {}", run.label));
+        self.live.say(what.unwrap_or_else(|| WORKING.to_owned()));
+        self.end_answer().await;
+        if self.last == Part::Answer {
+            self.last = Part::Hidden;
+        }
+    }
+
+    /// Shows a tool call that ended, when the user wants to see them. Its change always shows, except when the
+    /// question did that: a plain file changes with no question.
+    async fn ran(&mut self, tool: &ToolDone, is_change_known: bool) {
+        let change = tool.change.as_ref().filter(|_| !is_change_known);
+        if self.calls || change.is_some() {
+            self.begin(Part::Work).await;
+            let code = if tool.failed { RED } else { GREY };
+            say!("{}", paint(code, &tool_line(tool)));
+        }
+        if let Some(change) = change {
+            ask!("{}", paint_change(&indented(&change.lines)));
+        }
+        self.live.say(WORKING.to_owned());
+    }
+
+    /// The next picture of the live line, when no answer stands half on its line.
+    fn tick(&mut self) {
+        if !self.painter.as_ref().is_some_and(Painter::is_open) {
+            self.live.draw(&mut io::stderr());
+        }
     }
 
     fn change_to(&mut self, next: Part) {
@@ -202,6 +256,7 @@ impl<W: AsyncWrite + Unpin> Screen<W> {
 
     /// Leaves the cursor on a line of its own, with no style open, however the session ends.
     async fn end(&mut self) {
+        self.live.clear(&mut io::stderr());
         let has_answer = self.painter.as_ref().is_some_and(Painter::is_open);
         if self.last == Part::Prompt && !has_answer {
             say!();
@@ -214,6 +269,8 @@ impl<W: AsyncWrite + Unpin> Screen<W> {
     /// `left`.
     async fn header(&mut self, line: &str, left: Option<&str>) {
         self.begin(Part::Work).await;
+        // The plan is the one of the session before.
+        self.live.set_plan(&[]);
         let (name, rest) = line.split_at(line.find(' ').unwrap_or(line.len()));
         say!("{}{}", paint(BOLD, name), paint(GREY, rest));
         if let Some(id) = left {
@@ -301,10 +358,12 @@ pub async fn run(
     };
     let is_shown = io::stdout().is_terminal();
     let is_typed = matches!(answers, Answers::Input) && io::stderr().is_terminal();
-    let _cursor = is_typed.then(|| CursorShape::set(io::stderr(), look.cursor));
+    let _cursor = is_typed.then(|| CursorShape::set(io::stderr(), look.cursor, look.blinks));
     let screen = Screen {
         painter: is_shown.then(|| Painter::new(look.markdown && !no_color())),
         spacing: look.spacing && is_typed,
+        calls: look.calls,
+        live: Live::new(look.live && is_typed, look.spacing),
         ..Screen::exact(tokio::io::stdout())
     };
     session(options, commands, events, input, answers, screen).await
@@ -593,11 +652,11 @@ impl<'a, I: AsyncBufRead + Unpin> Asker<'a, I> {
             say!("  not allowed: nobody can answer here, --yes allows every call");
             return Answer::Unattended;
         }
-        let choices = match request.always {
-            Some(_) => "y/N/always",
-            None => "y/N",
-        };
-        ask!("  allow? {} ", paint(BLUE, &format!("[{choices}]")));
+        ask!("  {} yes  {} no  ", paint(BLUE, "y"), paint(BLUE, "n"));
+        if request.always.is_some() {
+            ask!("{} always  ", paint(BLUE, "a"));
+        }
+        ask!("{}", paint(BLUE, "› "));
         let line = match self.line().await {
             None => return Answer::Unattended,
             Some(Err(e)) => {
@@ -671,6 +730,7 @@ async fn wait_turn(
     // The question showed the change already.
     let mut change_shown = false;
     let (mut started, mut ended) = (0, 0);
+    screen.live.say(WORKING.to_owned());
 
     loop {
         let event = select! {
@@ -687,6 +747,10 @@ async fn wait_turn(
                     first => first,
                 }
             } => event?,
+            () = sleep(TICK), if screen.live.is_on => {
+                screen.tick();
+                continue;
+            }
         };
         if event.scope != Scope::Session {
             // After a stop the session ends, and that closes its question.
@@ -706,15 +770,12 @@ async fn wait_turn(
                 wrote = true;
             }
             EventKind::Usage(step) => used.add(step.counts),
+            EventKind::ToolStart(run) => screen.runs(&run).await,
             EventKind::Tool(tool) => {
-                screen.begin(Part::Work).await;
-                let code = if tool.failed { RED } else { GREY };
-                say!("{}", paint(code, &tool_line(&tool)));
-                if let Some(change) = tool.change.as_ref().filter(|_| !change_shown) {
-                    ask!("{}", paint_change(&indented(&change.lines)));
-                }
+                screen.ran(&tool, change_shown).await;
                 change_shown = false;
             }
+            EventKind::Todo(items) => screen.live.set_plan(&items),
             // After a stop the agent has closed the question already.
             EventKind::Approval(_) if interrupted => {}
             EventKind::Approval(request) => {
@@ -782,9 +843,6 @@ fn notice(kind: &EventKind) -> Option<String> {
             );
             line.trim_end().to_owned()
         }
-        EventKind::Todo(items) => {
-            indented(&todo_lines(items).unwrap_or_else(|| "all steps done".to_owned()))
-        }
         EventKind::CondenseStart => "  condensing older turns…".to_owned(),
         EventKind::CondenseEnd => "  condensed older turns".to_owned(),
         EventKind::NotSaved(why) => {
@@ -820,6 +878,7 @@ fn question(request: &ApprovalRequest) -> String {
         change,
         always: _,
     } = request;
+    let ask = words(tool).map_or(&**tool, |[ask, ..]| ask);
     let (counts, lines) = match change {
         Some(change) => (counts(change), indented(&change.lines)),
         None => Default::default(),
@@ -830,17 +889,18 @@ fn question(request: &ApprovalRequest) -> String {
             .split_inclusive('\n')
             .flat_map(|line| ["    | ", line])
             .collect();
-        return format!("  {tool} · {why}{counts}\n{target}\n{lines}");
+        return format!("  {ask}{counts} · {why}\n{target}\n{lines}");
     }
-    format!("  {tool} wants {target} · {why}{counts}\n{lines}")
+    format!("  {ask} {target}{counts} · {why}\n{lines}")
 }
 
 /// The stderr line of a tool call.
 fn tool_line(tool: &ToolDone) -> String {
-    let how = if tool.failed { "failed" } else { "done" };
+    let done = words(&tool.name).map_or(&*tool.name, |[.., done]| done);
+    let failed = if tool.failed { " · failed" } else { "" };
     format!(
-        "  {}{} · {how} in {}",
-        format!("{} {}", tool.name, tool.label).trim_end(),
+        "  {}{}{failed} · {}",
+        format!("{done} {}", tool.label).trim_end(),
         tool.change.as_ref().map(counts).unwrap_or_default(),
         span(tool.took)
     )
@@ -869,12 +929,12 @@ fn footer(
     let tokens = used.map(tokens).unwrap_or_default();
     match status {
         Status::Closed => match cut {
-            Some(cut) => format!("* done in {took} · {}{tokens}", cut.mark()),
-            None => format!("* done in {took}{tokens}"),
+            Some(cut) => format!("* Done in {took} · {}{tokens}", cut.mark()),
+            None => format!("* Done in {took}{tokens}"),
         },
-        Status::Cancelled => format!("* stopped after {took}{tokens}"),
-        Status::Error => format!("* failed after {took} · {}{tokens}", reason(failure)),
-        Status::Active | Status::Idle => format!("* ended after {took}{tokens}"),
+        Status::Cancelled => format!("* Stopped after {took}{tokens}"),
+        Status::Error => format!("* Failed after {took} · {}{tokens}", reason(failure)),
+        Status::Active | Status::Idle => format!("* Ended after {took}{tokens}"),
     }
 }
 
@@ -929,9 +989,14 @@ mod tests {
 
     #[test]
     fn the_cursor_of_the_terminal_comes_back() {
-        for (cursor, code) in [(Cursor::Block, 2), (Cursor::Underline, 4), (Cursor::Bar, 6)] {
+        for (cursor, blinks, code) in [
+            (Cursor::Block, false, 2),
+            (Cursor::Underline, false, 4),
+            (Cursor::Bar, false, 6),
+            (Cursor::Bar, true, 5),
+        ] {
             let mut terminal = Vec::new();
-            drop(CursorShape::set(&mut terminal, cursor));
+            drop(CursorShape::set(&mut terminal, cursor, blinks));
             let want = format!("\x1b[{code} q\x1b[0 q");
             assert_eq!(String::from_utf8(terminal).unwrap(), want);
         }
@@ -1203,6 +1268,7 @@ mod tests {
             ("/mcp", "Ask(Mcp("),
             ("/tdd fix it", "Ask(LoadSkill(\"tdd\", "),
             ("/config", "Ask(Config("),
+            ("/config limits", "Ask(Config("),
         ] {
             let got = commands_of(&format!("{line}\nnever sent\n")).await;
             assert_eq!(got.len(), 1, "{line}: {got:?}");
@@ -1230,7 +1296,7 @@ mod tests {
         };
         assert_eq!(
             question(&request),
-            "  write_file wants \".env\" · secret · +1 -2\n       1 + a\n"
+            "  Write \".env\" · +1 -2 · secret\n       1 + a\n"
         );
         let command = ApprovalRequest {
             tool: "shell".into(),
@@ -1241,7 +1307,7 @@ mod tests {
         };
         assert_eq!(
             question(&command),
-            "  shell · risky\n    | make\n    |   allow? [y/N] y\n"
+            "  Run · risky\n    | make\n    |   allow? [y/N] y\n"
         );
         let done = ToolDone {
             name: "write_file".into(),
@@ -1250,7 +1316,7 @@ mod tests {
             took: Duration::ZERO,
             change,
         };
-        assert_eq!(tool_line(&done), "  write_file .env · +1 -2 · done in 0.0s");
+        assert_eq!(tool_line(&done), "  Wrote .env · +1 -2 · 0.0s");
     }
 
     #[test]
@@ -1263,11 +1329,11 @@ mod tests {
         };
         assert_eq!(
             footer(Status::Closed, took, None, None, None),
-            "* done in 3.2s"
+            "* Done in 3.2s"
         );
         assert_eq!(
             footer(Status::Closed, took, Some(Cut::StepLimit), None, Some(used)),
-            "* done in 3.2s · [step limit reached] · 24 in, 7 out"
+            "* Done in 3.2s · [step limit reached] · 24 in, 7 out"
         );
         used.cache_read = 5;
         let failure = Failure::Truncated { bytes: 1 };
@@ -1279,7 +1345,7 @@ mod tests {
                 Some(&failure),
                 Some(used)
             ),
-            "* failed after 2m 05s · stream cut · 24 in, 7 out, 5 cached"
+            "* Failed after 2m 05s · stream cut · 24 in, 7 out, 5 cached"
         );
     }
 }

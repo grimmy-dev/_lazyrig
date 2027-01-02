@@ -647,7 +647,11 @@ async fn a_call_that_a_rule_forbids_does_not_run_and_asks_nobody() {
 
     agent.send(format!("see @{}", fakes::FORBIDDEN)).unwrap();
     let kinds = turn(&mut events).await;
-    assert!(!kinds.iter().any(|k| matches!(k, EventKind::Approval(_))));
+    assert!(
+        !kinds
+            .iter()
+            .any(|k| matches!(k, EventKind::Approval(_) | EventKind::ToolStart(_)))
+    );
     assert!(
         kinds
             .iter()
@@ -675,6 +679,7 @@ async fn an_always_is_asked_once_and_a_failed_save_is_shown() {
     let count = |is: fn(&EventKind) -> bool| kinds.iter().filter(|kind| is(kind)).count();
     assert_eq!(count(|kind| matches!(kind, EventKind::Approval(_))), 0);
     assert_eq!(count(|kind| matches!(kind, EventKind::NotSaved(_))), 1);
+    assert_eq!(count(|kind| matches!(kind, EventKind::ToolStart(_))), 2);
     agent.close().await.unwrap();
 }
 

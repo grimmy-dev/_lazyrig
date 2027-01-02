@@ -80,7 +80,7 @@ async fn run(started: Instant) -> ExitCode {
                 usage: cli.usage,
                 yes: cli.yes,
             };
-            chat(project, cli.resume.flatten(), options, started).await
+            chat(project, cli.resume.flatten(), options, cli.verbose, started).await
         }
         (None, Err(e)) => refuse(e, 2),
     };
@@ -126,14 +126,17 @@ async fn run_command(command: Command, home: &Path) -> u8 {
     }
 }
 
-/// How the user wants plain to look.
-fn look(config: &Config) -> plain::Look {
+/// How the user wants plain to look. `verbose` is the flag for this run.
+fn look(config: &Config, verbose: bool) -> plain::Look {
     plain::Look {
-        markdown: config.has_light_markdown(),
-        spacing: config.has_spacing(),
-        cursor: match config.cursor() {
-            "bar" => plain::Cursor::Bar,
-            "underline" => plain::Cursor::Underline,
+        markdown: config.word("plain.markdown") == Some("light"),
+        spacing: config.is_on("plain.spacing"),
+        live: config.is_on("plain.live_status"),
+        calls: verbose || config.word("plain.tool_activity") == Some("calls"),
+        blinks: config.is_on("input.cursor_blink"),
+        cursor: match config.word("input.cursor") {
+            Some("bar") => plain::Cursor::Bar,
+            Some("underline") => plain::Cursor::Underline,
             _ => plain::Cursor::Block,
         },
     }
@@ -144,6 +147,7 @@ async fn chat(
     project: &Project,
     resume: Option<SessionId>,
     mut options: plain::Options,
+    verbose: bool,
     started: Instant,
 ) -> u8 {
     let root = CancellationToken::new();
@@ -158,7 +162,8 @@ async fn chat(
         }
         Err(e) => return refuse(&e.into(), 2),
     };
-    let look = look(&host.config);
+    let look = look(&host.config, verbose);
+    options.usage |= host.config.is_on("plain.token_summary");
     let (commands, commands_rx) = mpsc::channel(COMMANDS);
     let control = tokio::spawn(control::run(host, open, commands_rx));
 

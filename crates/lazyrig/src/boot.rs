@@ -215,10 +215,11 @@ impl Host {
 
         let opened = Opened {
             header: format!(
-                "lazyrig {} · {}/{}{}",
+                "lazyrig {} · {}/{} {}{} · /help",
                 env!("CARGO_PKG_VERSION"),
                 params.provider,
                 params.model,
+                params.generation.effort.name(),
                 resume.map_or("", |_| " · resumed"),
             ),
             events,
